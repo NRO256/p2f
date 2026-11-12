@@ -52,6 +52,16 @@ pub fn run_app() -> Result<(), String> {
     // 設定読み込み（前回の左右パスを復元）
     let config = crate::config::AppConfig::load();
 
+    // CreateWindowExW呼出時に同期的に送られるWM_CREATEでon_createが呼ばれるため、
+    // CreateWindowExWより前にAPP_STATEを初期化しておく
+    APP_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(AppState::new(
+            0,
+            &config.left_path,
+            &config.right_path,
+        ));
+    });
+
     let title = to_pcwstr("P2F - 2-Pane Filer");
     let hwnd_main = unsafe {
         CreateWindowExW(
@@ -74,19 +84,20 @@ pub fn run_app() -> Result<(), String> {
         return Err("メインウィンドウの作成に失敗しました".to_string());
     }
 
-    // グローバル状態初期化
-    APP_STATE.with(|cell| {
-        *cell.borrow_mut() = Some(AppState::new(
-            hwnd_main,
-            &config.left_path,
-            &config.right_path,
-        ));
+    with_state_mut(|state| {
+        state.hwnd_main = hwnd_main;
+        state.update_title_and_status();
     });
 
     unsafe {
         ShowWindow(hwnd_main, SW_SHOW);
         UpdateWindow(hwnd_main);
     }
+
+    // 表示完了後に左ペインListViewへ初期フォーカスを明示的に設定
+    with_state(|state| {
+        state.left_pane.set_focus();
+    });
 
     // メッセージループ（先行キーボードインターセプト）
     let mut msg = MSG {
@@ -105,10 +116,10 @@ pub fn run_app() -> Result<(), String> {
         }
 
         // キーボードメッセージの先行インターセプト
-        if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
-            if handle_pre_translate_key(&msg) {
-                continue; // アプリ側で処理完了したためDispatchをスキップ
-            }
+        if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
+            && handle_pre_translate_key(&msg)
+        {
+            continue; // アプリ側で処理完了したためDispatchをスキップ
         }
 
         unsafe {
@@ -126,9 +137,9 @@ pub fn run_app() -> Result<(), String> {
 
 fn handle_pre_translate_key(msg: &MSG) -> bool {
     let vkey = msg.wParam;
-    let is_alt = unsafe { (GetKeyState(0x12) as i16) < 0 }; // VK_MENU
-    let is_ctrl = unsafe { (GetKeyState(0x11) as i16) < 0 }; // VK_CONTROL
-    let is_shift = unsafe { (GetKeyState(0x10) as i16) < 0 }; // VK_SHIFT
+    let is_alt = unsafe { GetKeyState(0x12) < 0 }; // VK_MENU
+    let is_ctrl = unsafe { GetKeyState(0x11) < 0 }; // VK_CONTROL
+    let is_shift = unsafe { GetKeyState(0x10) < 0 }; // VK_SHIFT
 
     // Alt+1: 左ペインへフォーカス
     if is_alt && vkey == 0x31 {
@@ -193,7 +204,7 @@ fn handle_pre_translate_key(msg: &MSG) -> bool {
                     unsafe {
                         GetWindowTextW(hwnd_edit, buf.as_mut_ptr(), len + 1);
                     }
-                    let input_path_str = from_wide_ptr(buf.as_ptr());
+                    let input_path_str = unsafe { from_wide_ptr(buf.as_ptr()) };
                     let target_path = parse_user_path(&input_path_str);
 
                     let pane = if side == PaneSide::Left {

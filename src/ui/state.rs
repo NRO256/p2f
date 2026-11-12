@@ -94,7 +94,11 @@ impl AppState {
     pub fn switch_to_side(&mut self, side: PaneSide) {
         self.active_side = side;
         self.update_title_and_status();
-        self.active_pane().set_focus();
+        let pane = self.active_pane();
+        pane.set_focus();
+        if !pane.entries.is_empty() {
+            pane.select_item(pane.cursor_idx);
+        }
     }
 
     pub fn toggle_active_pane(&mut self) {
@@ -105,7 +109,7 @@ impl AppState {
         self.switch_to_side(next_side);
     }
 
-    pub fn update_title_and_status(&self) {
+    pub fn update_title(&self) {
         if self.hwnd_main == 0 {
             return;
         }
@@ -120,29 +124,39 @@ impl AppState {
         unsafe {
             SetWindowTextW(self.hwnd_main, title_w.as_ptr());
         }
+    }
 
-        // ステータスバー更新
-        if self.hwnd_status != 0 {
-            let count = active.entries.len();
-            let sel_text = if let Some(entry) = active.get_selected_entry() {
-                format!("選択: {}", entry.name)
-            } else {
-                "選択なし".to_string()
-            };
-
-            let left_info = format!("左: {} 項目", self.left_pane.entries.len());
-            let right_info = format!("右: {} 項目", self.right_pane.entries.len());
-            let current_info = format!("[{side_str}] {count} 項目 | {sel_text}");
-
-            let left_w = to_pcwstr(&left_info);
-            let right_w = to_pcwstr(&right_info);
-            let cur_w = to_pcwstr(&current_info);
-
-            unsafe {
-                SendMessageW(self.hwnd_status, SB_SETTEXTW, 0, left_w.as_ptr() as LPARAM);
-                SendMessageW(self.hwnd_status, SB_SETTEXTW, 1, right_w.as_ptr() as LPARAM);
-                SendMessageW(self.hwnd_status, SB_SETTEXTW, 2, cur_w.as_ptr() as LPARAM);
-            }
+    pub fn update_status(&self) {
+        if self.hwnd_status == 0 {
+            return;
         }
+
+        let active = self.active_pane();
+        let side_str = self.active_side.name_ja();
+        let count = active.entries.len();
+        let sel_text = if let Some(entry) = active.get_selected_entry() {
+            format!("選択: {}", entry.name)
+        } else {
+            "選択なし".to_string()
+        };
+
+        let left_info = format!("左: {} 項目", self.left_pane.entries.len());
+        let right_info = format!("右: {} 項目", self.right_pane.entries.len());
+        let current_info = format!("[{side_str}] {count} 項目 | {sel_text}");
+
+        let left_w = to_pcwstr(&left_info);
+        let right_w = to_pcwstr(&right_info);
+        let cur_w = to_pcwstr(&current_info);
+
+        unsafe {
+            SendMessageW(self.hwnd_status, SB_SETTEXTW, 0, left_w.as_ptr() as LPARAM);
+            SendMessageW(self.hwnd_status, SB_SETTEXTW, 1, right_w.as_ptr() as LPARAM);
+            SendMessageW(self.hwnd_status, SB_SETTEXTW, 2, cur_w.as_ptr() as LPARAM);
+        }
+    }
+
+    pub fn update_title_and_status(&self) {
+        self.update_title();
+        self.update_status();
     }
 }

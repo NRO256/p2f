@@ -94,6 +94,7 @@ fn on_create(hwnd: HWND) {
     }
 
     with_state_mut(|state| {
+        state.hwnd_main = hwnd;
         state.hfont = hfont;
         state.left_pane.hwnd_edit = h_left_edit;
         state.left_pane.hwnd_list = h_left_list;
@@ -196,18 +197,36 @@ fn on_notify(_hwnd: HWND, lparam: LPARAM) -> LRESULT {
     };
 
     match nmhdr.code {
+        NM_SETFOCUS => {
+            // ペインがフォーカスを得たとき、アクティブペインを同期
+            with_state_mut(|state| {
+                if state.active_side != side {
+                    state.active_side = side;
+                    state.update_title_and_status();
+                }
+            });
+            0
+        }
         NM_DBLCLK | NM_RETURN => {
             // ダブルクリックまたはEnterキー
             handle_item_activated(side);
             0
         }
         LVN_ITEMCHANGED => {
-            // 選択変更
-            with_state_mut(|state| {
-                if state.active_side == side {
-                    state.update_title_and_status();
-                }
-            });
+            // 選択変更（フォーカス移動時はステータスバーのみ更新し、スクリーンリーダーの読み上げ競合を防ぐためタイトルは変更しない）
+            let nmlv = unsafe { &*(lparam as *const NMLISTVIEW) };
+            if (nmlv.uChanged & LVIF_STATE) != 0
+                && (nmlv.uNewState & (LVIS_SELECTED | LVIS_FOCUSED)) != 0
+            {
+                with_state_mut(|state| {
+                    if state.active_side == side {
+                        if nmlv.iItem >= 0 {
+                            state.active_pane_mut().cursor_idx = nmlv.iItem as usize;
+                        }
+                        state.update_status();
+                    }
+                });
+            }
             0
         }
         LVN_KEYDOWN => {
@@ -240,12 +259,16 @@ pub fn handle_item_activated(side: PaneSide) {
                         let p = parent.to_path_buf();
                         if let Err(e) = pane.load_directory(&p) {
                             show_error_dialog("フォルダ移動エラー", &e);
+                        } else {
+                            pane.set_focus();
                         }
                     }
                 } else {
                     // フォルダに入る
                     if let Err(e) = pane.load_directory(&entry_path) {
                         show_error_dialog("フォルダ移動エラー", &e);
+                    } else {
+                        pane.set_focus();
                     }
                 }
             } else {
@@ -273,6 +296,8 @@ pub fn handle_listview_keydown(side: PaneSide, vkey: usize) {
                     let p = parent.to_path_buf();
                     if let Err(e) = pane.load_directory(&p) {
                         show_error_dialog("フォルダ移動エラー", &e);
+                    } else {
+                        pane.set_focus();
                     }
                 }
                 state.update_title_and_status();

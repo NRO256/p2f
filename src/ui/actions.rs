@@ -10,15 +10,15 @@ pub fn action_rename() {
 
     with_state(|state| {
         let active = state.active_pane();
-        if let Some(entry) = active.get_selected_entry() {
-            if entry.name != ".." {
-                selected_info = Some((
-                    state.hwnd_main,
-                    entry.path.clone(),
-                    entry.name.clone(),
-                    entry.is_dir,
-                ));
-            }
+        if let Some(entry) = active.get_selected_entry()
+            && entry.name != ".."
+        {
+            selected_info = Some((
+                state.hwnd_main,
+                entry.path.clone(),
+                entry.name.clone(),
+                entry.is_dir,
+            ));
         }
     });
 
@@ -113,10 +113,10 @@ pub fn action_delete(permanently: bool) {
 
     with_state(|state| {
         let active = state.active_pane();
-        if let Some(entry) = active.get_selected_entry() {
-            if entry.name != ".." {
-                selected_info = Some((entry.path.clone(), entry.name.clone(), entry.is_dir));
-            }
+        if let Some(entry) = active.get_selected_entry()
+            && entry.name != ".."
+        {
+            selected_info = Some((entry.path.clone(), entry.name.clone(), entry.is_dir));
         }
     });
 
@@ -164,11 +164,11 @@ pub fn action_copy_to_opposite() {
 
     with_state(|state| {
         let src_entry = state.active_pane().get_selected_entry();
-        if let Some(entry) = src_entry {
-            if entry.name != ".." {
-                let dst_dir = state.opposite_pane().current_path.clone();
-                op_info = Some((entry.path.clone(), dst_dir, entry.name.clone()));
-            }
+        if let Some(entry) = src_entry
+            && entry.name != ".."
+        {
+            let dst_dir = state.opposite_pane().current_path.clone();
+            op_info = Some((entry.path.clone(), dst_dir, entry.name.clone()));
         }
     });
 
@@ -178,11 +178,11 @@ pub fn action_copy_to_opposite() {
     };
 
     // 同一フォルダ自己コピーガード
-    if let Some(src_parent) = src_path.parent() {
-        if src_parent == dst_dir {
-            show_error_dialog("コピー不可", "同一フォルダへのコピーはできません。");
-            return;
-        }
+    if let Some(src_parent) = src_path.parent()
+        && src_parent == dst_dir
+    {
+        show_error_dialog("コピー不可", "同一フォルダへのコピーはできません。");
+        return;
     }
 
     match fs::copy_entry(&src_path, &dst_dir) {
@@ -206,11 +206,11 @@ pub fn action_move_to_opposite() {
 
     with_state(|state| {
         let src_entry = state.active_pane().get_selected_entry();
-        if let Some(entry) = src_entry {
-            if entry.name != ".." {
-                let dst_dir = state.opposite_pane().current_path.clone();
-                op_info = Some((entry.path.clone(), dst_dir, entry.name.clone()));
-            }
+        if let Some(entry) = src_entry
+            && entry.name != ".."
+        {
+            let dst_dir = state.opposite_pane().current_path.clone();
+            op_info = Some((entry.path.clone(), dst_dir, entry.name.clone()));
         }
     });
 
@@ -220,11 +220,11 @@ pub fn action_move_to_opposite() {
     };
 
     // 同一フォルダ自己移動ガード
-    if let Some(src_parent) = src_path.parent() {
-        if src_parent == dst_dir {
-            show_error_dialog("移動不可", "同一フォルダへの移動はできません。");
-            return;
-        }
+    if let Some(src_parent) = src_path.parent()
+        && src_parent == dst_dir
+    {
+        show_error_dialog("移動不可", "同一フォルダへの移動はできません。");
+        return;
     }
 
     match fs::move_entry(&src_path, &dst_dir) {
@@ -246,24 +246,24 @@ pub fn action_move_to_opposite() {
 
 pub fn action_copy_selection() {
     with_state_mut(|state| {
-        if let Some(entry) = state.active_pane().get_selected_entry() {
-            if entry.name != ".." {
-                state.clipboard_paths = vec![entry.path.clone()];
-                state.is_cut_operation = false;
-                beep();
-            }
+        if let Some(entry) = state.active_pane().get_selected_entry()
+            && entry.name != ".."
+        {
+            state.clipboard_paths = vec![entry.path.clone()];
+            state.is_cut_operation = false;
+            beep();
         }
     });
 }
 
 pub fn action_cut_selection() {
     with_state_mut(|state| {
-        if let Some(entry) = state.active_pane().get_selected_entry() {
-            if entry.name != ".." {
-                state.clipboard_paths = vec![entry.path.clone()];
-                state.is_cut_operation = true;
-                beep();
-            }
+        if let Some(entry) = state.active_pane().get_selected_entry()
+            && entry.name != ".."
+        {
+            state.clipboard_paths = vec![entry.path.clone()];
+            state.is_cut_operation = true;
+            beep();
         }
     });
 }

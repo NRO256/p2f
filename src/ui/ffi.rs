@@ -95,6 +95,8 @@ pub(crate) const LVNI_FOCUSED: i32 = 0x0001;
 pub(crate) const NM_FIRST: UINT = 0;
 pub(crate) const NM_DBLCLK: UINT = NM_FIRST.wrapping_sub(3);
 pub(crate) const NM_RETURN: UINT = NM_FIRST.wrapping_sub(4);
+pub(crate) const NM_SETFOCUS: UINT = NM_FIRST.wrapping_sub(7);
+pub(crate) const NM_KILLFOCUS: UINT = NM_FIRST.wrapping_sub(8);
 pub(crate) const LVN_FIRST: UINT = 0u32.wrapping_sub(100);
 pub(crate) const LVN_ITEMCHANGED: UINT = LVN_FIRST.wrapping_sub(1);
 pub(crate) const LVN_KEYDOWN: UINT = LVN_FIRST.wrapping_sub(55);
@@ -305,6 +307,7 @@ unsafe extern "system" {
     pub(crate) fn DefWindowProcW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub(crate) fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
     pub(crate) fn UpdateWindow(hWnd: HWND) -> BOOL;
+    pub(crate) fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: BOOL) -> BOOL;
     pub(crate) fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: UINT, wMsgFilterMax: UINT) -> BOOL;
     pub(crate) fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
     pub(crate) fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;

@@ -166,7 +166,12 @@ impl Pane {
                 );
             }
 
-            // 項目が存在すれば選択・フォーカス状態を設定
+            // 再描画再開
+            SendMessageW(self.hwnd_list, WM_SETREDRAW, 1, 0);
+            InvalidateRect(self.hwnd_list, std::ptr::null(), 1);
+            UpdateWindow(self.hwnd_list);
+
+            // 描画再開後に項目が存在すれば選択・フォーカス状態を設定
             if !self.entries.is_empty() {
                 if target_idx >= self.entries.len() {
                     target_idx = 0;
@@ -174,9 +179,6 @@ impl Pane {
                 self.cursor_idx = target_idx;
                 self.select_item(target_idx);
             }
-
-            // 再描画再開
-            SendMessageW(self.hwnd_list, WM_SETREDRAW, 1, 0);
         }
     }
 
@@ -207,7 +209,22 @@ impl Pane {
         }
 
         let sel_idx = unsafe {
-            SendMessageW(self.hwnd_list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM)
+            let focused = SendMessageW(
+                self.hwnd_list,
+                LVM_GETNEXTITEM,
+                (-1isize) as usize,
+                LVNI_FOCUSED as LPARAM,
+            );
+            if focused >= 0 {
+                focused
+            } else {
+                SendMessageW(
+                    self.hwnd_list,
+                    LVM_GETNEXTITEM,
+                    (-1isize) as usize,
+                    LVNI_SELECTED as LPARAM,
+                )
+            }
         };
         if sel_idx >= 0 && (sel_idx as usize) < self.entries.len() {
             Some(&self.entries[sel_idx as usize])

@@ -6,7 +6,9 @@ pub fn to_pcwstr(s: &str) -> Vec<u16> {
     v
 }
 
-pub fn from_wide_ptr(ptr: *const u16) -> String {
+/// # Safety
+/// `ptr` must be null or point to a valid null-terminated UTF-16 sequence.
+pub(crate) unsafe fn from_wide_ptr(ptr: *const u16) -> String {
     if ptr.is_null() {
         return String::new();
     }

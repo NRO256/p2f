@@ -245,7 +245,7 @@ fn confirm_dialog(h_edit: HWND, hwnd_dlg: HWND) {
         unsafe {
             GetWindowTextW(h_edit, buf.as_mut_ptr(), len + 1);
         }
-        let text = from_wide_ptr(buf.as_ptr());
+        let text = unsafe { from_wide_ptr(buf.as_ptr()) };
         let trimmed = text.trim();
         if !trimmed.is_empty() {
             DIALOG_RESULT.with(|r| *r.borrow_mut() = Some(trimmed.to_string()));

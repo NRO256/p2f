@@ -233,6 +233,7 @@ pub fn rename_entry(old_path: &Path, new_name: &str) -> Result<PathBuf, String> 
 
 pub fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     struct SHFILEOPSTRUCTW {
         hwnd: isize,
         w_func: u32,
