@@ -6,6 +6,13 @@ pub fn to_pcwstr(s: &str) -> Vec<u16> {
     v
 }
 
+pub fn encode_utf16_into(s: &str, buf: &mut Vec<u16>) -> *mut u16 {
+    buf.clear();
+    buf.extend(s.encode_utf16());
+    buf.push(0);
+    buf.as_mut_ptr()
+}
+
 /// # Safety
 /// `ptr` must be null or point to a valid null-terminated UTF-16 sequence.
 pub(crate) unsafe fn from_wide_ptr(ptr: *const u16) -> String {

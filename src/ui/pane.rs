@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::fs::{self, FileEntry};
 use super::ffi::*;
-use super::helpers::to_pcwstr;
+use super::helpers::{encode_utf16_into, show_error_dialog, to_pcwstr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneSide {
@@ -68,6 +68,21 @@ impl Pane {
         self.load_directory(&path)
     }
 
+    pub fn go_parent(&mut self) {
+        let current = self.current_path.clone();
+        if let Some(parent) = current.parent() {
+            self.last_entered_dir_name = current
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string());
+            let p = parent.to_path_buf();
+            if let Err(e) = self.load_directory(&p) {
+                show_error_dialog("フォルダ移動エラー", &e);
+            } else {
+                self.set_focus();
+            }
+        }
+    }
+
     pub fn populate_listview(&mut self) {
         if self.hwnd_list == 0 {
             return;
@@ -91,13 +106,16 @@ impl Pane {
             }
             self.last_entered_dir_name = None;
 
+            let mut buf: Vec<u16> = Vec::with_capacity(128);
+            let mut size_buf = String::with_capacity(24);
+
             for (idx, entry) in self.entries.iter().enumerate() {
-                let name_w = to_pcwstr(&entry.name);
+                let name_ptr = encode_utf16_into(&entry.name, &mut buf);
                 let lv_item = LVITEMW {
                     mask: LVIF_TEXT,
                     iItem: idx as i32,
                     iSubItem: 0,
-                    pszText: name_w.as_ptr() as *mut u16,
+                    pszText: name_ptr,
                     ..Default::default()
                 };
 
@@ -109,61 +127,31 @@ impl Pane {
                 );
 
                 // サブアイテム1: サイズ
-                let size_str = if entry.is_dir {
-                    if entry.name == ".." {
-                        String::new()
-                    } else {
-                        "<DIR>".to_string()
-                    }
+                size_buf.clear();
+                let size_str: &str = if entry.is_dir {
+                    if entry.name == ".." { "" } else { "<DIR>" }
                 } else {
-                    fs::format_size(entry.size)
+                    size_buf = fs::format_size(entry.size);
+                    &size_buf
                 };
-                let size_w = to_pcwstr(&size_str);
-                let lv_sub1 = LVITEMW {
-                    mask: LVIF_TEXT,
-                    iItem: idx as i32,
-                    iSubItem: 1,
-                    pszText: size_w.as_ptr() as *mut u16,
-                    ..Default::default()
-                };
-                SendMessageW(
-                    self.hwnd_list,
-                    LVM_SETITEMW,
-                    0,
-                    &raw const lv_sub1 as LPARAM,
-                );
 
-                // サブアイテム2: 更新日時
-                let date_w = to_pcwstr(&entry.modified_str);
-                let lv_sub2 = LVITEMW {
-                    mask: LVIF_TEXT,
-                    iItem: idx as i32,
-                    iSubItem: 2,
-                    pszText: date_w.as_ptr() as *mut u16,
-                    ..Default::default()
-                };
-                SendMessageW(
-                    self.hwnd_list,
-                    LVM_SETITEMW,
-                    0,
-                    &raw const lv_sub2 as LPARAM,
-                );
-
-                // サブアイテム3: 属性
-                let attr_w = to_pcwstr(&entry.attr_str);
-                let lv_sub3 = LVITEMW {
-                    mask: LVIF_TEXT,
-                    iItem: idx as i32,
-                    iSubItem: 3,
-                    pszText: attr_w.as_ptr() as *mut u16,
-                    ..Default::default()
-                };
-                SendMessageW(
-                    self.hwnd_list,
-                    LVM_SETITEMW,
-                    0,
-                    &raw const lv_sub3 as LPARAM,
-                );
+                let sub_texts = [size_str, entry.modified_str.as_str(), entry.attr_str.as_str()];
+                for (sub_offset, text) in sub_texts.iter().enumerate() {
+                    let sub_ptr = encode_utf16_into(text, &mut buf);
+                    let lv_sub = LVITEMW {
+                        mask: LVIF_TEXT,
+                        iItem: idx as i32,
+                        iSubItem: (sub_offset + 1) as i32,
+                        pszText: sub_ptr,
+                        ..Default::default()
+                    };
+                    SendMessageW(
+                        self.hwnd_list,
+                        LVM_SETITEMW,
+                        0,
+                        &raw const lv_sub as LPARAM,
+                    );
+                }
             }
 
             // 再描画再開
@@ -232,6 +220,74 @@ impl Pane {
             Some(&self.entries[self.cursor_idx])
         } else {
             None
+        }
+    }
+
+    pub fn get_selected_entries(&self) -> Vec<&FileEntry> {
+        let mut result = Vec::new();
+        if self.hwnd_list == 0 || self.entries.is_empty() {
+            return result;
+        }
+        let mut idx: isize = -1;
+        loop {
+            idx = unsafe {
+                SendMessageW(
+                    self.hwnd_list,
+                    LVM_GETNEXTITEM,
+                    idx as usize,
+                    LVNI_SELECTED as LPARAM,
+                )
+            };
+            if idx < 0 {
+                break;
+            }
+            let uidx = idx as usize;
+            if uidx < self.entries.len() {
+                result.push(&self.entries[uidx]);
+            }
+        }
+        result
+    }
+
+    pub fn get_actionable_selected_entries(&self) -> Vec<&FileEntry> {
+        self.get_selected_entries()
+            .into_iter()
+            .filter(|e| e.name != "..")
+            .collect()
+    }
+
+    pub fn select_all(&self) {
+        if self.hwnd_list == 0 || self.entries.is_empty() {
+            return;
+        }
+        unsafe {
+            let sel_state = LVITEMW {
+                state: LVIS_SELECTED,
+                stateMask: LVIS_SELECTED,
+                ..Default::default()
+            };
+            SendMessageW(
+                self.hwnd_list,
+                LVM_SETITEMSTATE,
+                (-1isize) as usize,
+                &raw const sel_state as LPARAM,
+            );
+            // 親フォルダ移動項目("..")は全選択の対象外とする
+            if let Some(first) = self.entries.first()
+                && first.name == ".."
+            {
+                let unsel_state = LVITEMW {
+                    state: 0,
+                    stateMask: LVIS_SELECTED,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    self.hwnd_list,
+                    LVM_SETITEMSTATE,
+                    0,
+                    &raw const unsel_state as LPARAM,
+                );
+            }
         }
     }
 

@@ -4,6 +4,7 @@ pub mod dialogs;
 pub mod ffi;
 pub mod helpers;
 pub mod layout;
+pub mod menu;
 pub mod pane;
 pub mod state;
 pub mod wndproc;
@@ -157,6 +158,12 @@ fn handle_pre_translate_key(msg: &MSG) -> bool {
         return true;
     }
 
+    // Alt+上矢印: 親フォルダへ移動
+    if is_alt && !is_ctrl && !is_shift && vkey == VK_UP {
+        actions::action_go_parent();
+        return true;
+    }
+
     // Tabキー: ペイン切り替え（左右リスト間）
     if !is_alt && !is_ctrl && vkey == VK_TAB {
         with_state_mut(|state| {
@@ -165,8 +172,8 @@ fn handle_pre_translate_key(msg: &MSG) -> bool {
         return true;
     }
 
-    // Ctrl+L または Alt+D: アドレス欄へフォーカス
-    if (is_ctrl && vkey == 0x4C) || (is_alt && vkey == 0x44) {
+    // Ctrl+L: アドレス欄へフォーカス（Alt+Dはドライブメニューと競合するため廃止）
+    if is_ctrl && !is_alt && !is_shift && vkey == 0x4C {
         with_state(|state| {
             let active = state.active_pane();
             if active.hwnd_edit != 0 {
@@ -230,6 +237,12 @@ fn handle_pre_translate_key(msg: &MSG) -> bool {
                 };
                 pane.set_focus();
                 edit_handled = true;
+            } else if is_ctrl && !is_alt && !is_shift && vkey == 0x41 {
+                // Ctrl+A: アドレス欄テキスト全選択
+                unsafe {
+                    SendMessageW(current_focus, 0x00B1, 0, -1); // EM_SETSEL
+                }
+                edit_handled = true;
             }
         }
     });
@@ -246,6 +259,13 @@ fn handle_pre_translate_key(msg: &MSG) -> bool {
     });
 
     if is_list_focus {
+        // Enter: フォルダを開く / ファイルをWindowsの規定値で実行
+        if !is_alt && !is_ctrl && !is_shift && vkey == VK_RETURN {
+            let active_side = with_state(|state| state.active_side).unwrap_or(PaneSide::Left);
+            wndproc::handle_item_activated(active_side);
+            return true;
+        }
+
         // F2: リネーム
         if vkey == VK_F2 {
             actions::action_rename();
@@ -253,7 +273,7 @@ fn handle_pre_translate_key(msg: &MSG) -> bool {
         }
 
         // F5: 反対ペインへ直接コピー
-        if !is_alt && !is_ctrl && vkey == VK_F5 {
+        if !is_alt && !is_ctrl && !is_shift && vkey == VK_F5 {
             actions::action_copy_to_opposite();
             return true;
         }
@@ -302,10 +322,13 @@ fn handle_pre_translate_key(msg: &MSG) -> bool {
 
         // Ctrl+R: 最新の情報に更新（リフレッシュ）
         if is_ctrl && !is_alt && vkey == 0x52 {
-            with_state_mut(|state| {
-                let _ = state.active_pane_mut().refresh();
-                state.update_title_and_status();
-            });
+            actions::action_refresh();
+            return true;
+        }
+
+        // Ctrl+A: すべて選択
+        if is_ctrl && !is_alt && !is_shift && vkey == 0x41 {
+            actions::action_select_all();
             return true;
         }
     }
@@ -316,7 +339,7 @@ fn handle_pre_translate_key(msg: &MSG) -> bool {
 fn parse_user_path(input: &str) -> PathBuf {
     let trimmed = input.trim();
     // "c:" または "d:" の場合はルート "C:\" に正規化
-    if trimmed.len() == 2 && trimmed.ends_with(':') {
+    if trimmed.len() == 2 && trimmed.ends_with(':') && trimmed.as_bytes()[0].is_ascii_alphabetic() {
         let drive = trimmed.chars().next().unwrap().to_ascii_uppercase();
         return PathBuf::from(format!("{drive}:\\"));
     }

@@ -12,14 +12,32 @@ unsafe extern "system" {
     fn StrCmpLogicalW(psz1: *const u16, psz2: *const u16) -> i32;
 }
 
-pub fn natural_cmp(s1: &str, s2: &str) -> std::cmp::Ordering {
-    let mut u1: Vec<u16> = s1.encode_utf16().collect();
-    u1.push(0);
-    let mut u2: Vec<u16> = s2.encode_utf16().collect();
-    u2.push(0);
+fn with_wide_z<F, R>(s: &str, f: F) -> R
+where
+    F: FnOnce(*const u16) -> R,
+{
+    let mut stack_buf = [0u16; 128];
+    let mut len = 0usize;
+    for unit in s.encode_utf16() {
+        if len + 1 >= stack_buf.len() {
+            let mut heap_buf: Vec<u16> = s.encode_utf16().collect();
+            heap_buf.push(0);
+            return f(heap_buf.as_ptr());
+        }
+        stack_buf[len] = unit;
+        len += 1;
+    }
+    stack_buf[len] = 0;
+    f(stack_buf.as_ptr())
+}
 
-    let res = unsafe { StrCmpLogicalW(u1.as_ptr(), u2.as_ptr()) };
-    res.cmp(&0)
+pub fn natural_cmp(s1: &str, s2: &str) -> std::cmp::Ordering {
+    with_wide_z(s1, |p1| {
+        with_wide_z(s2, |p2| {
+            let res = unsafe { StrCmpLogicalW(p1, p2) };
+            res.cmp(&0)
+        })
+    })
 }
 
 pub fn list_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
@@ -335,4 +353,132 @@ pub fn copy_entry(src: &Path, dst_dir: &Path) -> Result<(), String> {
 
     copy_recursive(src, &target).map_err(|e| format!("コピー失敗: {e}"))?;
     Ok(())
+}
+
+#[allow(dead_code)]
+pub const DRIVE_UNKNOWN: u32 = 0;
+pub const DRIVE_NO_ROOT_DIR: u32 = 1;
+pub const DRIVE_REMOVABLE: u32 = 2;
+pub const DRIVE_FIXED: u32 = 3;
+pub const DRIVE_REMOTE: u32 = 4;
+pub const DRIVE_CDROM: u32 = 5;
+pub const DRIVE_RAMDISK: u32 = 6;
+
+const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetLogicalDrives() -> u32;
+    fn GetDriveTypeW(lpRootPathName: *const u16) -> u32;
+    fn GetVolumeInformationW(
+        lpRootPathName: *const u16,
+        lpVolumeNameBuffer: *mut u16,
+        nVolumeNameSize: u32,
+        lpVolumeSerialNumber: *mut u32,
+        lpMaximumComponentLength: *mut u32,
+        lpFileSystemFlags: *mut u32,
+        lpFileSystemNameBuffer: *mut u16,
+        nFileSystemNameSize: u32,
+    ) -> i32;
+    fn SetErrorMode(uMode: u32) -> u32;
+}
+
+struct ErrorModeGuard(u32);
+
+impl Drop for ErrorModeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            SetErrorMode(self.0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveInfo {
+    pub letter: char,
+    #[allow(dead_code)]
+    pub root_path: PathBuf,
+    pub label: String,
+    pub kind_label: &'static str,
+}
+
+pub fn drive_type_label(drive_type: u32) -> &'static str {
+    match drive_type {
+        DRIVE_FIXED => "固定",
+        DRIVE_REMOVABLE => "リムーバブル",
+        DRIVE_REMOTE => "ネットワーク",
+        DRIVE_CDROM => "光学ドライブ",
+        DRIVE_RAMDISK => "RAMディスク",
+        _ => "不明",
+    }
+}
+
+pub fn list_drives() -> Vec<DriveInfo> {
+    let prev_mode = unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
+    let _guard = ErrorModeGuard(prev_mode);
+
+    let mask = unsafe { GetLogicalDrives() };
+    let mut drives = Vec::new();
+
+    for i in 0..26u8 {
+        if (mask & (1 << i)) == 0 {
+            continue;
+        }
+
+        let letter = (b'A' + i) as char;
+        let root_w: [u16; 4] = [letter as u16, b':' as u16, b'\\' as u16, 0];
+        let drive_type = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+        if drive_type == DRIVE_NO_ROOT_DIR {
+            continue;
+        }
+
+        let mut vol_name = [0u16; 261];
+        let ok = unsafe {
+            GetVolumeInformationW(
+                root_w.as_ptr(),
+                vol_name.as_mut_ptr(),
+                vol_name.len() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+
+        let label = if ok != 0 {
+            let end = vol_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(vol_name.len());
+            String::from_utf16_lossy(&vol_name[..end])
+        } else {
+            String::new()
+        };
+
+        drives.push(DriveInfo {
+            letter,
+            root_path: PathBuf::from(format!("{letter}:\\")),
+            label,
+            kind_label: drive_type_label(drive_type),
+        });
+    }
+
+    drives
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_drive_type_label() {
+        assert_eq!(drive_type_label(DRIVE_FIXED), "固定");
+        assert_eq!(drive_type_label(DRIVE_REMOVABLE), "リムーバブル");
+        assert_eq!(drive_type_label(DRIVE_REMOTE), "ネットワーク");
+        assert_eq!(drive_type_label(DRIVE_CDROM), "光学ドライブ");
+        assert_eq!(drive_type_label(DRIVE_RAMDISK), "RAMディスク");
+        assert_eq!(drive_type_label(DRIVE_UNKNOWN), "不明");
+        assert_eq!(drive_type_label(999), "不明");
+    }
 }

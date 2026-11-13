@@ -30,7 +30,6 @@ pub(crate) const WS_EX_CLIENTEDGE: DWORD = 0x0000_0200;
 pub(crate) const ES_AUTOHSCROLL: DWORD = 0x0080;
 
 pub(crate) const LVS_REPORT: DWORD = 0x0001;
-pub(crate) const LVS_SINGLESEL: DWORD = 0x0004;
 pub(crate) const LVS_SHOWSELALWAYS: DWORD = 0x0008;
 pub(crate) const LVS_EX_FULLROWSELECT: DWORD = 0x0000_0020;
 pub(crate) const LVS_EX_GRIDLINES: DWORD = 0x0000_0001;
@@ -39,7 +38,9 @@ pub(crate) const LVS_EX_DOUBLEBUFFER: DWORD = 0x0001_0000;
 pub(crate) const WM_CREATE: UINT = 0x0001;
 pub(crate) const WM_DESTROY: UINT = 0x0002;
 pub(crate) const WM_SIZE: UINT = 0x0005;
+pub(crate) const WM_ACTIVATE: UINT = 0x0006;
 pub(crate) const WM_SETFOCUS: UINT = 0x0007;
+pub(crate) const WA_INACTIVE: usize = 0;
 pub(crate) const WM_SETREDRAW: UINT = 0x000B;
 pub(crate) const WM_SETTEXT: UINT = 0x000C;
 pub(crate) const WM_GETTEXT: UINT = 0x000D;
@@ -51,8 +52,11 @@ pub(crate) const WM_KEYDOWN: UINT = 0x0100;
 pub(crate) const WM_KEYUP: UINT = 0x0101;
 pub(crate) const WM_SYSKEYDOWN: UINT = 0x0104;
 pub(crate) const WM_COMMAND: UINT = 0x0111;
+pub(crate) const WM_INITMENUPOPUP: UINT = 0x0117;
+pub(crate) const WM_CONTEXTMENU: UINT = 0x007B;
 pub(crate) const WM_DPICHANGED: UINT = 0x02E0;
 
+pub(crate) const SW_SHOWNORMAL: i32 = 1;
 pub(crate) const SW_SHOW: i32 = 5;
 pub(crate) const CW_USEDEFAULT: i32 = 0x8000_0000_u32 as i32;
 
@@ -72,7 +76,9 @@ pub(crate) const LVM_GETITEMCOUNT: UINT = LVM_FIRST + 4;
 pub(crate) const LVM_GETNEXTITEM: UINT = LVM_FIRST + 12;
 pub(crate) const LVM_SETITEMSTATE: UINT = LVM_FIRST + 43;
 pub(crate) const LVM_ENSUREVISIBLE: UINT = LVM_FIRST + 19;
+pub(crate) const LVM_GETITEMRECT: UINT = LVM_FIRST + 14;
 pub(crate) const LVM_SETCOLUMNWIDTH: UINT = LVM_FIRST + 30;
+pub(crate) const LVIR_BOUNDS: i32 = 0;
 
 pub(crate) const LVCF_FMT: UINT = 0x0001;
 pub(crate) const LVCF_WIDTH: UINT = 0x0002;
@@ -112,6 +118,7 @@ pub(crate) const VK_RETURN: usize = 0x0D;
 pub(crate) const VK_BACK: usize = 0x08;
 pub(crate) const VK_ESCAPE: usize = 0x1B;
 pub(crate) const VK_SPACE: usize = 0x20;
+pub(crate) const VK_UP: usize = 0x26;
 pub(crate) const VK_DELETE: usize = 0x2E;
 pub(crate) const VK_F2: usize = 0x71;
 pub(crate) const VK_F5: usize = 0x74;
@@ -126,6 +133,22 @@ pub(crate) const MB_ICONQUESTION: UINT = 0x0000_0020;
 pub(crate) const MB_ICONWARNING: UINT = 0x0000_0030;
 pub(crate) const MB_ICONINFORMATION: UINT = 0x0000_0040;
 pub(crate) const IDYES: i32 = 6;
+
+// Menu Flags
+pub(crate) const MF_STRING: UINT = 0x0000_0000;
+pub(crate) const MF_CHECKED: UINT = 0x0000_0008;
+pub(crate) const MF_POPUP: UINT = 0x0000_0010;
+pub(crate) const MF_BYPOSITION: UINT = 0x0000_0400;
+pub(crate) const MF_SEPARATOR: UINT = 0x0000_0800;
+pub(crate) const MF_BYCOMMAND: UINT = 0x0000_0000;
+pub(crate) const MF_ENABLED: UINT = 0x0000_0000;
+pub(crate) const MF_GRAYED: UINT = 0x0000_0001;
+
+pub(crate) const TPM_LEFTALIGN: UINT = 0x0000;
+pub(crate) const TPM_RIGHTBUTTON: UINT = 0x0002;
+pub(crate) const TPM_RETURNCMD: UINT = 0x0100;
+
+pub(crate) const SEE_MASK_INVOKEIDLIST: DWORD = 0x0000_000C;
 
 #[repr(C)]
 pub(crate) struct WNDCLASSEXW {
@@ -287,6 +310,47 @@ pub(crate) struct LOGFONTW {
     pub lfFaceName: [u16; 32],
 }
 
+#[repr(C)]
+pub(crate) struct SHELLEXECUTEINFOW {
+    pub cbSize: DWORD,
+    pub fMask: DWORD,
+    pub hwnd: HWND,
+    pub lpVerb: *const u16,
+    pub lpFile: *const u16,
+    pub lpParameters: *const u16,
+    pub lpDirectory: *const u16,
+    pub nShow: i32,
+    pub hInstApp: isize,
+    pub lpIDList: *mut std::ffi::c_void,
+    pub lpClass: *const u16,
+    pub hkeyClass: isize,
+    pub dwHotKey: DWORD,
+    pub hIconOrMonitor: isize,
+    pub hProcess: isize,
+}
+
+impl Default for SHELLEXECUTEINFOW {
+    fn default() -> Self {
+        Self {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as DWORD,
+            fMask: 0,
+            hwnd: 0,
+            lpVerb: null_mut(),
+            lpFile: null_mut(),
+            lpParameters: null_mut(),
+            lpDirectory: null_mut(),
+            nShow: SW_SHOWNORMAL,
+            hInstApp: 0,
+            lpIDList: null_mut(),
+            lpClass: null_mut(),
+            hkeyClass: 0,
+            dwHotKey: 0,
+            hIconOrMonitor: 0,
+            hProcess: 0,
+        }
+    }
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     pub(crate) fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> u16;
@@ -320,6 +384,8 @@ unsafe extern "system" {
     pub(crate) fn MoveWindow(hWnd: HWND, X: i32, Y: i32, nWidth: i32, nHeight: i32, bRepaint: BOOL) -> BOOL;
     pub(crate) fn SetFocus(hWnd: HWND) -> HWND;
     pub(crate) fn GetFocus() -> HWND;
+    pub(crate) fn IsWindow(hWnd: HWND) -> BOOL;
+    pub(crate) fn IsChild(hWndParent: HWND, hWnd: HWND) -> BOOL;
     pub(crate) fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub(crate) fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub(crate) fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
@@ -327,6 +393,39 @@ unsafe extern "system" {
     pub(crate) fn MessageBeep(uType: UINT) -> BOOL;
     pub(crate) fn GetKeyState(nVirtKey: i32) -> i16;
     pub(crate) fn GetDpiForWindow(hwnd: HWND) -> UINT;
+    pub(crate) fn CreateMenu() -> HMENU;
+    pub(crate) fn CreatePopupMenu() -> HMENU;
+    pub(crate) fn AppendMenuW(hMenu: HMENU, uFlags: UINT, uIDNewItem: usize, lpNewItem: *const u16) -> BOOL;
+    pub(crate) fn DeleteMenu(hMenu: HMENU, uPosition: UINT, uFlags: UINT) -> BOOL;
+    pub(crate) fn GetMenuItemCount(hMenu: HMENU) -> i32;
+    pub(crate) fn SetMenu(hWnd: HWND, hMenu: HMENU) -> BOOL;
+    pub(crate) fn DestroyMenu(hMenu: HMENU) -> BOOL;
+    pub(crate) fn EnableMenuItem(hMenu: HMENU, uIDEnableItem: UINT, uEnable: UINT) -> BOOL;
+    pub(crate) fn TrackPopupMenu(
+        hMenu: HMENU,
+        uFlags: UINT,
+        x: i32,
+        y: i32,
+        nReserved: i32,
+        hWnd: HWND,
+        prcRect: *const RECT,
+    ) -> BOOL;
+    pub(crate) fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
+    pub(crate) fn ClientToScreen(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
+    pub(crate) fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    pub(crate) fn ShellExecuteW(
+        hwnd: HWND,
+        lpOperation: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShowCmd: i32,
+    ) -> isize;
+    pub(crate) fn ShellExecuteExW(pExecInfo: *mut SHELLEXECUTEINFOW) -> BOOL;
 }
 
 #[link(name = "kernel32")]

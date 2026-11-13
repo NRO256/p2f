@@ -50,13 +50,17 @@ pub fn prompt_input(
     let dlg_w = 420;
     let dlg_h = 160;
 
-    // 親ウィンドウ中央に配置
+    // 親ウィンドウ中央に配置（スクリーン座標）
+    let prev_focus = unsafe { GetFocus() };
     let mut parent_rect = RECT::default();
-    unsafe {
-        GetClientRect(hwnd_parent, &mut parent_rect);
-    }
-    let px = (parent_rect.right - dlg_w) / 2;
-    let py = (parent_rect.bottom - dlg_h) / 2;
+    let has_parent_rect = unsafe { GetWindowRect(hwnd_parent, &mut parent_rect) != 0 };
+    let (px, py) = if has_parent_rect {
+        let pw = parent_rect.right - parent_rect.left;
+        let ph = parent_rect.bottom - parent_rect.top;
+        (parent_rect.left + (pw - dlg_w) / 2, parent_rect.top + (ph - dlg_h) / 2)
+    } else {
+        (CW_USEDEFAULT, CW_USEDEFAULT)
+    };
 
     let hwnd_dlg = unsafe {
         CreateWindowExW(
@@ -64,8 +68,8 @@ pub fn prompt_input(
             class_name.as_ptr(),
             title_w.as_ptr(),
             WS_OVERLAPPEDWINDOW & !(0x0004_0000 | 0x0001_0000), // WS_THICKFRAME と WS_MAXIMIZEBOX を除外（固定サイズ）
-            if px > 0 { px } else { CW_USEDEFAULT },
-            if py > 0 { py } else { CW_USEDEFAULT },
+            px,
+            py,
             dlg_w,
             dlg_h,
             hwnd_parent,
@@ -167,20 +171,18 @@ pub fn prompt_input(
         }
     }
 
-    // 選択範囲の設定
+    // 選択範囲の設定（EM_SETSEL は UTF-16 コード単位の文字数を要求）
     if select_name_only && !default_text.is_empty() {
-        let name_len = if let Some(dot_idx) = default_text.rfind('.') {
-            if dot_idx > 0 {
-                dot_idx
-            } else {
-                default_text.len()
-            }
+        let name_utf16_len = if let Some(dot_idx) = default_text.rfind('.')
+            && dot_idx > 0
+        {
+            default_text[..dot_idx].encode_utf16().count()
         } else {
-            default_text.len()
+            default_text.encode_utf16().count()
         };
         // EM_SETSEL: wParam = start, lParam = end
         unsafe {
-            SendMessageW(h_edit, 0x00B1, 0, name_len as LPARAM);
+            SendMessageW(h_edit, 0x00B1, 0, name_utf16_len as LPARAM);
         }
     } else {
         unsafe {
@@ -231,8 +233,15 @@ pub fn prompt_input(
     }
 
     unsafe {
+        if hfont != 0 {
+            DeleteObject(hfont);
+        }
         EnableWindow(hwnd_parent, 1);
-        SetFocus(hwnd_parent);
+        if prev_focus != 0 && is_window_valid(prev_focus) {
+            SetFocus(prev_focus);
+        } else {
+            SetFocus(hwnd_parent);
+        }
     }
 
     DIALOG_RESULT.with(|r| r.borrow_mut().take())

@@ -38,10 +38,12 @@ where
 pub struct AppState {
     pub hwnd_main: HWND,
     pub hfont: HFONT,
+    pub h_drive_menu: HMENU,
     pub left_pane: Pane,
     pub right_pane: Pane,
     pub active_side: PaneSide,
     pub hwnd_status: HWND,
+    pub last_focus: HWND,
     pub clipboard_paths: Vec<PathBuf>,
     pub is_cut_operation: bool,
 }
@@ -54,10 +56,12 @@ impl AppState {
         Self {
             hwnd_main,
             hfont: 0,
+            h_drive_menu: 0,
             left_pane: left,
             right_pane: right,
             active_side: PaneSide::Left,
             hwnd_status: 0,
+            last_focus: 0,
             clipboard_paths: Vec::new(),
             is_cut_operation: false,
         }
@@ -134,10 +138,17 @@ impl AppState {
         let active = self.active_pane();
         let side_str = self.active_side.name_ja();
         let count = active.entries.len();
-        let sel_text = if let Some(entry) = active.get_selected_entry() {
-            format!("選択: {}", entry.name)
-        } else {
-            "選択なし".to_string()
+        let selected = active.get_selected_entries();
+        let sel_text = match selected.len() {
+            0 => "選択なし".to_string(),
+            1 => format!("選択: {}", selected[0].name),
+            n => {
+                if let Some(focused) = active.get_selected_entry() {
+                    format!("選択: {n} 件 (フォーカス: {})", focused.name)
+                } else {
+                    format!("選択: {n} 件")
+                }
+            }
         };
 
         let left_info = format!("左: {} 項目", self.left_pane.entries.len());

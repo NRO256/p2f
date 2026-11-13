@@ -1,10 +1,12 @@
 use std::panic::catch_unwind;
 use std::path::Path;
 
+use super::actions;
 use super::controls::*;
 use super::ffi::*;
 use super::helpers::*;
 use super::layout;
+use super::menu;
 use super::pane::PaneSide;
 use super::state::{with_state, with_state_mut};
 
@@ -23,27 +25,53 @@ pub(crate) unsafe extern "system" fn wnd_proc(
             on_size(hwnd);
             0
         }
+        WM_ACTIVATE => {
+            if (wparam & 0xFFFF) == WA_INACTIVE {
+                let h_focus = unsafe { GetFocus() };
+                if h_focus != 0 && unsafe { IsChild(hwnd, h_focus) != 0 } {
+                    with_state_mut(|state| {
+                        state.last_focus = h_focus;
+                    });
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SETFOCUS => {
+            let mut target = 0;
+            with_state(|state| {
+                if state.last_focus != 0
+                    && unsafe { IsWindow(state.last_focus) != 0 && IsChild(hwnd, state.last_focus) != 0 }
+                {
+                    target = state.last_focus;
+                } else {
+                    target = state.active_pane().hwnd_list;
+                }
+            });
+            if target != 0 && unsafe { IsWindow(target) != 0 } {
+                unsafe {
+                    SetFocus(target);
+                }
+            }
+            0
+        }
         WM_NOTIFY => on_notify(hwnd, lparam),
-        WM_SYSKEYDOWN => {
-            // Alt+1: 左ペイン, Alt+2: 右ペイン
-            if wparam == 0x31 {
-                // '1'
-                with_state_mut(|state| {
-                    state.switch_to_side(PaneSide::Left);
-                });
-                return 0;
-            } else if wparam == 0x32 {
-                // '2'
-                with_state_mut(|state| {
-                    state.switch_to_side(PaneSide::Right);
-                });
+        WM_COMMAND => {
+            if lparam == 0 {
+                let cmd_id = wparam & 0xFFFF;
+                menu::handle_menu_command(hwnd, cmd_id);
                 return 0;
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        WM_COMMAND => {
-            // エディットコントロールでのEnter等の通知
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        WM_INITMENUPOPUP => {
+            menu::update_menu_states(wparam as HMENU);
+            0
+        }
+        WM_CONTEXTMENU => {
+            if !on_context_menu(hwnd, wparam as HWND, lparam) {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            0
         }
         WM_DPICHANGED => {
             on_dpi_changed(hwnd, lparam);
@@ -67,6 +95,7 @@ pub(crate) unsafe extern "system" fn wnd_proc(
 }
 
 fn on_create(hwnd: HWND) {
+    let (_h_menubar, h_drive_menu) = menu::create_main_menu_bar(hwnd);
     let hinst = unsafe { GetModuleHandleW(std::ptr::null_mut()) };
 
     // コントロール作成
@@ -96,6 +125,7 @@ fn on_create(hwnd: HWND) {
     with_state_mut(|state| {
         state.hwnd_main = hwnd;
         state.hfont = hfont;
+        state.h_drive_menu = h_drive_menu;
         state.left_pane.hwnd_edit = h_left_edit;
         state.left_pane.hwnd_list = h_left_list;
         state.right_pane.hwnd_edit = h_right_edit;
@@ -239,6 +269,8 @@ fn on_notify(_hwnd: HWND, lparam: LPARAM) -> LRESULT {
 }
 
 pub fn handle_item_activated(side: PaneSide) {
+    let mut file_to_open: Option<std::path::PathBuf> = None;
+
     with_state_mut(|state| {
         state.active_side = side;
         let pane = state.active_pane_mut();
@@ -249,20 +281,7 @@ pub fn handle_item_activated(side: PaneSide) {
 
             if is_dir {
                 if entry_name == ".." {
-                    // 親フォルダへ戻る
-                    let current = pane.current_path.clone();
-                    if let Some(parent) = current.parent() {
-                        let cur_dir_name = current
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string());
-                        pane.last_entered_dir_name = cur_dir_name;
-                        let p = parent.to_path_buf();
-                        if let Err(e) = pane.load_directory(&p) {
-                            show_error_dialog("フォルダ移動エラー", &e);
-                        } else {
-                            pane.set_focus();
-                        }
-                    }
+                    pane.go_parent();
                 } else {
                     // フォルダに入る
                     if let Err(e) = pane.load_directory(&entry_path) {
@@ -272,52 +291,124 @@ pub fn handle_item_activated(side: PaneSide) {
                     }
                 }
             } else {
-                // ファイル実行（関連付け起動）
-                open_file_with_default_app(&entry_path);
+                file_to_open = Some(entry_path);
             }
         }
         state.update_title_and_status();
     });
-}
 
-pub fn handle_listview_keydown(side: PaneSide, vkey: usize) {
-    match vkey {
-        VK_BACK => {
-            // BackSpace: 親フォルダへ戻る
-            with_state_mut(|state| {
-                state.active_side = side;
-                let pane = state.active_pane_mut();
-                let current = pane.current_path.clone();
-                if let Some(parent) = current.parent() {
-                    let cur_dir_name = current
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string());
-                    pane.last_entered_dir_name = cur_dir_name;
-                    let p = parent.to_path_buf();
-                    if let Err(e) = pane.load_directory(&p) {
-                        show_error_dialog("フォルダ移動エラー", &e);
-                    } else {
-                        pane.set_focus();
-                    }
-                }
-                state.update_title_and_status();
-            });
-        }
-        VK_F5 => {
-            // F5: リフレッシュ
-            with_state_mut(|state| {
-                state.active_side = side;
-                let _ = state.active_pane_mut().refresh();
-                state.update_title_and_status();
-            });
-        }
-        _ => {}
+    if let Some(path) = file_to_open {
+        open_file_with_default_app(&path);
     }
 }
 
+pub fn handle_listview_keydown(side: PaneSide, vkey: usize) {
+    if vkey == VK_BACK {
+        // BackSpace: 親フォルダへ戻る
+        with_state_mut(|state| {
+            state.active_side = side;
+        });
+        actions::action_go_parent();
+    }
+}
+
+fn on_context_menu(hwnd_main: HWND, hwnd_target: HWND, lparam: LPARAM) -> bool {
+    let mut target_info: Option<(PaneSide, HWND, i32)> = None;
+
+    with_state_mut(|state| {
+        let side = if hwnd_target == state.left_pane.hwnd_list {
+            Some(PaneSide::Left)
+        } else if hwnd_target == state.right_pane.hwnd_list {
+            Some(PaneSide::Right)
+        } else {
+            None
+        };
+
+        if let Some(s) = side {
+            if state.active_side != s {
+                state.active_side = s;
+                state.update_title_and_status();
+            }
+            let pane = state.active_pane();
+            let sel_idx = if pane.entries.is_empty() {
+                -1
+            } else {
+                pane.cursor_idx as i32
+            };
+            target_info = Some((s, pane.hwnd_list, sel_idx));
+        }
+    });
+
+    let (side, hwnd_list, sel_idx) = match target_info {
+        Some(info) => info,
+        None => return false,
+    };
+
+    let (x, y) = if lparam == -1 {
+        // キーボード操作（Applicationsキー / Shift+F10）
+        let mut pt = POINT::default();
+        let mut rc = RECT {
+            left: LVIR_BOUNDS,
+            ..Default::default()
+        };
+        let got_rect = if sel_idx >= 0 {
+            unsafe { SendMessageW(hwnd_list, LVM_GETITEMRECT, sel_idx as WPARAM, &raw mut rc as LPARAM) != 0 }
+        } else {
+            false
+        };
+
+        if got_rect {
+            pt.x = rc.left + 20;
+            pt.y = (rc.top + rc.bottom) / 2;
+        } else {
+            let mut client_rc = RECT::default();
+            unsafe {
+                GetClientRect(hwnd_list, &raw mut client_rc);
+            }
+            pt.x = (client_rc.left + client_rc.right) / 2;
+            pt.y = (client_rc.top + client_rc.bottom) / 2;
+        }
+        unsafe {
+            ClientToScreen(hwnd_list, &raw mut pt);
+        }
+        (pt.x, pt.y)
+    } else {
+        // マウス右クリック座標（スクリーン座標、マルチモニタの負座標対応のため i16 キャスト）
+        let x = (lparam & 0xFFFF) as i16 as i32;
+        let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+        (x, y)
+    };
+
+    menu::show_context_menu(hwnd_main, side, x, y);
+    true
+}
+
 fn open_file_with_default_app(path: &Path) {
-    let path_str = path.to_string_lossy();
-    let _ = std::process::Command::new("explorer")
-        .arg(path_str.as_ref())
-        .spawn();
+    let file_w = to_pcwstr(&path.to_string_lossy());
+    let dir_w = path.parent().map(|p| to_pcwstr(&p.to_string_lossy()));
+    let dir_ptr = dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+
+    let res = unsafe {
+        ShellExecuteW(
+            0,
+            std::ptr::null(),
+            file_w.as_ptr(),
+            std::ptr::null(),
+            dir_ptr,
+            SW_SHOWNORMAL,
+        )
+    };
+
+    if res <= 32 {
+        let detail = match res {
+            2 => "指定されたファイルが見つかりません。",
+            3 => "指定されたパスが見つかりません。",
+            5 => "アクセスが拒否されました。",
+            8 => "メモリが不足しています。",
+            26 => "共有違反が発生しました。",
+            27 | 31 => "このファイルの種類に関連付けられたアプリケーションがありません。",
+            _ => "Windowsの既定の方法でファイルを開けませんでした。",
+        };
+        show_error_dialog("ファイルの実行エラー", &format!("{detail}\n(コード: {res})"));
+    }
 }

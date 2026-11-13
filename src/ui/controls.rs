@@ -71,7 +71,7 @@ pub fn create_edit_control(hwnd_parent: HWND, id: usize, hinstance: HINSTANCE) -
 
 pub fn create_listview_control(hwnd_parent: HWND, id: usize, hinstance: HINSTANCE) -> HWND {
     let class_name = to_pcwstr("SysListView32");
-    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS;
+    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS;
     let hwnd = unsafe {
         CreateWindowExW(
             0,
