@@ -279,16 +279,18 @@ pub fn handle_item_activated(side: PaneSide) {
             let entry_path = entry.path.clone();
             let is_dir = entry.is_dir;
 
-            if is_dir {
-                if entry_name == ".." {
-                    pane.go_parent();
+            if is_dir && entry_name == ".." {
+                pane.go_parent();
+            } else if let Some(target_dir) = if is_dir {
+                Some(entry_path.clone())
+            } else {
+                // フォルダへのショートカット（.lnk）はExplorerではなくP2F内で開く
+                resolve_shortcut_target(&entry_path).filter(|p| p.is_dir())
+            } {
+                if let Err(e) = pane.load_directory(&target_dir) {
+                    show_error_dialog("フォルダ移動エラー", &e);
                 } else {
-                    // フォルダに入る
-                    if let Err(e) = pane.load_directory(&entry_path) {
-                        show_error_dialog("フォルダ移動エラー", &e);
-                    } else {
-                        pane.set_focus();
-                    }
+                    pane.set_focus();
                 }
             } else {
                 file_to_open = Some(entry_path);

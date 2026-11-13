@@ -67,4 +67,40 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base_dir);
     }
+
+    #[test]
+    fn test_resolve_shortcut_target() {
+        use p2f_lib::ui::helpers::resolve_shortcut_target;
+        use std::env::temp_dir;
+        use std::process::Command;
+
+        let base_dir = temp_dir().join("p2f_lnk_test");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let target_dir = base_dir.join("target_folder");
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let non_lnk = base_dir.join("note.txt");
+        std::fs::write(&non_lnk, b"hello").unwrap();
+        assert_eq!(resolve_shortcut_target(&non_lnk), None);
+
+        let missing_lnk = base_dir.join("missing.lnk");
+        assert_eq!(resolve_shortcut_target(&missing_lnk), None);
+
+        let lnk_path = base_dir.join("to_target.lnk");
+        let ps_script = format!(
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.Save()",
+            lnk_path.to_string_lossy().replace('\'', "''"),
+            target_dir.to_string_lossy().replace('\'', "''"),
+        );
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps_script])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let resolved = resolve_shortcut_target(&lnk_path);
+        assert_eq!(resolved, Some(target_dir.clone()));
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
 }

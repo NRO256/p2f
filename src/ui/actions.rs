@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 
 use crate::fs;
 use super::dialogs::prompt_input;
@@ -423,12 +425,55 @@ pub fn action_properties() {
     }
 }
 
-pub fn action_switch_drive(letter: char) {
-    let drive_root = PathBuf::from(format!("{letter}:\\"));
+pub fn action_run_as_admin() {
+    let mut target_info: Option<(HWND, PathBuf)> = None;
+
+    with_state(|state| {
+        let active = state.active_pane();
+        let entries = active.get_actionable_selected_entries();
+        if entries.len() == 1 && !entries[0].is_dir {
+            target_info = Some((state.hwnd_main, entries[0].path.clone()));
+        }
+    });
+
+    let (hwnd, path) = match target_info {
+        Some(info) => info,
+        None => return,
+    };
+
+    const ERROR_CANCELLED: DWORD = 1223;
+    let verb = to_pcwstr("runas");
+    let file = to_pcwstr(&path.to_string_lossy());
+    let dir_w = path.parent().map(|p| to_pcwstr(&p.to_string_lossy()));
+    let dir_ptr = dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+
+    let mut sei = SHELLEXECUTEINFOW {
+        hwnd,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpDirectory: dir_ptr,
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+
+    unsafe {
+        if ShellExecuteExW(&raw mut sei) == 0 {
+            let err = GetLastError();
+            if err != ERROR_CANCELLED {
+                show_error_dialog(
+                    "管理者として実行エラー",
+                    &format!("管理者権限で実行できませんでした。\n(コード: {err})"),
+                );
+            }
+        }
+    }
+}
+
+fn navigate_to_path(target: &Path, err_title: &str) {
     let err_msg = with_state_mut(|state| {
         let res = {
             let active = state.active_pane_mut();
-            let r = active.load_directory(&drive_root);
+            let r = active.load_directory(target);
             if r.is_ok() {
                 active.set_focus();
             }
@@ -440,7 +485,56 @@ pub fn action_switch_drive(letter: char) {
     .flatten();
 
     if let Some(e) = err_msg {
-        show_error_dialog("ドライブ移動エラー", &e);
+        show_error_dialog(err_title, &e);
+    }
+}
+
+fn get_known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
+    let mut raw_path: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(folder_id, 0, 0, &raw mut raw_path) };
+    if raw_path.is_null() {
+        return None;
+    }
+
+    let result = if hr == 0 {
+        let mut len = 0usize;
+        unsafe {
+            while *raw_path.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(raw_path, len);
+            Some(PathBuf::from(OsString::from_wide(slice)))
+        }
+    } else {
+        None
+    };
+
+    unsafe {
+        CoTaskMemFree(raw_path.cast());
+    }
+    result
+}
+
+pub fn action_switch_drive(letter: char) {
+    let drive_root = PathBuf::from(format!("{letter}:\\"));
+    navigate_to_path(&drive_root, "ドライブ移動エラー");
+}
+
+pub fn action_go_desktop() {
+    if let Some(path) = get_known_folder_path(&FOLDERID_DESKTOP) {
+        navigate_to_path(&path, "デスクトップ移動エラー");
+    } else {
+        show_error_dialog("デスクトップ移動エラー", "デスクトップのパスを取得できませんでした。");
+    }
+}
+
+pub fn action_go_user_profile() {
+    let path = get_known_folder_path(&FOLDERID_PROFILE)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
+    if let Some(path) = path {
+        navigate_to_path(&path, "ユーザーフォルダ移動エラー");
+    } else {
+        show_error_dialog("ユーザーフォルダ移動エラー", "ユーザーフォルダのパスを取得できませんでした。");
     }
 }
 
@@ -481,4 +575,171 @@ pub fn action_show_about() {
         スクリーンリーダーおよびキーボード操作に最適化されています。"
     );
     show_info_dialog("P2F について", &msg);
+}
+
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn enable_shutdown_privilege() -> Result<(), String> {
+    let mut token: HANDLE = 0;
+    let ok = unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &raw mut token,
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(format!("プロセストークンの取得に失敗しました (エラーコード: {err})。"));
+    }
+    let _token_guard = HandleGuard(token);
+
+    let priv_name = to_pcwstr("SeShutdownPrivilege");
+    let mut luid = LUID::default();
+    if unsafe { LookupPrivilegeValueW(std::ptr::null(), priv_name.as_ptr(), &raw mut luid) } == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(format!("シャットダウン特権の参照に失敗しました (エラーコード: {err})。"));
+    }
+
+    let tp = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    if unsafe {
+        AdjustTokenPrivileges(
+            token,
+            0,
+            &raw const tp,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        let err = unsafe { GetLastError() };
+        return Err(format!("シャットダウン特権の有効化に失敗しました (エラーコード: {err})。"));
+    }
+    let last_err = unsafe { GetLastError() };
+    if last_err != ERROR_SUCCESS {
+        return Err(format!("シャットダウン特権の付与が許可されませんでした (エラーコード: {last_err})。"));
+    }
+    Ok(())
+}
+
+fn confirm_and_run_power_action<F>(title: &str, msg: &str, is_warning: bool, op: F)
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    let hwnd_main = with_state(|state| state.hwnd_main).unwrap_or(0);
+    if !ask_confirm_default_no_dialog(hwnd_main, title, msg, is_warning) {
+        return;
+    }
+    if let Err(err) = op() {
+        show_error_dialog(title, &err);
+    }
+}
+
+pub fn action_power_sleep() {
+    confirm_and_run_power_action(
+        "スリープ",
+        "コンピューターをスリープ状態にしますか？",
+        false,
+        || {
+            let _ = enable_shutdown_privilege();
+            if unsafe { SetSuspendState(0, 0, 0) } == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(format!("スリープへの移行に失敗しました (エラーコード: {err})。"));
+            }
+            Ok(())
+        },
+    );
+}
+
+pub fn action_power_hibernate() {
+    confirm_and_run_power_action(
+        "休止状態",
+        "コンピューターを休止状態にしますか？",
+        false,
+        || {
+            let _ = enable_shutdown_privilege();
+            if unsafe { SetSuspendState(1, 0, 0) } == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(format!("休止状態への移行に失敗しました (エラーコード: {err})。"));
+            }
+            Ok(())
+        },
+    );
+}
+
+pub fn action_power_lock() {
+    if unsafe { LockWorkStation() } == 0 {
+        let err = unsafe { GetLastError() };
+        show_error_dialog(
+            "ロック",
+            &format!("画面のロックに失敗しました (エラーコード: {err})。"),
+        );
+    }
+}
+
+pub fn action_power_sign_out() {
+    confirm_and_run_power_action(
+        "サインアウト",
+        "現在のWindowsセッションからサインアウトしますか？\n保存されていない作業内容は失われる可能性があります。",
+        true,
+        || {
+            if unsafe { ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED) } == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(format!("サインアウトに失敗しました (エラーコード: {err})。"));
+            }
+            Ok(())
+        },
+    );
+}
+
+pub fn action_power_restart() {
+    confirm_and_run_power_action(
+        "再起動",
+        "コンピューターを再起動しますか？\n保存されていない作業内容は失われる可能性があります。",
+        true,
+        || {
+            enable_shutdown_privilege()?;
+            if unsafe { ExitWindowsEx(EWX_REBOOT, SHTDN_REASON_FLAG_PLANNED) } == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(format!("再起動に失敗しました (エラーコード: {err})。"));
+            }
+            Ok(())
+        },
+    );
+}
+
+pub fn action_power_shutdown() {
+    confirm_and_run_power_action(
+        "シャットダウン",
+        "コンピューターをシャットダウンしますか？\n保存されていない作業内容は失われる可能性があります。",
+        true,
+        || {
+            enable_shutdown_privilege()?;
+            if unsafe {
+                ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF, SHTDN_REASON_FLAG_PLANNED)
+            } == 0
+            {
+                let err = unsafe { GetLastError() };
+                return Err(format!("シャットダウンに失敗しました (エラーコード: {err})。"));
+            }
+            Ok(())
+        },
+    );
 }

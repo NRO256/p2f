@@ -17,6 +17,7 @@ pub const IDM_FILE_COPY_OPPOSITE: usize = 2007;
 pub const IDM_FILE_MOVE_OPPOSITE: usize = 2008;
 pub const IDM_FILE_PROPERTIES: usize = 2009;
 pub const IDM_FILE_EXIT: usize = 2010;
+pub const IDM_FILE_RUN_ADMIN: usize = 2011;
 
 pub const IDM_EDIT_COPY: usize = 2101;
 pub const IDM_EDIT_CUT: usize = 2102;
@@ -29,12 +30,21 @@ pub const IDM_VIEW_ADDRESS: usize = 2203;
 pub const IDM_VIEW_LEFT_PANE: usize = 2204;
 pub const IDM_VIEW_RIGHT_PANE: usize = 2205;
 pub const IDM_VIEW_TOGGLE_PANE: usize = 2206;
+pub const IDM_VIEW_DESKTOP: usize = 2207;
+pub const IDM_VIEW_USER_PROFILE: usize = 2208;
 
 pub const IDM_HELP_SHORTCUTS: usize = 2301;
 pub const IDM_HELP_ABOUT: usize = 2302;
 
 pub const IDM_DRIVE_BASE: usize = 2400;
 pub const IDM_DRIVE_MAX: usize = IDM_DRIVE_BASE + 25;
+
+pub const IDM_POWER_SLEEP: usize = 2501;
+pub const IDM_POWER_HIBERNATE: usize = 2502;
+pub const IDM_POWER_LOCK: usize = 2503;
+pub const IDM_POWER_SIGNOUT: usize = 2504;
+pub const IDM_POWER_RESTART: usize = 2505;
+pub const IDM_POWER_SHUTDOWN: usize = 2506;
 
 pub fn drive_letter_to_cmd_id(letter: char) -> Option<usize> {
     let upper = letter.to_ascii_uppercase();
@@ -60,6 +70,7 @@ struct MenuItemDef {
 
 const FILE_MENU_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { id: IDM_FILE_OPEN, label: "開く / 実行(&O)\tEnter" },
+    MenuItemDef { id: IDM_FILE_RUN_ADMIN, label: "管理者として実行(&A)" },
     MenuItemDef { id: IDM_FILE_NEW_FOLDER, label: "新規フォルダ(&N)\tF7" },
     MenuItemDef { id: IDM_FILE_NEW_FILE, label: "新規ファイル(&T)\tShift+F7" },
     MenuItemDef { id: 0, label: "" },
@@ -84,6 +95,9 @@ const EDIT_MENU_ITEMS: &[MenuItemDef] = &[
 
 const VIEW_MENU_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { id: IDM_VIEW_PARENT, label: "親フォルダへ(&U)\tAlt+↑ / BackSpace" },
+    MenuItemDef { id: IDM_VIEW_DESKTOP, label: "デスクトップ(&D)" },
+    MenuItemDef { id: IDM_VIEW_USER_PROFILE, label: "ユーザーフォルダ(&P)" },
+    MenuItemDef { id: 0, label: "" },
     MenuItemDef { id: IDM_VIEW_REFRESH, label: "最新の情報に更新(&R)\tCtrl+R" },
     MenuItemDef { id: IDM_VIEW_ADDRESS, label: "アドレス欄へ移動(&A)\tCtrl+L" },
     MenuItemDef { id: 0, label: "" },
@@ -95,6 +109,17 @@ const VIEW_MENU_ITEMS: &[MenuItemDef] = &[
 const HELP_MENU_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { id: IDM_HELP_SHORTCUTS, label: "キーボードショートカット一覧(&K)" },
     MenuItemDef { id: IDM_HELP_ABOUT, label: "バージョン情報(&A)" },
+];
+
+const POWER_MENU_ITEMS: &[MenuItemDef] = &[
+    MenuItemDef { id: IDM_POWER_SLEEP, label: "スリープ(&S)" },
+    MenuItemDef { id: IDM_POWER_HIBERNATE, label: "休止状態(&H)" },
+    MenuItemDef { id: 0, label: "" },
+    MenuItemDef { id: IDM_POWER_LOCK, label: "ロック(&L)" },
+    MenuItemDef { id: IDM_POWER_SIGNOUT, label: "サインアウト(&O)" },
+    MenuItemDef { id: 0, label: "" },
+    MenuItemDef { id: IDM_POWER_RESTART, label: "再起動(&R)" },
+    MenuItemDef { id: IDM_POWER_SHUTDOWN, label: "シャットダウン(&U)" },
 ];
 
 fn append_menu_items(hmenu: HMENU, items: &[MenuItemDef]) {
@@ -138,6 +163,13 @@ pub fn create_main_menu_bar(hwnd: HWND) -> (HMENU, HMENU) {
         if h_drive_menu != 0 {
             let title_w = to_pcwstr("ドライブ(&D)");
             AppendMenuW(h_menubar, MF_POPUP, h_drive_menu as usize, title_w.as_ptr());
+        }
+
+        let h_power = CreatePopupMenu();
+        if h_power != 0 {
+            append_menu_items(h_power, POWER_MENU_ITEMS);
+            let title_w = to_pcwstr("電源(&P)");
+            AppendMenuW(h_menubar, MF_POPUP, h_power as usize, title_w.as_ptr());
         }
 
         let h_help = CreatePopupMenu();
@@ -217,6 +249,7 @@ pub fn update_menu_states(h_popup: HMENU) {
 
     let mut has_selection = false;
     let mut actionable_count = 0usize;
+    let mut is_single_file = false;
     let mut has_any_selectable = false;
     let mut has_clipboard = false;
     let mut has_parent = false;
@@ -224,7 +257,9 @@ pub fn update_menu_states(h_popup: HMENU) {
     with_state(|state| {
         let active = state.active_pane();
         has_selection = active.get_selected_entry().is_some();
-        actionable_count = active.get_actionable_selected_entries().len();
+        let actionable = active.get_actionable_selected_entries();
+        actionable_count = actionable.len();
+        is_single_file = actionable_count == 1 && !actionable[0].is_dir;
         has_any_selectable = active.entries.iter().any(|e| e.name != "..");
         has_clipboard = !state.clipboard_paths.is_empty();
         has_parent = active.current_path.parent().is_some();
@@ -241,6 +276,7 @@ pub fn update_menu_states(h_popup: HMENU) {
     };
 
     set_enabled(IDM_FILE_OPEN, has_selection);
+    set_enabled(IDM_FILE_RUN_ADMIN, is_single_file);
     set_enabled(IDM_FILE_RENAME, is_single_actionable);
     set_enabled(IDM_FILE_DELETE_TRASH, has_actionable);
     set_enabled(IDM_FILE_DELETE_PERM, has_actionable);
@@ -258,6 +294,7 @@ pub fn update_menu_states(h_popup: HMENU) {
 
 pub fn show_context_menu(hwnd_main: HWND, side: PaneSide, x: i32, y: i32) {
     let mut actionable_count = 0usize;
+    let mut is_single_file = false;
     let mut is_parent_dotdot = false;
     let mut has_clipboard = false;
 
@@ -266,7 +303,9 @@ pub fn show_context_menu(hwnd_main: HWND, side: PaneSide, x: i32, y: i32) {
             PaneSide::Left => &state.left_pane,
             PaneSide::Right => &state.right_pane,
         };
-        actionable_count = pane.get_actionable_selected_entries().len();
+        let actionable = pane.get_actionable_selected_entries();
+        actionable_count = actionable.len();
+        is_single_file = actionable_count == 1 && !actionable[0].is_dir;
         if actionable_count == 0
             && let Some(entry) = pane.get_selected_entry()
             && entry.name == ".."
@@ -294,8 +333,14 @@ pub fn show_context_menu(hwnd_main: HWND, side: PaneSide, x: i32, y: i32) {
             } else {
                 MF_STRING | MF_GRAYED
             };
+            let admin_flag = if is_single_file {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
             let items: &[(usize, &str, UINT)] = &[
                 (IDM_FILE_OPEN, "開く / 実行(&O)", MF_STRING),
+                (IDM_FILE_RUN_ADMIN, "管理者として実行(&A)", admin_flag),
                 (0, "", MF_SEPARATOR),
                 (IDM_EDIT_COPY, "コピー(&C)", MF_STRING),
                 (IDM_EDIT_CUT, "切り取り(&X)", MF_STRING),
@@ -359,6 +404,7 @@ pub fn handle_menu_command(hwnd_main: HWND, cmd_id: usize) {
             let active_side = with_state(|state| state.active_side).unwrap_or(PaneSide::Left);
             handle_item_activated(active_side);
         }
+        IDM_FILE_RUN_ADMIN => actions::action_run_as_admin(),
         IDM_FILE_NEW_FOLDER => actions::action_new_folder(),
         IDM_FILE_NEW_FILE => actions::action_new_file(),
         IDM_FILE_RENAME => actions::action_rename(),
@@ -375,6 +421,8 @@ pub fn handle_menu_command(hwnd_main: HWND, cmd_id: usize) {
         IDM_EDIT_PASTE => actions::action_paste(),
         IDM_EDIT_SELECT_ALL => actions::action_select_all(),
         IDM_VIEW_PARENT => actions::action_go_parent(),
+        IDM_VIEW_DESKTOP => actions::action_go_desktop(),
+        IDM_VIEW_USER_PROFILE => actions::action_go_user_profile(),
         IDM_VIEW_REFRESH => actions::action_refresh(),
         IDM_VIEW_ADDRESS => actions::action_focus_address(),
         IDM_VIEW_LEFT_PANE => {
@@ -394,6 +442,12 @@ pub fn handle_menu_command(hwnd_main: HWND, cmd_id: usize) {
         }
         IDM_HELP_SHORTCUTS => actions::action_show_shortcuts(),
         IDM_HELP_ABOUT => actions::action_show_about(),
+        IDM_POWER_SLEEP => actions::action_power_sleep(),
+        IDM_POWER_HIBERNATE => actions::action_power_hibernate(),
+        IDM_POWER_LOCK => actions::action_power_lock(),
+        IDM_POWER_SIGNOUT => actions::action_power_sign_out(),
+        IDM_POWER_RESTART => actions::action_power_restart(),
+        IDM_POWER_SHUTDOWN => actions::action_power_shutdown(),
         id @ IDM_DRIVE_BASE..=IDM_DRIVE_MAX => {
             if let Some(letter) = cmd_id_to_drive_letter(id) {
                 actions::action_switch_drive(letter);
@@ -428,6 +482,7 @@ mod tests {
             "編集(&E)",
             "表示・移動(&V)",
             "ドライブ(&D)",
+            "電源(&P)",
             "ヘルプ(&H)",
         ];
         let mut top_seen = HashSet::new();
@@ -441,6 +496,7 @@ mod tests {
             FILE_MENU_ITEMS,
             EDIT_MENU_ITEMS,
             VIEW_MENU_ITEMS,
+            POWER_MENU_ITEMS,
             HELP_MENU_ITEMS,
         ];
         for group in groups {
