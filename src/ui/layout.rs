@@ -1,6 +1,7 @@
 use super::ffi::*;
+use super::helpers::get_window_dpi;
 
-pub fn relayout(
+pub(crate) fn relayout(
     hwnd_main: HWND,
     hwnd_left_edit: HWND,
     hwnd_left_list: HWND,
@@ -24,7 +25,7 @@ pub fn relayout(
         return;
     }
 
-    let dpi = unsafe { GetDpiForWindow(hwnd_main) };
+    let dpi = get_window_dpi(hwnd_main);
     let scale = (dpi as f32) / 96.0;
 
     let margin = (4.0 * scale) as i32;

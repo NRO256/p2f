@@ -1,60 +1,65 @@
 use std::ptr::null_mut;
 
 use super::ffi::*;
-use super::helpers::to_pcwstr;
+use super::helpers::{get_window_dpi, to_pcwstr};
 
-pub const IDC_LEFT_EDIT: usize = 1001;
-pub const IDC_LEFT_LIST: usize = 1002;
-pub const IDC_RIGHT_EDIT: usize = 1003;
-pub const IDC_RIGHT_LIST: usize = 1004;
-pub const IDC_STATUSBAR: usize = 1005;
+pub(crate) const IDC_LEFT_EDIT: usize = 1001;
+pub(crate) const IDC_LEFT_LIST: usize = 1002;
+pub(crate) const IDC_RIGHT_EDIT: usize = 1003;
+pub(crate) const IDC_RIGHT_LIST: usize = 1004;
+pub(crate) const IDC_STATUSBAR: usize = 1005;
 
-pub fn create_default_font(hwnd: HWND) -> HFONT {
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    let font_height = -((12 * dpi as i32) / 72);
-
-    let font_name = to_pcwstr("BIZ UDゴシック");
-    let mut lf = LOGFONTW {
-        lfHeight: font_height,
-        lfWidth: 0,
-        lfEscapement: 0,
-        lfOrientation: 0,
-        lfWeight: 400,
-        lfItalic: 0,
-        lfUnderline: 0,
-        lfStrikeOut: 0,
-        lfCharSet: 128, // SHIFTJIS_CHARSET
-        lfOutPrecision: 0,
-        lfClipPrecision: 0,
-        lfQuality: 5, // CLEARTYPE_QUALITY
-        lfPitchAndFamily: 0,
-        lfFaceName: [0; 32],
-    };
-
-    for (i, &ch) in font_name.iter().take(31).enumerate() {
-        lf.lfFaceName[i] = ch;
-    }
-
-    let hfont = unsafe { CreateFontIndirectW(&raw const lf) };
-    if hfont != 0 {
-        hfont
-    } else {
-        // フォールバック: Yu Gothic UI
-        let alt_name = to_pcwstr("Yu Gothic UI");
-        for (i, &ch) in alt_name.iter().take(31).enumerate() {
-            lf.lfFaceName[i] = ch;
-        }
-        unsafe { CreateFontIndirectW(&raw const lf) }
+fn set_logfont_face(lf: &mut LOGFONTW, name: &str) {
+    lf.lfFaceName.fill(0);
+    for (dst, unit) in lf.lfFaceName[..31].iter_mut().zip(name.encode_utf16()) {
+        *dst = unit;
     }
 }
 
-pub fn create_edit_control(hwnd_parent: HWND, id: usize, hinstance: HINSTANCE) -> HWND {
-    let class_name = to_pcwstr("Edit");
-    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL;
+pub(crate) fn create_default_font(hwnd: HWND) -> HFONT {
+    let dpi = get_window_dpi(hwnd);
+    let font_height = -((12 * dpi as i32) / 72);
+
+    let mut lf = LOGFONTW {
+        lfHeight: font_height,
+        lfWeight: 400,
+        lfCharSet: SHIFTJIS_CHARSET,
+        lfQuality: CLEARTYPE_QUALITY,
+        ..Default::default()
+    };
+
+    for font_name in ["BIZ UDゴシック", "Yu Gothic UI"] {
+        set_logfont_face(&mut lf, font_name);
+        let hfont = unsafe { CreateFontIndirectW(&raw const lf) };
+        if hfont != 0 {
+            return hfont;
+        }
+    }
+    0
+}
+
+pub(crate) fn apply_font_to_controls(controls: &[HWND], hfont: HFONT) {
+    for &ctl in controls {
+        if ctl != 0 {
+            unsafe {
+                SendMessageW(ctl, WM_SETFONT, hfont as WPARAM, 1);
+            }
+        }
+    }
+}
+
+fn create_zero_sized_child(
+    hwnd_parent: HWND,
+    class_name: &str,
+    style: DWORD,
+    id: usize,
+    hinstance: HINSTANCE,
+) -> HWND {
+    let class_w = to_pcwstr(class_name);
     unsafe {
         CreateWindowExW(
             0,
-            class_name.as_ptr(),
+            class_w.as_ptr(),
             null_mut(),
             style,
             0,
@@ -69,25 +74,14 @@ pub fn create_edit_control(hwnd_parent: HWND, id: usize, hinstance: HINSTANCE) -
     }
 }
 
-pub fn create_listview_control(hwnd_parent: HWND, id: usize, hinstance: HINSTANCE) -> HWND {
-    let class_name = to_pcwstr("SysListView32");
+pub(crate) fn create_edit_control(hwnd_parent: HWND, id: usize, hinstance: HINSTANCE) -> HWND {
+    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL;
+    create_zero_sized_child(hwnd_parent, "Edit", style, id, hinstance)
+}
+
+pub(crate) fn create_listview_control(hwnd_parent: HWND, id: usize, hinstance: HINSTANCE) -> HWND {
     let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SHOWSELALWAYS;
-    let hwnd = unsafe {
-        CreateWindowExW(
-            0,
-            class_name.as_ptr(),
-            null_mut(),
-            style,
-            0,
-            0,
-            0,
-            0,
-            hwnd_parent,
-            id as HMENU,
-            hinstance,
-            null_mut(),
-        )
-    };
+    let hwnd = create_zero_sized_child(hwnd_parent, "SysListView32", style, id, hinstance);
 
     if hwnd != 0 {
         unsafe {
@@ -116,27 +110,21 @@ fn add_listview_column(hwnd: HWND, col_idx: i32, text: &str, width: i32, fmt: i3
         ..Default::default()
     };
     unsafe {
-        SendMessageW(hwnd, LVM_INSERTCOLUMNW, col_idx as WPARAM, &raw const col as LPARAM);
+        SendMessageW(
+            hwnd,
+            LVM_INSERTCOLUMNW,
+            col_idx as WPARAM,
+            &raw const col as LPARAM,
+        );
     }
 }
 
-pub fn create_statusbar_control(hwnd_parent: HWND, id: usize, hinstance: HINSTANCE) -> HWND {
-    let class_name = to_pcwstr("msctls_statusbar32");
-    let style = WS_CHILD | WS_VISIBLE;
-    unsafe {
-        CreateWindowExW(
-            0,
-            class_name.as_ptr(),
-            null_mut(),
-            style,
-            0,
-            0,
-            0,
-            0,
-            hwnd_parent,
-            id as HMENU,
-            hinstance,
-            null_mut(),
-        )
-    }
+pub(crate) fn create_statusbar_control(hwnd_parent: HWND, id: usize, hinstance: HINSTANCE) -> HWND {
+    create_zero_sized_child(
+        hwnd_parent,
+        "msctls_statusbar32",
+        WS_CHILD | WS_VISIBLE,
+        id,
+        hinstance,
+    )
 }

@@ -1,11 +1,16 @@
 pub mod entry;
 
 use std::fs;
+use std::io::{Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
-pub use entry::FileEntry;
+pub use entry::{FileEntry, SortKey};
 
 #[link(name = "shlwapi")]
 unsafe extern "system" {
@@ -16,7 +21,7 @@ fn with_wide_z<F, R>(s: &str, f: F) -> R
 where
     F: FnOnce(*const u16) -> R,
 {
-    let mut stack_buf = [0u16; 128];
+    let mut stack_buf = [0u16; 260];
     let mut len = 0usize;
     for unit in s.encode_utf16() {
         if len + 1 >= stack_buf.len() {
@@ -40,216 +45,182 @@ pub fn natural_cmp(s1: &str, s2: &str) -> std::cmp::Ordering {
     })
 }
 
-pub fn list_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
+pub(crate) fn list_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
     let read_dir = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => return Err(format!("フォルダを開けません: {e}")),
     };
 
-    let mut dirs: Vec<FileEntry> = Vec::new();
-    let mut files: Vec<FileEntry> = Vec::new();
+    let mut entries: Vec<FileEntry> = Vec::new();
 
     // 親ディレクトリ「..」を先頭に追加（ルートでなければ）
     if let Some(parent) = dir.parent() {
-        dirs.push(FileEntry::new_parent_dir(parent.to_path_buf()));
+        entries.push(FileEntry::new_parent_dir(parent.to_path_buf()));
     }
 
     for entry_res in read_dir {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(_) => continue,
+        let Ok(entry) = entry_res else {
+            continue;
         };
 
-        let file_name = entry.file_name().to_string_lossy().to_string();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
-        let metadata = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
+        let Ok(metadata) = entry.metadata() else {
+            continue;
         };
 
         let is_dir = metadata.is_dir();
         let size = if is_dir { 0 } else { metadata.len() };
 
-        let modified_str = match metadata.modified() {
-            Ok(time) => format_system_time(time),
-            Err(_) => String::new(),
+        let (modified_str, modified_ms) = match metadata.modified() {
+            Ok(time) => match time.duration_since(std::time::UNIX_EPOCH) {
+                Ok(dur) => (format_unix_secs(dur.as_secs()), dur.as_millis() as u64),
+                Err(_) => (String::new(), 0),
+            },
+            Err(_) => (String::new(), 0),
         };
 
         let file_attributes = metadata.file_attributes();
+        let is_hidden = (file_attributes & 0x02) != 0;
         let attr_str = format_attributes(is_dir, file_attributes);
+        let ext_lower = FileEntry::extract_ext_lower(&file_name, is_dir);
 
-        let item = FileEntry {
+        entries.push(FileEntry {
             name: file_name,
             path,
             is_dir,
             size,
             modified_str,
+            modified_ms,
+            ext_lower,
+            is_hidden,
             attr_str,
-        };
-
-        if is_dir {
-            dirs.push(item);
-        } else {
-            files.push(item);
-        }
+        });
     }
 
-    // フォルダ（先頭の「..」を除く）とファイルをそれぞれ自然順（StrCmpLogicalW）でソート
-    if dirs.len() > 1 {
-        dirs[1..].sort_by(|a, b| natural_cmp(&a.name, &b.name));
-    }
-    files.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+    // 並び替えは呼び出し元の build_visible_entries で一括実施するためここではソートしない
+    Ok(entries)
+}
 
-    dirs.extend(files);
-    Ok(dirs)
+fn format_unix_secs(secs: u64) -> String {
+    // 簡易JST変換（+9時間 = 32400秒）
+    let jst_secs = secs + 9 * 3600;
+    let days = jst_secs / 86400;
+    let rem_secs = jst_secs % 86400;
+    let hours = rem_secs / 3600;
+    let minutes = (rem_secs % 3600) / 60;
+
+    let (year, month, day) = days_to_ymd(days);
+    format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}")
 }
 
 fn format_system_time(st: SystemTime) -> String {
-    // Windows 64-bit FILETIME変換
     use std::time::UNIX_EPOCH;
-    if let Ok(duration) = st.duration_since(UNIX_EPOCH) {
-        let secs = duration.as_secs();
-        // 簡易UTC/JST変換（またはOS標準ロケール表示）
-        // 秒数から 年-月-日 時:分 を計算（JST +9時間 = 32400秒）
-        let jst_secs = secs + 9 * 3600;
-        let days = jst_secs / 86400;
-        let rem_secs = jst_secs % 86400;
-        let hours = rem_secs / 3600;
-        let minutes = (rem_secs % 3600) / 60;
+    st.duration_since(UNIX_EPOCH)
+        .map(|d| format_unix_secs(d.as_secs()))
+        .unwrap_or_default()
+}
 
-        let (year, month, day) = days_to_ymd(days);
-        format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}")
+pub(crate) fn format_file_brief(path: &Path) -> String {
+    let Ok(meta) = fs::metadata(path) else {
+        return "詳細不明".to_string();
+    };
+    let size_str = if meta.is_dir() {
+        "フォルダ".to_string()
     } else {
-        String::new()
+        format_size(meta.len())
+    };
+    let modified = meta.modified().map(format_system_time).unwrap_or_default();
+    if modified.is_empty() {
+        size_str
+    } else {
+        format!("{size_str} ({modified})")
     }
 }
 
 fn days_to_ymd(days: u64) -> (i32, u32, u32) {
-    // 1970-01-01 からの日数計算
-    let mut y = 1970;
-    let mut d = days as i64;
-    loop {
-        let leap = is_leap_year(y);
-        let year_days = if leap { 366 } else { 365 };
-        if d < year_days {
-            break;
-        }
-        d -= year_days;
-        y += 1;
-    }
-
-    let leap = is_leap_year(y);
-    let mut m = 1;
-    let month_days = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    for &md in &month_days {
-        if d < md as i64 {
-            break;
-        }
-        d -= md as i64;
-        m += 1;
-    }
-
-    (y, m, (d + 1) as u32)
-}
-
-fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    // Howard Hinnant の定数時間グレゴリオ暦変換（1970-01-01 起点）
+    let z = days as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year as i32, m, d)
 }
 
 fn format_attributes(is_dir: bool, attrs: u32) -> String {
+    const ATTR_FLAGS: [(u32, char); 4] = [
+        (0x01, 'R'), // Readonly
+        (0x02, 'H'), // Hidden
+        (0x04, 'S'), // System
+        (0x20, 'A'), // Archive
+    ];
+
     let mut s = String::with_capacity(5);
-    if is_dir {
-        s.push('D');
-    } else {
-        s.push('-');
-    }
-    // Readonly: 0x01
-    if attrs & 0x01 != 0 {
-        s.push('R');
-    } else {
-        s.push('-');
-    }
-    // Hidden: 0x02
-    if attrs & 0x02 != 0 {
-        s.push('H');
-    } else {
-        s.push('-');
-    }
-    // System: 0x04
-    if attrs & 0x04 != 0 {
-        s.push('S');
-    } else {
-        s.push('-');
-    }
-    // Archive: 0x20
-    if attrs & 0x20 != 0 {
-        s.push('A');
-    } else {
-        s.push('-');
+    s.push(if is_dir { 'D' } else { '-' });
+    for (flag, ch) in ATTR_FLAGS {
+        s.push(if attrs & flag != 0 { ch } else { '-' });
     }
     s
 }
 
-pub fn format_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
+pub(crate) fn format_size_into(bytes: u64, buf: &mut String) {
+    use std::fmt::Write;
+    buf.clear();
+    let _ = if bytes < 1024 {
+        write!(buf, "{bytes} B")
     } else if bytes < 1024 * 1024 {
-        let kb = bytes as f64 / 1024.0;
-        format!("{kb:.1} KB")
+        write!(buf, "{:.1} KB", bytes as f64 / 1024.0)
     } else if bytes < 1024 * 1024 * 1024 {
-        let mb = bytes as f64 / (1024.0 * 1024.0);
-        format!("{mb:.1} MB")
+        write!(buf, "{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     } else {
-        let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        format!("{gb:.2} GB")
+        write!(buf, "{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    };
+}
+
+pub fn format_size(bytes: u64) -> String {
+    let mut buf = String::with_capacity(16);
+    format_size_into(bytes, &mut buf);
+    buf
+}
+
+fn ensure_target_absent(target: &Path) -> Result<(), String> {
+    if target.exists() {
+        return Err("同名のファイルまたはフォルダが既に存在します".to_string());
     }
+    Ok(())
 }
 
 pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
     let target = parent.join(name);
-    if target.exists() {
-        return Err("同名のファイルまたはフォルダが既に存在します".to_string());
-    }
+    ensure_target_absent(&target)?;
     fs::create_dir(&target).map_err(|e| format!("フォルダ作成失敗: {e}"))?;
     Ok(target)
 }
 
 pub fn create_empty_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
     let target = parent.join(name);
-    if target.exists() {
-        return Err("同名のファイルまたはフォルダが既に存在します".to_string());
-    }
+    ensure_target_absent(&target)?;
     fs::File::create(&target).map_err(|e| format!("ファイル作成失敗: {e}"))?;
     Ok(target)
 }
 
 pub fn rename_entry(old_path: &Path, new_name: &str) -> Result<PathBuf, String> {
-    let parent = match old_path.parent() {
-        Some(p) => p,
-        None => return Err("ルートフォルダの名前は変更できません".to_string()),
+    let Some(parent) = old_path.parent() else {
+        return Err("ルートフォルダの名前は変更できません".to_string());
     };
     let new_path = parent.join(new_name);
-    if new_path.exists() {
-        return Err("同名のファイルまたはフォルダが既に存在します".to_string());
-    }
+    ensure_target_absent(&new_path)?;
     fs::rename(old_path, &new_path).map_err(|e| format!("名前変更失敗: {e}"))?;
     Ok(new_path)
 }
 
-pub fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
+pub(crate) fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
     #[repr(C)]
     #[allow(clippy::upper_case_acronyms)]
     struct SHFILEOPSTRUCTW {
@@ -268,11 +239,7 @@ pub fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
         fn SHFileOperationW(lpFileOp: *mut SHFILEOPSTRUCTW) -> i32;
     }
 
-    let path_str = path.to_string_lossy();
-    let mut wide: Vec<u16> = path_str.encode_utf16().collect();
-    // SHFileOperationW は二重NULL終端が必須
-    wide.push(0);
-    wide.push(0);
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
 
     let mut op = SHFILEOPSTRUCTW {
         hwnd: 0,
@@ -287,82 +254,648 @@ pub fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
 
     let ret = unsafe { SHFileOperationW(&mut op) };
     if ret != 0 {
-        return Err(format!("ごみ箱への移動に失敗しました (エラーコード: {ret})"));
+        return Err(format!(
+            "ごみ箱への移動に失敗しました (エラーコード: {ret})"
+        ));
     }
     Ok(())
 }
 
-pub fn delete_permanently(path: &Path) -> Result<(), String> {
-    if path.is_dir() {
-        fs::remove_dir_all(path).map_err(|e| format!("フォルダ削除失敗: {e}"))?;
-    } else {
-        fs::remove_file(path).map_err(|e| format!("ファイル削除失敗: {e}"))?;
+pub fn delete_permanently_with_progress<P>(
+    path: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut P,
+) -> Result<bool, String>
+where
+    P: FnMut(&str, u64, usize),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
     }
-    Ok(())
-}
 
-pub fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if src.is_dir() {
-        fs::create_dir_all(dst)?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            let entry_path = entry.path();
-            let dest_child = dst.join(entry.file_name());
-            copy_recursive(&entry_path, &dest_child)?;
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("削除対象の参照失敗: {e}"))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let ft = meta.file_type();
+
+    if ft.is_dir() && !ft.is_symlink() {
+        let entries = fs::read_dir(path).map_err(|e| format!("フォルダ読み込み失敗: {e}"))?;
+        for entry_res in entries {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            let entry = entry_res.map_err(|e| format!("項目読み込み失敗: {e}"))?;
+            if !delete_permanently_with_progress(&entry.path(), cancel, on_progress)? {
+                return Ok(false);
+            }
         }
+        fs::remove_dir(path).map_err(|e| format!("フォルダ削除失敗: {e}"))?;
+        on_progress(&name, 0, 1);
+    } else if ft.is_dir() {
+        // ジャンクション・ディレクトリシンボリックリンクは中身へ潜らずリンクのみ削除
+        fs::remove_dir(path).map_err(|e| format!("リンク削除失敗: {e}"))?;
+        on_progress(&name, 0, 1);
     } else {
-        fs::copy(src, dst)?;
+        let size = meta.len();
+        fs::remove_file(path).map_err(|e| format!("ファイル削除失敗: {e}"))?;
+        on_progress(&name, size, 1);
     }
-    Ok(())
+
+    Ok(true)
 }
 
-pub fn move_entry(src: &Path, dst_dir: &Path) -> Result<(), String> {
-    let file_name = match src.file_name() {
-        Some(n) => n,
-        None => return Err("ファイル名が不正です".to_string()),
+pub fn estimate_operation_totals(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+    max_entries: usize,
+) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    let mut stack = Vec::new();
+
+    for path in paths {
+        if cancel.load(Ordering::Relaxed) || count >= max_entries {
+            return (count, bytes);
+        }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            if !ft.is_symlink() {
+                stack.push(path.clone());
+            }
+            count += 1;
+        } else {
+            count += 1;
+            bytes = bytes.saturating_add(meta.len());
+        }
+    }
+
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry_res in rd {
+            if cancel.load(Ordering::Relaxed) || count >= max_entries {
+                return (count, bytes);
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            count += 1;
+            if ft.is_dir() {
+                if !ft.is_symlink() {
+                    stack.push(p);
+                }
+            } else if ft.is_file() {
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+
+    (count, bytes)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictAction {
+    Overwrite,
+    OverwriteAll,
+    Skip,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransferStats {
+    pub completed_items: usize,
+    pub skipped_items: usize,
+    pub cancelled: bool,
+}
+
+impl TransferStats {
+    fn merge(&mut self, other: Self) {
+        self.completed_items += other.completed_items;
+        self.skipped_items += other.skipped_items;
+        self.cancelled |= other.cancelled;
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct TransferSession {
+    overwrite_all: bool,
+    cancelled: bool,
+}
+
+impl TransferSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    fn resolve_conflict<F>(&mut self, src: &Path, dst: &Path, on_conflict: &mut F) -> ConflictAction
+    where
+        F: FnMut(&Path, &Path) -> ConflictAction,
+    {
+        if self.cancelled {
+            return ConflictAction::Cancel;
+        }
+        if self.overwrite_all {
+            return ConflictAction::Overwrite;
+        }
+        let action = on_conflict(src, dst);
+        match action {
+            ConflictAction::OverwriteAll => {
+                self.overwrite_all = true;
+                ConflictAction::Overwrite
+            }
+            ConflictAction::Cancel => {
+                self.cancelled = true;
+                ConflictAction::Cancel
+            }
+            other => other,
+        }
+    }
+}
+
+fn components_equal_ignore_case(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
+}
+
+pub(crate) fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
+    let mut a_it = a.components();
+    let mut b_it = b.components();
+    loop {
+        match (a_it.next(), b_it.next()) {
+            (None, None) => return true,
+            (Some(ac), Some(bc)) => {
+                let s = ac.as_os_str().to_string_lossy();
+                let d = bc.as_os_str().to_string_lossy();
+                if !components_equal_ignore_case(&s, &d) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn is_same_or_descendant(src: &Path, dst_dir: &Path) -> bool {
+    let src_abs = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let dst_abs = fs::canonicalize(dst_dir).unwrap_or_else(|_| dst_dir.to_path_buf());
+    let mut src_it = src_abs.components();
+    let mut dst_it = dst_abs.components();
+    loop {
+        match (src_it.next(), dst_it.next()) {
+            (None, _) => return true,
+            (Some(_), None) => return false,
+            (Some(sc), Some(dc)) => {
+                let s = sc.as_os_str().to_string_lossy();
+                let d = dc.as_os_str().to_string_lossy();
+                if !components_equal_ignore_case(&s, &d) {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+fn resolve_transfer_target(src: &Path, dst_dir: &Path, op_label: &str) -> Result<PathBuf, String> {
+    let Some(file_name) = src.file_name() else {
+        return Err("ファイル名が不正です".to_string());
     };
     let target = dst_dir.join(file_name);
 
     // 同一パスのガード
-    if src == target {
-        return Err("同一フォルダへの移動はできません".to_string());
+    if paths_equal_ignore_case(src, &target) {
+        return Err(format!("同一フォルダへの{op_label}はできません"));
+    }
+    if src.is_dir() && is_same_or_descendant(src, dst_dir) {
+        return Err(format!(
+            "自分自身またはそのサブフォルダへ{op_label}することはできません"
+        ));
     }
 
-    // まず rename を試みる（同ドライブなら高速）
-    if fs::rename(src, &target).is_ok() {
-        return Ok(());
-    }
-
-    // 異なるドライブ間の場合はコピー＋削除
-    copy_recursive(src, &target).map_err(|e| format!("コピー失敗: {e}"))?;
-    delete_permanently(src).map_err(|e| format!("元ファイル削除失敗: {e}"))?;
-    Ok(())
+    Ok(target)
 }
 
-pub fn copy_entry(src: &Path, dst_dir: &Path) -> Result<(), String> {
-    let file_name = match src.file_name() {
-        Some(n) => n,
-        None => return Err("ファイル名が不正です".to_string()),
+const TRANSFER_CHUNK_SIZE: usize = 512 * 1024;
+
+struct TransferCtx<'a, F, P> {
+    session: &'a mut TransferSession,
+    cancel: &'a AtomicBool,
+    buf: &'a mut [u8],
+    on_conflict: &'a mut F,
+    on_progress: &'a mut P,
+}
+
+fn copy_file_chunked<P>(
+    src: &Path,
+    dst: &Path,
+    display_name: &str,
+    cancel: &AtomicBool,
+    buf: &mut [u8],
+    on_progress: &mut P,
+) -> Result<bool, String>
+where
+    P: FnMut(&str, u64, usize),
+{
+    let mut src_file = fs::File::open(src).map_err(|e| format!("コピー元を開けません: {e}"))?;
+    let mtime = src_file.metadata().ok().and_then(|m| m.modified().ok());
+    let mut dst_file =
+        fs::File::create(dst).map_err(|e| format!("コピー先を作成できません: {e}"))?;
+
+    on_progress(display_name, 0, 0);
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(dst_file);
+            let _ = fs::remove_file(dst);
+            return Ok(false);
+        }
+
+        let read_len = src_file
+            .read(buf)
+            .map_err(|e| format!("読み込み失敗: {e}"))?;
+        if read_len == 0 {
+            break;
+        }
+
+        if let Err(e) = dst_file.write_all(&buf[..read_len]) {
+            drop(dst_file);
+            let _ = fs::remove_file(dst);
+            return Err(format!("書き込み失敗: {e}"));
+        }
+        on_progress(display_name, read_len as u64, 0);
+    }
+
+    if let Some(time) = mtime {
+        let _ = dst_file.set_modified(time);
+    }
+
+    Ok(true)
+}
+
+fn transfer_file_with<F, P>(
+    src: &Path,
+    dst: &Path,
+    is_move: bool,
+    ctx: &mut TransferCtx<'_, F, P>,
+) -> Result<TransferStats, String>
+where
+    F: FnMut(&Path, &Path) -> ConflictAction,
+    P: FnMut(&str, u64, usize),
+{
+    let mut stats = TransferStats::default();
+    if ctx.session.is_cancelled() || ctx.cancel.load(Ordering::Relaxed) {
+        ctx.session.cancelled = true;
+        stats.cancelled = true;
+        return Ok(stats);
+    }
+
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+        if dst_meta.is_dir() {
+            return Err(format!(
+                "操作先に同名のフォルダが存在するため上書きできません: {}",
+                dst.display()
+            ));
+        }
+        match ctx.session.resolve_conflict(src, dst, ctx.on_conflict) {
+            ConflictAction::Overwrite | ConflictAction::OverwriteAll => {}
+            ConflictAction::Skip => {
+                stats.skipped_items = 1;
+                let skip_bytes = fs::symlink_metadata(src).map(|m| m.len()).unwrap_or(0);
+                (ctx.on_progress)(&name, skip_bytes, 1);
+                return Ok(stats);
+            }
+            ConflictAction::Cancel => {
+                stats.cancelled = true;
+                return Ok(stats);
+            }
+        }
+    }
+
+    if is_move && fs::rename(src, dst).is_ok() {
+        let moved_bytes = fs::symlink_metadata(dst).map(|m| m.len()).unwrap_or(0);
+        (ctx.on_progress)(&name, moved_bytes, 1);
+        stats.completed_items = 1;
+        return Ok(stats);
+    }
+
+    if !copy_file_chunked(src, dst, &name, ctx.cancel, ctx.buf, ctx.on_progress)? {
+        ctx.session.cancelled = true;
+        stats.cancelled = true;
+        return Ok(stats);
+    }
+
+    if is_move {
+        fs::remove_file(src).map_err(|e| format!("元ファイル削除失敗: {e}"))?;
+    }
+    (ctx.on_progress)(&name, 0, 1);
+    stats.completed_items = 1;
+    Ok(stats)
+}
+
+fn transfer_dir_with<F, P>(
+    src: &Path,
+    dst: &Path,
+    is_move: bool,
+    ctx: &mut TransferCtx<'_, F, P>,
+) -> Result<TransferStats, String>
+where
+    F: FnMut(&Path, &Path) -> ConflictAction,
+    P: FnMut(&str, u64, usize),
+{
+    let mut stats = TransferStats::default();
+    if ctx.session.is_cancelled() || ctx.cancel.load(Ordering::Relaxed) {
+        ctx.session.cancelled = true;
+        stats.cancelled = true;
+        return Ok(stats);
+    }
+
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let mut created_new_dir = false;
+    match fs::symlink_metadata(dst) {
+        Ok(dst_meta) => {
+            if !dst_meta.is_dir() {
+                return Err(format!(
+                    "操作先に同名のファイルが存在するためフォルダを統合できません: {}",
+                    dst.display()
+                ));
+            }
+        }
+        Err(_) => {
+            if is_move && fs::rename(src, dst).is_ok() {
+                (ctx.on_progress)(&name, 0, 1);
+                stats.completed_items = 1;
+                return Ok(stats);
+            }
+            fs::create_dir_all(dst).map_err(|e| format!("フォルダ作成失敗: {e}"))?;
+            created_new_dir = true;
+        }
+    }
+
+    let entries = fs::read_dir(src).map_err(|e| format!("フォルダ読み込み失敗: {e}"))?;
+    let mut child_count = 0usize;
+    for entry_res in entries {
+        if ctx.session.is_cancelled() || ctx.cancel.load(Ordering::Relaxed) {
+            ctx.session.cancelled = true;
+            stats.cancelled = true;
+            break;
+        }
+        let entry = entry_res.map_err(|e| format!("項目読み込み失敗: {e}"))?;
+        child_count += 1;
+        let child_src = entry.path();
+        let child_dst = dst.join(entry.file_name());
+        let child_stats = transfer_recursive_with(&child_src, &child_dst, is_move, ctx)?;
+        stats.merge(child_stats);
+        if stats.cancelled {
+            break;
+        }
+    }
+
+    if created_new_dir && child_count == 0 && !stats.cancelled {
+        (ctx.on_progress)(&name, 0, 1);
+        stats.completed_items += 1;
+    }
+
+    // 移動時はスキップやキャンセルが無い場合のみ空になった元フォルダを削除する
+    if is_move && stats.skipped_items == 0 && !stats.cancelled {
+        let is_empty = fs::read_dir(src)
+            .map(|mut rd| rd.next().is_none())
+            .unwrap_or(false);
+        if is_empty {
+            fs::remove_dir(src).map_err(|e| format!("元フォルダ削除失敗: {e}"))?;
+        }
+    }
+
+    Ok(stats)
+}
+
+fn transfer_recursive_with<F, P>(
+    src: &Path,
+    dst: &Path,
+    is_move: bool,
+    ctx: &mut TransferCtx<'_, F, P>,
+) -> Result<TransferStats, String>
+where
+    F: FnMut(&Path, &Path) -> ConflictAction,
+    P: FnMut(&str, u64, usize),
+{
+    let src_meta = fs::symlink_metadata(src).map_err(|e| format!("操作元の参照失敗: {e}"))?;
+    if src_meta.is_dir() {
+        transfer_dir_with(src, dst, is_move, ctx)
+    } else {
+        transfer_file_with(src, dst, is_move, ctx)
+    }
+}
+
+fn transfer_entry_with_progress<F, P>(
+    src: &Path,
+    dst_dir: &Path,
+    is_move: bool,
+    session: &mut TransferSession,
+    cancel: &AtomicBool,
+    on_conflict: &mut F,
+    on_progress: &mut P,
+) -> Result<TransferStats, String>
+where
+    F: FnMut(&Path, &Path) -> ConflictAction,
+    P: FnMut(&str, u64, usize),
+{
+    let op_label = if is_move { "移動" } else { "コピー" };
+    let target = resolve_transfer_target(src, dst_dir, op_label)?;
+    let mut buf = vec![0u8; TRANSFER_CHUNK_SIZE];
+    let mut ctx = TransferCtx {
+        session,
+        cancel,
+        buf: &mut buf,
+        on_conflict,
+        on_progress,
     };
-    let target = dst_dir.join(file_name);
-
-    // 同一パスのガード
-    if src == target {
-        return Err("同一フォルダへのコピーはできません".to_string());
-    }
-
-    copy_recursive(src, &target).map_err(|e| format!("コピー失敗: {e}"))?;
-    Ok(())
+    transfer_recursive_with(src, &target, is_move, &mut ctx)
 }
 
-#[allow(dead_code)]
-pub const DRIVE_UNKNOWN: u32 = 0;
-pub const DRIVE_NO_ROOT_DIR: u32 = 1;
-pub const DRIVE_REMOVABLE: u32 = 2;
-pub const DRIVE_FIXED: u32 = 3;
-pub const DRIVE_REMOTE: u32 = 4;
-pub const DRIVE_CDROM: u32 = 5;
-pub const DRIVE_RAMDISK: u32 = 6;
+pub fn move_entry_with_progress<F, P>(
+    src: &Path,
+    dst_dir: &Path,
+    session: &mut TransferSession,
+    cancel: &AtomicBool,
+    on_conflict: &mut F,
+    on_progress: &mut P,
+) -> Result<TransferStats, String>
+where
+    F: FnMut(&Path, &Path) -> ConflictAction,
+    P: FnMut(&str, u64, usize),
+{
+    transfer_entry_with_progress(
+        src,
+        dst_dir,
+        true,
+        session,
+        cancel,
+        on_conflict,
+        on_progress,
+    )
+}
+
+pub fn copy_entry_with_progress<F, P>(
+    src: &Path,
+    dst_dir: &Path,
+    session: &mut TransferSession,
+    cancel: &AtomicBool,
+    on_conflict: &mut F,
+    on_progress: &mut P,
+) -> Result<TransferStats, String>
+where
+    F: FnMut(&Path, &Path) -> ConflictAction,
+    P: FnMut(&str, u64, usize),
+{
+    transfer_entry_with_progress(
+        src,
+        dst_dir,
+        false,
+        session,
+        cancel,
+        on_conflict,
+        on_progress,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveOutcome {
+    Completed,
+    Cancelled,
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn run_tar_with_cancel(
+    cmd: &mut Command,
+    cancel: &AtomicBool,
+    on_tick: &mut dyn FnMut(u64),
+    cleanup_on_cancel: Option<&Path>,
+    err_prefix: &str,
+) -> Result<ArchiveOutcome, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("{err_prefix}: tar.exe の起動に失敗しました: {e}"))?;
+
+    let started = Instant::now();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(p) = cleanup_on_cancel {
+                let _ = fs::remove_file(p);
+            }
+            return Ok(ArchiveOutcome::Cancelled);
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(ArchiveOutcome::Completed);
+                }
+                let stderr_msg = child
+                    .stderr
+                    .take()
+                    .and_then(|mut s| {
+                        let mut buf = Vec::new();
+                        s.read_to_end(&mut buf).ok()?;
+                        Some(String::from_utf8_lossy(&buf).trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let code_desc = status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "不明".to_string());
+                if stderr_msg.is_empty() {
+                    return Err(format!("{err_prefix} (終了コード: {code_desc})"));
+                }
+                return Err(format!("{err_prefix}: {stderr_msg}"));
+            }
+            Ok(None) => {
+                on_tick(started.elapsed().as_millis() as u64);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("{err_prefix}: 待機に失敗しました: {e}")),
+        }
+    }
+}
+
+pub fn compress_to_zip(
+    src_base_dir: &Path,
+    item_names: &[String],
+    dst_zip: &Path,
+    cancel: &AtomicBool,
+    on_tick: &mut dyn FnMut(u64),
+) -> Result<ArchiveOutcome, String> {
+    if item_names.is_empty() {
+        return Err("圧縮する項目が選択されていません".to_string());
+    }
+
+    let mut cmd = Command::new("tar.exe");
+    cmd.arg("-a")
+        .arg("-c")
+        .arg("-f")
+        .arg(dst_zip)
+        .arg("-C")
+        .arg(src_base_dir)
+        .arg("--");
+    for name in item_names {
+        cmd.arg(name);
+    }
+
+    run_tar_with_cancel(&mut cmd, cancel, on_tick, Some(dst_zip), "ZIP 圧縮失敗")
+}
+
+pub fn extract_zip(
+    zip_path: &Path,
+    dst_dir: &Path,
+    cancel: &AtomicBool,
+    on_tick: &mut dyn FnMut(u64),
+) -> Result<ArchiveOutcome, String> {
+    fs::create_dir_all(dst_dir).map_err(|e| format!("展開先フォルダを作成できません: {e}"))?;
+    let mut cmd = Command::new("tar.exe");
+    cmd.arg("-x").arg("-f").arg(zip_path).arg("-C").arg(dst_dir);
+    run_tar_with_cancel(&mut cmd, cancel, on_tick, None, "ZIP 展開失敗")
+}
+
+#[cfg(test)]
+const DRIVE_UNKNOWN: u32 = 0;
+const DRIVE_NO_ROOT_DIR: u32 = 1;
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOTE: u32 = 4;
+const DRIVE_CDROM: u32 = 5;
+const DRIVE_RAMDISK: u32 = 6;
 
 const SEM_FAILCRITICALERRORS: u32 = 0x0001;
 
@@ -394,15 +927,13 @@ impl Drop for ErrorModeGuard {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DriveInfo {
+pub(crate) struct DriveInfo {
     pub letter: char,
-    #[allow(dead_code)]
-    pub root_path: PathBuf,
     pub label: String,
     pub kind_label: &'static str,
 }
 
-pub fn drive_type_label(drive_type: u32) -> &'static str {
+pub(crate) fn drive_type_label(drive_type: u32) -> &'static str {
     match drive_type {
         DRIVE_FIXED => "固定",
         DRIVE_REMOVABLE => "リムーバブル",
@@ -413,7 +944,7 @@ pub fn drive_type_label(drive_type: u32) -> &'static str {
     }
 }
 
-pub fn list_drives() -> Vec<DriveInfo> {
+pub(crate) fn list_drives() -> Vec<DriveInfo> {
     let prev_mode = unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
     let _guard = ErrorModeGuard(prev_mode);
 
@@ -458,13 +989,173 @@ pub fn list_drives() -> Vec<DriveInfo> {
 
         drives.push(DriveInfo {
             letter,
-            root_path: PathBuf::from(format!("{letter}:\\")),
             label,
             kind_label: drive_type_label(drive_type),
         });
     }
 
     drives
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn entry_matches_query(entry: &FileEntry, query_lower: &str) -> bool {
+    if entry.name == ".." {
+        return false;
+    }
+    if entry.name.is_ascii() && query_lower.is_ascii() {
+        contains_ascii_ignore_case(&entry.name, query_lower)
+    } else {
+        entry.name.to_lowercase().contains(query_lower)
+    }
+}
+
+fn compare_entries(a: &FileEntry, b: &FileEntry, key: SortKey, asc: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    match (a.name == "..", b.name == "..") {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Less,
+        (false, true) => return Ordering::Greater,
+        (false, false) => {}
+    }
+
+    if a.is_dir != b.is_dir {
+        return if a.is_dir {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+
+    let apply_dir = |ord: Ordering| if asc { ord } else { ord.reverse() };
+
+    if a.is_dir {
+        return match key {
+            SortKey::Modified => apply_dir(a.modified_ms.cmp(&b.modified_ms))
+                .then_with(|| natural_cmp(&a.name, &b.name)),
+            SortKey::Name => apply_dir(natural_cmp(&a.name, &b.name)),
+            SortKey::Size | SortKey::Extension => natural_cmp(&a.name, &b.name),
+        };
+    }
+
+    match key {
+        SortKey::Name => apply_dir(natural_cmp(&a.name, &b.name)),
+        SortKey::Size => apply_dir(a.size.cmp(&b.size)).then_with(|| natural_cmp(&a.name, &b.name)),
+        SortKey::Modified => {
+            apply_dir(a.modified_ms.cmp(&b.modified_ms)).then_with(|| natural_cmp(&a.name, &b.name))
+        }
+        SortKey::Extension => {
+            apply_dir(a.ext_lower.cmp(&b.ext_lower)).then_with(|| natural_cmp(&a.name, &b.name))
+        }
+    }
+}
+
+pub fn sort_entries(entries: &mut [FileEntry], key: SortKey, asc: bool) {
+    entries.sort_by(|a, b| compare_entries(a, b, key, asc));
+}
+
+pub fn build_visible_entries(
+    all_entries: &[FileEntry],
+    show_hidden: bool,
+    filter_query: Option<&str>,
+    sort_key: SortKey,
+    sort_asc: bool,
+) -> Vec<FileEntry> {
+    let trimmed_query = filter_query.map(str::trim).filter(|q| !q.is_empty());
+    let query_lower = trimmed_query.map(str::to_lowercase);
+
+    let mut visible: Vec<FileEntry> = all_entries
+        .iter()
+        .filter(|e| {
+            if !show_hidden && e.name != ".." && e.is_hidden {
+                return false;
+            }
+            if let Some(ref ql) = query_lower {
+                return entry_matches_query(e, ql);
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    sort_entries(&mut visible, sort_key, sort_asc);
+    visible
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SelectionStats {
+    pub selected_files: usize,
+    pub selected_dirs: usize,
+    pub direct_bytes: u64,
+    pub nested_files: usize,
+    pub nested_dirs: usize,
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
+
+pub fn calculate_selection_stats(
+    items: &[(PathBuf, bool, u64)],
+    max_items: usize,
+) -> SelectionStats {
+    let mut stats = SelectionStats::default();
+    let mut stack: Vec<PathBuf> = Vec::new();
+
+    for (path, is_dir, size) in items {
+        if *is_dir {
+            stats.selected_dirs += 1;
+            if let Ok(meta) = fs::symlink_metadata(path)
+                && !meta.file_type().is_symlink()
+            {
+                stack.push(path.clone());
+            }
+        } else {
+            stats.selected_files += 1;
+            stats.direct_bytes = stats.direct_bytes.saturating_add(*size);
+            stats.total_bytes = stats.total_bytes.saturating_add(*size);
+        }
+    }
+
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry_res in rd {
+            if visited >= max_items {
+                stats.truncated = true;
+                return stats;
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            visited += 1;
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                stats.nested_dirs += 1;
+                if !ft.is_symlink() {
+                    stack.push(entry.path());
+                }
+            } else if ft.is_file() {
+                stats.nested_files += 1;
+                stats.total_bytes = stats.total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+
+    stats
 }
 
 #[cfg(test)]
@@ -480,5 +1171,59 @@ mod tests {
         assert_eq!(drive_type_label(DRIVE_RAMDISK), "RAMディスク");
         assert_eq!(drive_type_label(DRIVE_UNKNOWN), "不明");
         assert_eq!(drive_type_label(999), "不明");
+    }
+
+    #[test]
+    fn test_format_attributes() {
+        assert_eq!(format_attributes(false, 0), "-----");
+        assert_eq!(format_attributes(true, 0), "D----");
+        assert_eq!(format_attributes(false, 0x01 | 0x02 | 0x20), "-RH-A");
+        assert_eq!(format_attributes(true, 0x01 | 0x04), "DR-S-");
+    }
+
+    #[test]
+    fn test_format_size_into_reuses_buffer() {
+        let mut buf = String::with_capacity(24);
+        format_size_into(512, &mut buf);
+        assert_eq!(buf, "512 B");
+        format_size_into(1536, &mut buf);
+        assert_eq!(buf, "1.5 KB");
+    }
+
+    #[test]
+    fn test_contains_ascii_ignore_case() {
+        assert!(contains_ascii_ignore_case("Report_010.TXT", "report"));
+        assert!(contains_ascii_ignore_case("Report_010.TXT", "txt"));
+        assert!(contains_ascii_ignore_case("Report_010.TXT", ""));
+        assert!(!contains_ascii_ignore_case("note.md", "txt"));
+        assert!(!contains_ascii_ignore_case("ab", "abcd"));
+    }
+
+    #[test]
+    fn test_components_equal_ignore_case() {
+        assert!(components_equal_ignore_case("Windows", "windows"));
+        assert!(!components_equal_ignore_case("Windows", "System32"));
+        assert!(components_equal_ignore_case("作業Folder", "作業folder"));
+    }
+
+    #[test]
+    fn test_days_to_ymd_and_paths_equal() {
+        // 1970-01-01 (days = 0)
+        assert_eq!(days_to_ymd(0), (1970, 1, 1));
+        // 2000-02-29 (400年周期うるう年: 11016日)
+        assert_eq!(days_to_ymd(11_016), (2000, 2, 29));
+        // 2024-02-29 (うるう年: 19782日)
+        assert_eq!(days_to_ymd(19_782), (2024, 2, 29));
+        // 2026-11-18 (20775日)
+        assert_eq!(days_to_ymd(20_775), (2026, 11, 18));
+
+        assert!(paths_equal_ignore_case(
+            Path::new("C:\\Work\\Docs"),
+            Path::new("c:\\work\\docs")
+        ));
+        assert!(!paths_equal_ignore_case(
+            Path::new("C:\\Work"),
+            Path::new("C:\\Work\\Docs")
+        ));
     }
 }

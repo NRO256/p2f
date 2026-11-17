@@ -1,29 +1,40 @@
 use std::path::{Path, PathBuf};
 
-use crate::fs::{self, FileEntry};
+use super::actions;
 use super::ffi::*;
-use super::helpers::{encode_utf16_into, show_error_dialog, to_pcwstr};
+use super::helpers::{encode_utf16_into, set_window_text};
+use crate::fs::{self, FileEntry, SortKey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaneSide {
+pub(crate) enum PaneSide {
     Left,
     Right,
 }
 
 impl PaneSide {
-    pub fn name_ja(&self) -> &'static str {
+    pub(crate) fn name_ja(self) -> &'static str {
         match self {
             PaneSide::Left => "左ペイン",
             PaneSide::Right => "右ペイン",
         }
     }
+
+    pub(crate) fn opposite(self) -> Self {
+        match self {
+            PaneSide::Left => PaneSide::Right,
+            PaneSide::Right => PaneSide::Left,
+        }
+    }
 }
 
-pub struct Pane {
-    #[allow(dead_code)]
-    pub side: PaneSide,
+pub(crate) struct Pane {
     pub current_path: PathBuf,
+    pub all_entries: Vec<FileEntry>,
     pub entries: Vec<FileEntry>,
+    pub filter_query: Option<String>,
+    pub show_hidden: bool,
+    pub sort_key: SortKey,
+    pub sort_asc: bool,
     pub cursor_idx: usize,
     pub hwnd_edit: HWND,
     pub hwnd_list: HWND,
@@ -31,11 +42,15 @@ pub struct Pane {
 }
 
 impl Pane {
-    pub fn new(side: PaneSide, initial_path: PathBuf) -> Self {
+    pub(crate) fn new(initial_path: PathBuf) -> Self {
         Self {
-            side,
             current_path: initial_path,
+            all_entries: Vec::new(),
             entries: Vec::new(),
+            filter_query: None,
+            show_hidden: true,
+            sort_key: SortKey::Name,
+            sort_asc: true,
             cursor_idx: 0,
             hwnd_edit: 0,
             hwnd_list: 0,
@@ -43,68 +58,96 @@ impl Pane {
         }
     }
 
-    pub fn load_directory(&mut self, path: &Path) -> Result<(), String> {
+    pub(crate) fn load_directory(&mut self, path: &Path) -> Result<(), String> {
         let entries = fs::list_directory(path)?;
+        if !fs::paths_equal_ignore_case(&self.current_path, path) {
+            self.filter_query = None;
+        }
         self.current_path = path.to_path_buf();
-        self.entries = entries;
+        self.all_entries = entries;
 
         // アドレスバーのテキストを更新
-        let path_str = self.current_path.to_string_lossy().to_string();
-        let path_w = to_pcwstr(&path_str);
-        if self.hwnd_edit != 0 {
-            unsafe {
-                SendMessageW(self.hwnd_edit, WM_SETTEXT, 0, path_w.as_ptr() as LPARAM);
-            }
-        }
+        set_window_text(self.hwnd_edit, &self.current_path.to_string_lossy());
 
-        // ListView項目を更新
-        self.populate_listview();
+        // フィルタを適用してListView項目を更新
+        self.rebuild_visible_entries();
 
         Ok(())
     }
 
-    pub fn refresh(&mut self) -> Result<(), String> {
+    pub(crate) fn is_filtered(&self) -> bool {
+        self.filter_query.is_some()
+    }
+
+    pub(crate) fn total_actionable_count(&self) -> usize {
+        self.all_entries
+            .iter()
+            .filter(|e| e.name != ".." && (self.show_hidden || !e.is_hidden))
+            .count()
+    }
+
+    pub(crate) fn apply_filter(&mut self, query: Option<String>) {
+        self.filter_query = query.and_then(|q| {
+            let t = q.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        });
+        self.rebuild_visible_entries();
+    }
+
+    pub(crate) fn clear_filter(&mut self) -> bool {
+        if self.filter_query.take().is_some() {
+            self.rebuild_visible_entries();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn rebuild_visible_entries(&mut self) {
+        self.entries = fs::build_visible_entries(
+            &self.all_entries,
+            self.show_hidden,
+            self.filter_query.as_deref(),
+            self.sort_key,
+            self.sort_asc,
+        );
+        self.populate_listview();
+    }
+
+    pub(crate) fn refresh(&mut self) -> Result<(), String> {
         let path = self.current_path.clone();
         self.load_directory(&path)
     }
 
-    pub fn go_parent(&mut self) {
-        let current = self.current_path.clone();
-        if let Some(parent) = current.parent() {
-            self.last_entered_dir_name = current
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string());
-            let p = parent.to_path_buf();
-            if let Err(e) = self.load_directory(&p) {
-                show_error_dialog("フォルダ移動エラー", &e);
-            } else {
-                self.set_focus();
-            }
-        }
+    pub(crate) fn go_parent(&mut self) -> Result<(), String> {
+        let Some(parent) = self.current_path.parent().map(Path::to_path_buf) else {
+            return Ok(());
+        };
+        self.last_entered_dir_name = self
+            .current_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        self.load_directory(&parent)?;
+        self.set_focus();
+        Ok(())
     }
 
-    pub fn populate_listview(&mut self) {
+    pub(crate) fn populate_listview(&mut self) {
         if self.hwnd_list == 0 {
             return;
         }
+
+        // 直前に親フォルダへ戻った場合、そのフォルダ名にカーソルを合わせる
+        let target_idx = self
+            .last_entered_dir_name
+            .take()
+            .and_then(|target_name| self.entries.iter().position(|e| e.name == target_name))
+            .unwrap_or(0);
 
         unsafe {
             // ちらつき防止のため再描画を一時停止
             SendMessageW(self.hwnd_list, WM_SETREDRAW, 0, 0);
             SendMessageW(self.hwnd_list, LVM_DELETEALLITEMS, 0, 0);
-
-            let mut target_idx = 0;
-
-            // 直前に親フォルダへ戻った場合、そのフォルダ名にカーソルを合わせる
-            if let Some(ref target_name) = self.last_entered_dir_name {
-                for (idx, entry) in self.entries.iter().enumerate() {
-                    if &entry.name == target_name {
-                        target_idx = idx;
-                        break;
-                    }
-                }
-            }
-            self.last_entered_dir_name = None;
 
             let mut buf: Vec<u16> = Vec::with_capacity(128);
             let mut size_buf = String::with_capacity(24);
@@ -126,16 +169,19 @@ impl Pane {
                     &raw const lv_item as LPARAM,
                 );
 
-                // サブアイテム1: サイズ
-                size_buf.clear();
+                // サブアイテム1: サイズ（既存のStringバッファを再利用）
                 let size_str: &str = if entry.is_dir {
                     if entry.name == ".." { "" } else { "<DIR>" }
                 } else {
-                    size_buf = fs::format_size(entry.size);
+                    fs::format_size_into(entry.size, &mut size_buf);
                     &size_buf
                 };
 
-                let sub_texts = [size_str, entry.modified_str.as_str(), entry.attr_str.as_str()];
+                let sub_texts = [
+                    size_str,
+                    entry.modified_str.as_str(),
+                    entry.attr_str.as_str(),
+                ];
                 for (sub_offset, text) in sub_texts.iter().enumerate() {
                     let sub_ptr = encode_utf16_into(text, &mut buf);
                     let lv_sub = LVITEMW {
@@ -145,12 +191,7 @@ impl Pane {
                         pszText: sub_ptr,
                         ..Default::default()
                     };
-                    SendMessageW(
-                        self.hwnd_list,
-                        LVM_SETITEMW,
-                        0,
-                        &raw const lv_sub as LPARAM,
-                    );
+                    SendMessageW(self.hwnd_list, LVM_SETITEMW, 0, &raw const lv_sub as LPARAM);
                 }
             }
 
@@ -161,16 +202,20 @@ impl Pane {
 
             // 描画再開後に項目が存在すれば選択・フォーカス状態を設定
             if !self.entries.is_empty() {
-                if target_idx >= self.entries.len() {
-                    target_idx = 0;
-                }
-                self.cursor_idx = target_idx;
-                self.select_item(target_idx);
+                let clamped = if target_idx < self.entries.len() {
+                    target_idx
+                } else {
+                    0
+                };
+                self.cursor_idx = clamped;
+                self.select_item(clamped);
+            } else {
+                self.cursor_idx = 0;
             }
         }
     }
 
-    pub fn select_item(&self, idx: usize) {
+    pub(crate) fn select_item(&self, idx: usize) {
         if self.hwnd_list == 0 || idx >= self.entries.len() {
             return;
         }
@@ -190,73 +235,103 @@ impl Pane {
         }
     }
 
-    pub fn get_selected_entry(&self) -> Option<&FileEntry> {
-        let count = unsafe { SendMessageW(self.hwnd_list, LVM_GETITEMCOUNT, 0, 0) } as usize;
-        if count == 0 {
-            return None;
-        }
-
-        let sel_idx = unsafe {
-            let focused = SendMessageW(
+    fn next_listview_item(&self, start: isize, flags: i32) -> Option<usize> {
+        let idx = unsafe {
+            SendMessageW(
                 self.hwnd_list,
                 LVM_GETNEXTITEM,
-                (-1isize) as usize,
-                LVNI_FOCUSED as LPARAM,
-            );
-            if focused >= 0 {
-                focused
-            } else {
-                SendMessageW(
-                    self.hwnd_list,
-                    LVM_GETNEXTITEM,
-                    (-1isize) as usize,
-                    LVNI_SELECTED as LPARAM,
-                )
-            }
+                start as usize,
+                flags as LPARAM,
+            )
         };
-        if sel_idx >= 0 && (sel_idx as usize) < self.entries.len() {
-            Some(&self.entries[sel_idx as usize])
-        } else if self.cursor_idx < self.entries.len() {
-            Some(&self.entries[self.cursor_idx])
+        if idx >= 0 && (idx as usize) < self.entries.len() {
+            Some(idx as usize)
         } else {
             None
         }
     }
 
-    pub fn get_selected_entries(&self) -> Vec<&FileEntry> {
-        let mut result = Vec::new();
+    pub(crate) fn selected_count(&self) -> usize {
         if self.hwnd_list == 0 || self.entries.is_empty() {
-            return result;
+            return 0;
+        }
+        unsafe { SendMessageW(self.hwnd_list, LVM_GETSELECTEDCOUNT, 0, 0).max(0) as usize }
+    }
+
+    pub(crate) fn first_selected_entry(&self) -> Option<&FileEntry> {
+        if self.hwnd_list == 0 || self.entries.is_empty() {
+            return None;
+        }
+        self.next_listview_item(-1, LVNI_SELECTED)
+            .map(|idx| &self.entries[idx])
+    }
+
+    pub(crate) fn get_selected_entry(&self) -> Option<&FileEntry> {
+        if self.hwnd_list == 0 || self.entries.is_empty() {
+            return None;
+        }
+
+        self.next_listview_item(-1, LVNI_FOCUSED)
+            .or_else(|| self.next_listview_item(-1, LVNI_SELECTED))
+            .map(|idx| &self.entries[idx])
+            .or_else(|| self.entries.get(self.cursor_idx))
+    }
+
+    fn visit_actionable_selected<'a>(&'a self, mut f: impl FnMut(&'a FileEntry)) {
+        if self.hwnd_list == 0 || self.entries.is_empty() {
+            return;
         }
         let mut idx: isize = -1;
-        loop {
-            idx = unsafe {
-                SendMessageW(
-                    self.hwnd_list,
-                    LVM_GETNEXTITEM,
-                    idx as usize,
-                    LVNI_SELECTED as LPARAM,
-                )
-            };
-            if idx < 0 {
-                break;
+        while let Some(uidx) = self.next_listview_item(idx, LVNI_SELECTED) {
+            let entry = &self.entries[uidx];
+            if entry.name != ".." {
+                f(entry);
             }
-            let uidx = idx as usize;
-            if uidx < self.entries.len() {
-                result.push(&self.entries[uidx]);
-            }
+            idx = uidx as isize;
         }
+    }
+
+    pub(crate) fn get_actionable_selected_entries(&self) -> Vec<&FileEntry> {
+        let mut result = Vec::new();
+        self.visit_actionable_selected(|entry| result.push(entry));
         result
     }
 
-    pub fn get_actionable_selected_entries(&self) -> Vec<&FileEntry> {
-        self.get_selected_entries()
-            .into_iter()
-            .filter(|e| e.name != "..")
-            .collect()
+    /// (".." を除いた選択件数, 単一ファイル選択か, 単一ZIPファイル選択か) をヒープ確保なしで返す。
+    pub(crate) fn actionable_selection_info(&self) -> (usize, bool, bool) {
+        let mut count = 0usize;
+        let mut first_is_file = false;
+        let mut first_is_zip = false;
+        self.visit_actionable_selected(|entry| {
+            if count == 0 {
+                first_is_file = !entry.is_dir;
+                first_is_zip = !entry.is_dir && actions::is_zip_file_name(&entry.name);
+            }
+            count += 1;
+        });
+        (
+            count,
+            count == 1 && first_is_file,
+            count == 1 && first_is_zip,
+        )
     }
 
-    pub fn select_all(&self) {
+    pub(crate) fn selected_summary(&self) -> (usize, usize, u64) {
+        let mut files = 0usize;
+        let mut dirs = 0usize;
+        let mut bytes = 0u64;
+        self.visit_actionable_selected(|entry| {
+            if entry.is_dir {
+                dirs += 1;
+            } else {
+                files += 1;
+                bytes = bytes.saturating_add(entry.size);
+            }
+        });
+        (files, dirs, bytes)
+    }
+
+    pub(crate) fn select_all(&self) {
         if self.hwnd_list == 0 || self.entries.is_empty() {
             return;
         }
@@ -291,7 +366,7 @@ impl Pane {
         }
     }
 
-    pub fn set_focus(&self) {
+    pub(crate) fn set_focus(&self) {
         if self.hwnd_list != 0 {
             unsafe {
                 SetFocus(self.hwnd_list);

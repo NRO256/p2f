@@ -21,6 +21,10 @@ pub(crate) unsafe extern "system" fn wnd_proc(
             on_create(hwnd);
             0
         }
+        WM_PAINT => {
+            on_paint(hwnd);
+            0
+        }
         WM_SIZE => {
             on_size(hwnd);
             0
@@ -37,16 +41,18 @@ pub(crate) unsafe extern "system" fn wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_SETFOCUS => {
-            let mut target = 0;
-            with_state(|state| {
+            let target = with_state(|state| {
                 if state.last_focus != 0
-                    && unsafe { IsWindow(state.last_focus) != 0 && IsChild(hwnd, state.last_focus) != 0 }
+                    && unsafe {
+                        IsWindow(state.last_focus) != 0 && IsChild(hwnd, state.last_focus) != 0
+                    }
                 {
-                    target = state.last_focus;
+                    state.last_focus
                 } else {
-                    target = state.active_pane().hwnd_list;
+                    state.active_pane().hwnd_list
                 }
-            });
+            })
+            .unwrap_or(0);
             if target != 0 && unsafe { IsWindow(target) != 0 } {
                 unsafe {
                     SetFocus(target);
@@ -78,14 +84,18 @@ pub(crate) unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
-            with_state(|state| {
-                let config = crate::config::AppConfig {
-                    left_path: state.left_pane.current_path.clone(),
-                    right_path: state.right_pane.current_path.clone(),
-                };
-                config.save();
+            with_state_mut(|state| {
+                state.to_config().save();
+                if state.hfont != 0 {
+                    unsafe {
+                        DeleteObject(state.hfont);
+                    }
+                    state.hfont = 0;
+                }
             });
-            unsafe { PostQuitMessage(0); }
+            unsafe {
+                PostQuitMessage(0);
+            }
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -95,7 +105,7 @@ pub(crate) unsafe extern "system" fn wnd_proc(
 }
 
 fn on_create(hwnd: HWND) {
-    let (_h_menubar, h_drive_menu) = menu::create_main_menu_bar(hwnd);
+    let (_h_menubar, h_drive_menu, h_bookmark_menu) = menu::create_main_menu_bar(hwnd);
     let hinst = unsafe { GetModuleHandleW(std::ptr::null_mut()) };
 
     // コントロール作成
@@ -107,25 +117,22 @@ fn on_create(hwnd: HWND) {
 
     // フォント設定
     let hfont = create_default_font(hwnd);
-    let controls = [
-        h_left_edit,
-        h_left_list,
-        h_right_edit,
-        h_right_list,
-        h_status,
-    ];
-    for &ctl in &controls {
-        if ctl != 0 {
-            unsafe {
-                SendMessageW(ctl, WM_SETFONT, hfont as WPARAM, 1);
-            }
-        }
-    }
+    apply_font_to_controls(
+        &[
+            h_left_edit,
+            h_left_list,
+            h_right_edit,
+            h_right_list,
+            h_status,
+        ],
+        hfont,
+    );
 
     with_state_mut(|state| {
         state.hwnd_main = hwnd;
         state.hfont = hfont;
         state.h_drive_menu = h_drive_menu;
+        state.h_bookmark_menu = h_bookmark_menu;
         state.left_pane.hwnd_edit = h_left_edit;
         state.left_pane.hwnd_list = h_left_list;
         state.right_pane.hwnd_edit = h_right_edit;
@@ -151,11 +158,69 @@ fn on_create(hwnd: HWND) {
         h_right_list,
         h_status,
     );
+}
 
-    // 初期フォーカス（左ペインListView）
-    with_state(|state| {
-        state.left_pane.set_focus();
-    });
+fn on_paint(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = unsafe { BeginPaint(hwnd, &raw mut ps) };
+    if hdc == 0 {
+        return;
+    }
+
+    if !is_high_contrast() {
+        let active_list = with_state(|state| state.active_pane().hwnd_list).unwrap_or(0);
+        if active_list != 0 {
+            paint_list_focus_frame(hwnd, hdc, active_list);
+        }
+    }
+
+    unsafe {
+        EndPaint(hwnd, &raw const ps);
+    }
+}
+
+fn paint_list_focus_frame(hwnd_main: HWND, hdc: HDC, hwnd_list: HWND) {
+    let mut rc = RECT::default();
+    unsafe {
+        if GetWindowRect(hwnd_list, &raw mut rc) == 0 {
+            return;
+        }
+    }
+
+    let mut tl = POINT {
+        x: rc.left,
+        y: rc.top,
+    };
+    let mut br = POINT {
+        x: rc.right,
+        y: rc.bottom,
+    };
+    unsafe {
+        ScreenToClient(hwnd_main, &raw mut tl);
+        ScreenToClient(hwnd_main, &raw mut br);
+    }
+
+    let h_brush = unsafe { GetSysColorBrush(COLOR_HIGHLIGHT) };
+    if h_brush == 0 {
+        return;
+    }
+
+    let outer = RECT {
+        left: tl.x - 2,
+        top: tl.y - 2,
+        right: br.x + 2,
+        bottom: br.y + 2,
+    };
+    let inner = RECT {
+        left: tl.x - 1,
+        top: tl.y - 1,
+        right: br.x + 1,
+        bottom: br.y + 1,
+    };
+    unsafe {
+        FrameRect(hdc, &raw const outer, h_brush);
+        FrameRect(hdc, &raw const inner, h_brush);
+    }
 }
 
 fn on_size(hwnd: HWND) {
@@ -169,6 +234,9 @@ fn on_size(hwnd: HWND) {
             state.hwnd_status,
         );
     });
+    unsafe {
+        InvalidateRect(hwnd, std::ptr::null(), 1);
+    }
 }
 
 fn on_dpi_changed(hwnd: HWND, lparam: LPARAM) {
@@ -192,20 +260,16 @@ fn on_dpi_changed(hwnd: HWND, lparam: LPARAM) {
         }
         state.hfont = new_font;
 
-        let controls = [
-            state.left_pane.hwnd_edit,
-            state.left_pane.hwnd_list,
-            state.right_pane.hwnd_edit,
-            state.right_pane.hwnd_list,
-            state.hwnd_status,
-        ];
-        for &ctl in &controls {
-            if ctl != 0 {
-                unsafe {
-                    SendMessageW(ctl, WM_SETFONT, new_font as WPARAM, 1);
-                }
-            }
-        }
+        apply_font_to_controls(
+            &[
+                state.left_pane.hwnd_edit,
+                state.left_pane.hwnd_list,
+                state.right_pane.hwnd_edit,
+                state.right_pane.hwnd_list,
+                state.hwnd_status,
+            ],
+            new_font,
+        );
     });
 
     on_size(hwnd);
@@ -232,9 +296,17 @@ fn on_notify(_hwnd: HWND, lparam: LPARAM) -> LRESULT {
             with_state_mut(|state| {
                 if state.active_side != side {
                     state.active_side = side;
+                    state.status_notice = None;
                     state.update_title_and_status();
+                    state.invalidate_panes();
                 }
             });
+            0
+        }
+        NM_CUSTOMDRAW => handle_custom_draw(side, lparam),
+        LVN_COLUMNCLICK => {
+            let nmlv = unsafe { &*(lparam as *const NMLISTVIEW) };
+            actions::action_click_column_sort(side, nmlv.iSubItem);
             0
         }
         NM_DBLCLK | NM_RETURN => {
@@ -253,6 +325,7 @@ fn on_notify(_hwnd: HWND, lparam: LPARAM) -> LRESULT {
                         if nmlv.iItem >= 0 {
                             state.active_pane_mut().cursor_idx = nmlv.iItem as usize;
                         }
+                        state.status_notice = None;
                         state.update_status();
                     }
                 });
@@ -268,19 +341,104 @@ fn on_notify(_hwnd: HWND, lparam: LPARAM) -> LRESULT {
     }
 }
 
-pub fn handle_item_activated(side: PaneSide) {
-    let mut file_to_open: Option<std::path::PathBuf> = None;
+#[derive(Clone, Copy)]
+struct CustomDrawPalette {
+    is_active: bool,
+    window_bg: COLORREF,
+    window_fg: COLORREF,
+    highlight_bg: COLORREF,
+    highlight_fg: COLORREF,
+    btn_face: COLORREF,
+    inactive_bg: COLORREF,
+}
 
-    with_state_mut(|state| {
+thread_local! {
+    static CUSTOM_DRAW_PALETTE: std::cell::Cell<Option<CustomDrawPalette>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn handle_custom_draw(side: PaneSide, lparam: LPARAM) -> LRESULT {
+    let lvcd = unsafe { &mut *(lparam as *mut NMLVCUSTOMDRAW) };
+    match lvcd.nmcd.dwDrawStage {
+        CDDS_PREPAINT => {
+            // ハイコントラストモード有効時はOSの標準描画へ完全委譲
+            if is_high_contrast() {
+                CUSTOM_DRAW_PALETTE.with(|c| c.set(None));
+                return CDRF_DODEFAULT;
+            }
+            let is_active = with_state(|state| state.active_side == side).unwrap_or(false);
+            let (window_bg, window_fg, highlight_bg, highlight_fg, btn_face) = unsafe {
+                (
+                    GetSysColor(COLOR_WINDOW),
+                    GetSysColor(COLOR_WINDOWTEXT),
+                    GetSysColor(COLOR_HIGHLIGHT),
+                    GetSysColor(COLOR_HIGHLIGHTTEXT),
+                    GetSysColor(COLOR_BTNFACE),
+                )
+            };
+            CUSTOM_DRAW_PALETTE.with(|c| {
+                c.set(Some(CustomDrawPalette {
+                    is_active,
+                    window_bg,
+                    window_fg,
+                    highlight_bg,
+                    highlight_fg,
+                    btn_face,
+                    inactive_bg: blend_colorref(window_bg, btn_face, 30),
+                }));
+            });
+            CDRF_NOTIFYITEMDRAW
+        }
+        CDDS_ITEMPREPAINT => {
+            let Some(pal) = CUSTOM_DRAW_PALETTE.with(std::cell::Cell::get) else {
+                return CDRF_DODEFAULT;
+            };
+            let is_selected = (lvcd.nmcd.uItemState & CDIS_SELECTED) != 0;
+            if is_selected {
+                if pal.is_active {
+                    lvcd.clrTextBk = pal.highlight_bg;
+                    lvcd.clrText = pal.highlight_fg;
+                } else {
+                    lvcd.clrTextBk = pal.btn_face;
+                    lvcd.clrText = pal.window_fg;
+                }
+            } else if pal.is_active {
+                lvcd.clrTextBk = pal.window_bg;
+                lvcd.clrText = pal.window_fg;
+            } else {
+                lvcd.clrTextBk = pal.inactive_bg;
+                lvcd.clrText = pal.window_fg;
+            }
+            CDRF_NEWFONT
+        }
+        _ => CDRF_DODEFAULT,
+    }
+}
+
+pub(crate) fn handle_item_activated(side: PaneSide) {
+    enum ActivatedOutcome {
+        None,
+        OpenFile(std::path::PathBuf),
+        NavError(String),
+    }
+
+    let outcome = with_state_mut(|state| {
         state.active_side = side;
-        let pane = state.active_pane_mut();
-        if let Some(entry) = pane.get_selected_entry() {
-            let entry_name = entry.name.clone();
-            let entry_path = entry.path.clone();
-            let is_dir = entry.is_dir;
+        state.status_notice = None;
+        let mut res = ActivatedOutcome::None;
 
+        let target_info = {
+            let pane = state.active_pane();
+            pane.get_selected_entry()
+                .map(|e| (e.name.clone(), e.path.clone(), e.is_dir))
+        };
+
+        if let Some((entry_name, entry_path, is_dir)) = target_info {
+            let pane = state.active_pane_mut();
             if is_dir && entry_name == ".." {
-                pane.go_parent();
+                if let Err(e) = pane.go_parent() {
+                    res = ActivatedOutcome::NavError(e);
+                }
             } else if let Some(target_dir) = if is_dir {
                 Some(entry_path.clone())
             } else {
@@ -288,23 +446,27 @@ pub fn handle_item_activated(side: PaneSide) {
                 resolve_shortcut_target(&entry_path).filter(|p| p.is_dir())
             } {
                 if let Err(e) = pane.load_directory(&target_dir) {
-                    show_error_dialog("フォルダ移動エラー", &e);
+                    res = ActivatedOutcome::NavError(e);
                 } else {
                     pane.set_focus();
                 }
             } else {
-                file_to_open = Some(entry_path);
+                res = ActivatedOutcome::OpenFile(entry_path);
             }
         }
         state.update_title_and_status();
-    });
+        res
+    })
+    .unwrap_or(ActivatedOutcome::None);
 
-    if let Some(path) = file_to_open {
-        open_file_with_default_app(&path);
+    match outcome {
+        ActivatedOutcome::None => {}
+        ActivatedOutcome::OpenFile(path) => open_file_with_default_app(&path),
+        ActivatedOutcome::NavError(err) => show_error_dialog("フォルダ移動エラー", &err),
     }
 }
 
-pub fn handle_listview_keydown(side: PaneSide, vkey: usize) {
+fn handle_listview_keydown(side: PaneSide, vkey: usize) {
     if vkey == VK_BACK {
         // BackSpace: 親フォルダへ戻る
         with_state_mut(|state| {
@@ -314,73 +476,77 @@ pub fn handle_listview_keydown(side: PaneSide, vkey: usize) {
     }
 }
 
-fn on_context_menu(hwnd_main: HWND, hwnd_target: HWND, lparam: LPARAM) -> bool {
-    let mut target_info: Option<(PaneSide, HWND, i32)> = None;
+fn resolve_context_menu_pos(hwnd_list: HWND, sel_idx: i32, lparam: LPARAM) -> (i32, i32) {
+    if lparam != -1 {
+        // マウス右クリック座標（スクリーン座標、マルチモニタの負座標対応のため i16 キャスト）
+        let x = (lparam & 0xFFFF) as i16 as i32;
+        let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+        return (x, y);
+    }
 
-    with_state_mut(|state| {
+    // キーボード操作（Applicationsキー / Shift+F10）
+    let mut pt = POINT::default();
+    let mut rc = RECT {
+        left: LVIR_BOUNDS,
+        ..Default::default()
+    };
+    let got_rect = sel_idx >= 0
+        && unsafe {
+            SendMessageW(
+                hwnd_list,
+                LVM_GETITEMRECT,
+                sel_idx as WPARAM,
+                &raw mut rc as LPARAM,
+            ) != 0
+        };
+
+    if got_rect {
+        pt.x = rc.left + 20;
+        pt.y = (rc.top + rc.bottom) / 2;
+    } else {
+        let mut client_rc = RECT::default();
+        unsafe {
+            GetClientRect(hwnd_list, &raw mut client_rc);
+        }
+        pt.x = (client_rc.left + client_rc.right) / 2;
+        pt.y = (client_rc.top + client_rc.bottom) / 2;
+    }
+    unsafe {
+        ClientToScreen(hwnd_list, &raw mut pt);
+    }
+    (pt.x, pt.y)
+}
+
+fn on_context_menu(hwnd_main: HWND, hwnd_target: HWND, lparam: LPARAM) -> bool {
+    let target_info = with_state_mut(|state| {
         let side = if hwnd_target == state.left_pane.hwnd_list {
             Some(PaneSide::Left)
         } else if hwnd_target == state.right_pane.hwnd_list {
             Some(PaneSide::Right)
         } else {
             None
-        };
+        }?;
 
-        if let Some(s) = side {
-            if state.active_side != s {
-                state.active_side = s;
-                state.update_title_and_status();
-            }
-            let pane = state.active_pane();
-            let sel_idx = if pane.entries.is_empty() {
-                -1
-            } else {
-                pane.cursor_idx as i32
-            };
-            target_info = Some((s, pane.hwnd_list, sel_idx));
+        if state.active_side != side {
+            state.active_side = side;
+            state.update_title_and_status();
+            state.invalidate_panes();
         }
-    });
+        let pane = state.active_pane();
+        let sel_idx = if pane.entries.is_empty() {
+            -1
+        } else {
+            pane.cursor_idx as i32
+        };
+        Some((side, pane.hwnd_list, sel_idx))
+    })
+    .flatten();
 
-    let (side, hwnd_list, sel_idx) = match target_info {
-        Some(info) => info,
-        None => return false,
+    let Some((side, hwnd_list, sel_idx)) = target_info else {
+        return false;
     };
 
-    let (x, y) = if lparam == -1 {
-        // キーボード操作（Applicationsキー / Shift+F10）
-        let mut pt = POINT::default();
-        let mut rc = RECT {
-            left: LVIR_BOUNDS,
-            ..Default::default()
-        };
-        let got_rect = if sel_idx >= 0 {
-            unsafe { SendMessageW(hwnd_list, LVM_GETITEMRECT, sel_idx as WPARAM, &raw mut rc as LPARAM) != 0 }
-        } else {
-            false
-        };
-
-        if got_rect {
-            pt.x = rc.left + 20;
-            pt.y = (rc.top + rc.bottom) / 2;
-        } else {
-            let mut client_rc = RECT::default();
-            unsafe {
-                GetClientRect(hwnd_list, &raw mut client_rc);
-            }
-            pt.x = (client_rc.left + client_rc.right) / 2;
-            pt.y = (client_rc.top + client_rc.bottom) / 2;
-        }
-        unsafe {
-            ClientToScreen(hwnd_list, &raw mut pt);
-        }
-        (pt.x, pt.y)
-    } else {
-        // マウス右クリック座標（スクリーン座標、マルチモニタの負座標対応のため i16 キャスト）
-        let x = (lparam & 0xFFFF) as i16 as i32;
-        let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-        (x, y)
-    };
-
+    let (x, y) = resolve_context_menu_pos(hwnd_list, sel_idx, lparam);
     menu::show_context_menu(hwnd_main, side, x, y);
     true
 }
@@ -411,6 +577,9 @@ fn open_file_with_default_app(path: &Path) {
             27 | 31 => "このファイルの種類に関連付けられたアプリケーションがありません。",
             _ => "Windowsの既定の方法でファイルを開けませんでした。",
         };
-        show_error_dialog("ファイルの実行エラー", &format!("{detail}\n(コード: {res})"));
+        show_error_dialog(
+            "ファイルの実行エラー",
+            &format!("{detail}\n(コード: {res})"),
+        );
     }
 }

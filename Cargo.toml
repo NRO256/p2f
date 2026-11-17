@@ -1,6 +1,7 @@
 [package]
 name = "p2f"
-version = "0.2.0"
+version = "0.5.1"
+authors = ["NRO / Antigravity"]
 edition = "2024"
 description = "P2F (2-Pane Filer) - Lightweight Portable Two-Pane File Manager for Windows"
 license = "MIT"

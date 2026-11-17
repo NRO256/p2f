@@ -1,8 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
-mod config;
-mod fs;
-mod ui;
+use p2f_lib::ui;
 
 fn main() {
     std::panic::set_hook(Box::new(|info| {

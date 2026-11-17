@@ -1,21 +1,21 @@
-pub mod actions;
-pub mod controls;
-pub mod dialogs;
-pub mod ffi;
+pub(crate) mod actions;
+pub(crate) mod controls;
+pub(crate) mod dialogs;
+pub(crate) mod ffi;
 pub mod helpers;
-pub mod layout;
-pub mod menu;
-pub mod pane;
-pub mod state;
-pub mod wndproc;
+pub(crate) mod layout;
+pub(crate) mod menu;
+pub(crate) mod pane;
+pub(crate) mod state;
+pub(crate) mod wndproc;
 
 use std::path::PathBuf;
 use std::ptr::null_mut;
 
 use ffi::*;
-use helpers::{from_wide_ptr, show_error_dialog, to_pcwstr};
+use helpers::{focus_and_select_all, get_window_text, show_error_dialog, to_pcwstr};
 use pane::PaneSide;
-use state::{with_state, with_state_mut, AppState, APP_STATE};
+use state::{APP_STATE, AppState, with_state, with_state_mut};
 
 pub fn run_app() -> Result<(), String> {
     unsafe {
@@ -31,18 +31,12 @@ pub fn run_app() -> Result<(), String> {
     let class_name = to_pcwstr("P2F_MainWindowClass");
 
     let wnd_class = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as UINT,
-        style: 0,
         lpfnWndProc: Some(wndproc::wnd_proc),
-        cbClsExtra: 0,
-        cbWndExtra: 0,
         hInstance: hinst,
-        hIcon: 0,
         hCursor: unsafe { LoadCursorW(0, IDC_ARROW as *const u16) },
         hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
-        lpszMenuName: null_mut(),
         lpszClassName: class_name.as_ptr(),
-        hIconSm: 0,
+        ..Default::default()
     };
 
     let reg = unsafe { RegisterClassExW(&raw const wnd_class) };
@@ -56,11 +50,7 @@ pub fn run_app() -> Result<(), String> {
     // CreateWindowExW呼出時に同期的に送られるWM_CREATEでon_createが呼ばれるため、
     // CreateWindowExWより前にAPP_STATEを初期化しておく
     APP_STATE.with(|cell| {
-        *cell.borrow_mut() = Some(AppState::new(
-            0,
-            &config.left_path,
-            &config.right_path,
-        ));
+        *cell.borrow_mut() = Some(AppState::from_config(0, &config));
     });
 
     let title = to_pcwstr("P2F - 2-Pane Filer");
@@ -85,11 +75,6 @@ pub fn run_app() -> Result<(), String> {
         return Err("メインウィンドウの作成に失敗しました".to_string());
     }
 
-    with_state_mut(|state| {
-        state.hwnd_main = hwnd_main;
-        state.update_title_and_status();
-    });
-
     unsafe {
         ShowWindow(hwnd_main, SW_SHOW);
         UpdateWindow(hwnd_main);
@@ -101,14 +86,7 @@ pub fn run_app() -> Result<(), String> {
     });
 
     // メッセージループ（先行キーボードインターセプト）
-    let mut msg = MSG {
-        hwnd: 0,
-        message: 0,
-        wParam: 0,
-        lParam: 0,
-        time: 0,
-        pt: POINT::default(),
-    };
+    let mut msg = MSG::default();
 
     loop {
         let ret = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
@@ -136,212 +114,171 @@ pub fn run_app() -> Result<(), String> {
     Ok(())
 }
 
+enum FocusTarget {
+    AddressEdit(PaneSide),
+    ListView,
+    Other,
+}
+
 fn handle_pre_translate_key(msg: &MSG) -> bool {
     let vkey = msg.wParam;
-    let is_alt = unsafe { GetKeyState(0x12) < 0 }; // VK_MENU
-    let is_ctrl = unsafe { GetKeyState(0x11) < 0 }; // VK_CONTROL
-    let is_shift = unsafe { GetKeyState(0x10) < 0 }; // VK_SHIFT
+    let is_alt = unsafe { GetKeyState(VK_MENU) < 0 };
+    let is_ctrl = unsafe { GetKeyState(VK_CONTROL) < 0 };
+    let is_shift = unsafe { GetKeyState(VK_SHIFT) < 0 };
 
-    // Alt+1: 左ペインへフォーカス
-    if is_alt && vkey == 0x31 {
-        with_state_mut(|state| {
-            state.switch_to_side(PaneSide::Left);
-        });
+    // グローバルショートカット
+    if is_alt && vkey == VK_1 {
+        with_state_mut(|state| state.switch_to_side(PaneSide::Left));
         return true;
     }
-
-    // Alt+2: 右ペインへフォーカス
-    if is_alt && vkey == 0x32 {
-        with_state_mut(|state| {
-            state.switch_to_side(PaneSide::Right);
-        });
+    if is_alt && vkey == VK_2 {
+        with_state_mut(|state| state.switch_to_side(PaneSide::Right));
         return true;
     }
-
-    // Alt+上矢印: 親フォルダへ移動
     if is_alt && !is_ctrl && !is_shift && vkey == VK_UP {
         actions::action_go_parent();
         return true;
     }
-
-    // Tabキー: ペイン切り替え（左右リスト間）
     if !is_alt && !is_ctrl && vkey == VK_TAB {
-        with_state_mut(|state| {
-            state.toggle_active_pane();
-        });
+        with_state_mut(|state| state.toggle_active_pane());
         return true;
     }
-
-    // Ctrl+L: アドレス欄へフォーカス（Alt+Dはドライブメニューと競合するため廃止）
-    if is_ctrl && !is_alt && !is_shift && vkey == 0x4C {
-        with_state(|state| {
-            let active = state.active_pane();
-            if active.hwnd_edit != 0 {
-                unsafe {
-                    SetFocus(active.hwnd_edit);
-                    // 全選択: EM_SETSEL (0, -1)
-                    SendMessageW(active.hwnd_edit, 0x00B1, 0, -1);
-                }
-            }
-        });
+    if is_ctrl && !is_alt && !is_shift && vkey == VK_L {
+        actions::action_focus_address();
         return true;
     }
 
     let current_focus = unsafe { GetFocus() };
+    let target = with_state(|state| {
+        if state.left_pane.hwnd_edit == current_focus {
+            FocusTarget::AddressEdit(PaneSide::Left)
+        } else if state.right_pane.hwnd_edit == current_focus {
+            FocusTarget::AddressEdit(PaneSide::Right)
+        } else if state.left_pane.hwnd_list == current_focus
+            || state.right_pane.hwnd_list == current_focus
+        {
+            FocusTarget::ListView
+        } else {
+            FocusTarget::Other
+        }
+    })
+    .unwrap_or(FocusTarget::Other);
 
-    // 1. アドレス欄にフォーカスがある時の Enter と Escape の特別処理
-    let mut edit_handled = false;
-    with_state_mut(|state| {
-        let is_left_edit = state.left_pane.hwnd_edit == current_focus;
-        let is_right_edit = state.right_pane.hwnd_edit == current_focus;
+    match target {
+        FocusTarget::AddressEdit(side) => {
+            handle_address_edit_key(side, current_focus, vkey, is_ctrl, is_alt, is_shift)
+        }
+        FocusTarget::ListView => handle_listview_shortcut(vkey, is_ctrl, is_alt, is_shift),
+        FocusTarget::Other => false,
+    }
+}
 
-        if is_left_edit || is_right_edit {
-            let side = if is_left_edit {
-                PaneSide::Left
-            } else {
-                PaneSide::Right
-            };
-
-            if vkey == VK_RETURN {
-                // Enter: パス移動
-                let hwnd_edit = current_focus;
-                let len = unsafe { GetWindowTextLengthW(hwnd_edit) };
-                if len > 0 {
-                    let mut buf: Vec<u16> = vec![0; (len + 1) as usize];
-                    unsafe {
-                        GetWindowTextW(hwnd_edit, buf.as_mut_ptr(), len + 1);
-                    }
-                    let input_path_str = unsafe { from_wide_ptr(buf.as_ptr()) };
-                    let target_path = parse_user_path(&input_path_str);
-
-                    let pane = if side == PaneSide::Left {
-                        &mut state.left_pane
-                    } else {
-                        &mut state.right_pane
-                    };
-
-                    if let Err(e) = pane.load_directory(&target_path) {
-                        show_error_dialog("パス移動エラー", &e);
-                    } else {
+fn handle_address_edit_key(
+    side: PaneSide,
+    hwnd_edit: HWND,
+    vkey: usize,
+    is_ctrl: bool,
+    is_alt: bool,
+    is_shift: bool,
+) -> bool {
+    if vkey == VK_RETURN {
+        let input_path_str = get_window_text(hwnd_edit);
+        if !input_path_str.trim().is_empty() {
+            let target_path = parse_user_path(&input_path_str);
+            let nav_err = with_state_mut(|state| {
+                state.status_notice = None;
+                let res = {
+                    let pane = state.pane_mut(side);
+                    let r = pane.load_directory(&target_path);
+                    if r.is_ok() {
                         pane.set_focus();
                     }
-                    state.update_title_and_status();
-                }
-                edit_handled = true;
-            } else if vkey == VK_ESCAPE {
-                // Escape: リストビューへフォーカス復帰
-                let pane = if side == PaneSide::Left {
-                    &state.left_pane
-                } else {
-                    &state.right_pane
+                    r
                 };
-                pane.set_focus();
-                edit_handled = true;
-            } else if is_ctrl && !is_alt && !is_shift && vkey == 0x41 {
-                // Ctrl+A: アドレス欄テキスト全選択
-                unsafe {
-                    SendMessageW(current_focus, 0x00B1, 0, -1); // EM_SETSEL
-                }
-                edit_handled = true;
+                state.update_title_and_status();
+                res.err()
+            })
+            .flatten();
+            if let Some(e) = nav_err {
+                show_error_dialog("パス移動エラー", &e);
             }
         }
-    });
+        return true;
+    }
+    if vkey == VK_ESCAPE {
+        with_state(|state| {
+            state.pane(side).set_focus();
+        });
+        return true;
+    }
+    if is_ctrl && !is_alt && !is_shift && vkey == VK_A {
+        focus_and_select_all(hwnd_edit);
+        return true;
+    }
+    false
+}
 
-    if edit_handled {
+fn handle_listview_shortcut(vkey: usize, is_ctrl: bool, is_alt: bool, is_shift: bool) -> bool {
+    // Enter: フォルダを開く / ファイルをWindowsの規定値で実行
+    if !is_alt && !is_ctrl && !is_shift && vkey == VK_RETURN {
+        let active_side = with_state(|state| state.active_side).unwrap_or(PaneSide::Left);
+        wndproc::handle_item_activated(active_side);
         return true;
     }
 
-    // 2. リストビューにフォーカスがある時のファイル操作ショートカット
-    let mut is_list_focus = false;
-    with_state(|state| {
-        is_list_focus = state.left_pane.hwnd_list == current_focus
-            || state.right_pane.hwnd_list == current_focus;
-    });
-
-    if is_list_focus {
-        // Enter: フォルダを開く / ファイルをWindowsの規定値で実行
-        if !is_alt && !is_ctrl && !is_shift && vkey == VK_RETURN {
-            let active_side = with_state(|state| state.active_side).unwrap_or(PaneSide::Left);
-            wndproc::handle_item_activated(active_side);
-            return true;
+    match vkey {
+        VK_F2 if !is_ctrl && !is_alt && !is_shift => actions::action_rename(),
+        VK_F5 if !is_alt && !is_ctrl && !is_shift => actions::action_transfer_to_opposite(false),
+        VK_F6 if !is_alt && !is_ctrl && !is_shift => actions::action_transfer_to_opposite(true),
+        VK_F7 if !is_ctrl && !is_alt && !is_shift => actions::action_new_folder(),
+        VK_N if is_ctrl && is_shift && !is_alt => actions::action_new_folder(),
+        VK_F7 if !is_ctrl && !is_alt && is_shift => actions::action_new_file(),
+        VK_N if is_ctrl && is_alt && !is_shift => actions::action_new_file(),
+        VK_DELETE if !is_ctrl && !is_alt => actions::action_delete(is_shift),
+        VK_C if is_ctrl && !is_alt && !is_shift => actions::action_clipboard_copy(false),
+        VK_C if is_ctrl && is_shift && !is_alt => actions::action_copy_full_paths(),
+        VK_X if is_ctrl && !is_alt && !is_shift => actions::action_clipboard_copy(true),
+        VK_V if is_ctrl && !is_alt && !is_shift => actions::action_paste(),
+        VK_F if is_ctrl && !is_alt && !is_shift => actions::action_filter_folder(),
+        VK_ESCAPE if !is_ctrl && !is_alt && !is_shift => {
+            return actions::action_clear_filter_if_active();
         }
-
-        // F2: リネーム
-        if vkey == VK_F2 {
-            actions::action_rename();
-            return true;
+        VK_I if is_ctrl && !is_alt && !is_shift => actions::action_show_selection_info(),
+        VK_U if is_ctrl && !is_alt && !is_shift => actions::action_swap_panes(),
+        VK_D if is_ctrl && !is_alt && !is_shift => actions::action_add_bookmark(),
+        VK_H if is_ctrl && !is_alt && !is_shift => actions::action_toggle_show_hidden(),
+        VK_T if is_ctrl && !is_alt && !is_shift => actions::action_open_powershell(),
+        v if is_ctrl && !is_alt && !is_shift && (VK_1..=VK_9).contains(&v) => {
+            actions::action_jump_bookmark(v - VK_1);
         }
-
-        // F5: 反対ペインへ直接コピー
-        if !is_alt && !is_ctrl && !is_shift && vkey == VK_F5 {
-            actions::action_copy_to_opposite();
-            return true;
-        }
-
-        // F6: 反対ペインへ直接移動
-        if !is_alt && !is_ctrl && vkey == VK_F6 {
-            actions::action_move_to_opposite();
-            return true;
-        }
-
-        // F7 または Ctrl+Shift+N: 新規フォルダ作成
-        if (!is_shift && vkey == VK_F7) || (is_ctrl && is_shift && vkey == 0x4E) {
-            actions::action_new_folder();
-            return true;
-        }
-
-        // Shift+F7 または Ctrl+Alt+N: 新規空ファイル作成
-        if (is_shift && vkey == VK_F7) || (is_ctrl && is_alt && vkey == 0x4E) {
-            actions::action_new_file();
-            return true;
-        }
-
-        // Delete: 削除（Shift併用で完全削除）
-        if vkey == VK_DELETE {
-            actions::action_delete(is_shift);
-            return true;
-        }
-
-        // Ctrl+C: コピー
-        if is_ctrl && !is_alt && !is_shift && vkey == 0x43 {
-            actions::action_copy_selection();
-            return true;
-        }
-
-        // Ctrl+X: 切り取り
-        if is_ctrl && !is_alt && !is_shift && vkey == 0x58 {
-            actions::action_cut_selection();
-            return true;
-        }
-
-        // Ctrl+V: 貼り付け
-        if is_ctrl && !is_alt && !is_shift && vkey == 0x56 {
-            actions::action_paste();
-            return true;
-        }
-
-        // Ctrl+R: 最新の情報に更新（リフレッシュ）
-        if is_ctrl && !is_alt && vkey == 0x52 {
-            actions::action_refresh();
-            return true;
-        }
-
-        // Ctrl+A: すべて選択
-        if is_ctrl && !is_alt && !is_shift && vkey == 0x41 {
-            actions::action_select_all();
-            return true;
-        }
+        VK_OEM_PLUS if is_ctrl && !is_alt => actions::action_sync_opposite_pane(),
+        VK_OEM_MINUS if is_ctrl && is_shift && !is_alt => actions::action_sync_opposite_pane(),
+        VK_R if is_ctrl && !is_alt && !is_shift => actions::action_refresh(),
+        VK_A if is_ctrl && !is_alt && !is_shift => actions::action_select_all(),
+        _ => return false,
     }
-
-    false
+    true
 }
 
 fn parse_user_path(input: &str) -> PathBuf {
     let trimmed = input.trim();
     // "c:" または "d:" の場合はルート "C:\" に正規化
     if trimmed.len() == 2 && trimmed.ends_with(':') && trimmed.as_bytes()[0].is_ascii_alphabetic() {
-        let drive = trimmed.chars().next().unwrap().to_ascii_uppercase();
+        let drive = (trimmed.as_bytes()[0] as char).to_ascii_uppercase();
         return PathBuf::from(format!("{drive}:\\"));
     }
     PathBuf::from(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_user_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_parse_user_path() {
+        assert_eq!(parse_user_path("c:"), PathBuf::from("C:\\"));
+        assert_eq!(parse_user_path("  d: "), PathBuf::from("D:\\"));
+        assert_eq!(parse_user_path("C:\\Windows"), PathBuf::from("C:\\Windows"));
+    }
 }
