@@ -49,6 +49,7 @@ pub(crate) struct AppState {
     pub last_focus: HWND,
     pub clipboard_paths: Vec<PathBuf>,
     pub is_cut_operation: bool,
+    pub archive_cut_source: Option<(PathBuf, Vec<String>)>,
     pub status_notice: Option<String>,
     pub bookmarks: Vec<Bookmark>,
     pub show_hidden: bool,
@@ -70,6 +71,7 @@ impl AppState {
             last_focus: 0,
             clipboard_paths: Vec::new(),
             is_cut_operation: false,
+            archive_cut_source: None,
             status_notice: None,
             bookmarks: config.bookmarks.clone(),
             show_hidden: config.show_hidden,
@@ -175,9 +177,14 @@ impl AppState {
         let active = self.active_pane();
         let path_str = active.current_path.to_string_lossy();
         let side_str = self.active_side.name_ja();
+        let archive_tag = if active.is_in_archive() {
+            " (書庫)"
+        } else {
+            ""
+        };
 
         // ウィンドウタイトル更新: "P2F - [左ペイン] C:\Users\..."
-        let title = format!("P2F - [{side_str}] {path_str}");
+        let title = format!("P2F - [{side_str}{archive_tag}] {path_str}");
         set_window_text(self.hwnd_main, &title);
     }
 
@@ -188,6 +195,11 @@ impl AppState {
 
         let active = self.active_pane();
         let side_str = self.active_side.name_ja();
+        let archive_tag = if active.is_in_archive() {
+            " (書庫)"
+        } else {
+            ""
+        };
 
         let format_pane_count = |label: &str, pane: &Pane| -> String {
             if pane.is_filtered() {
@@ -205,7 +217,7 @@ impl AppState {
         let right_info = format_pane_count("右", &self.right_pane);
 
         let current_info = if let Some(notice) = &self.status_notice {
-            format!("[{side_str}] {notice}")
+            format!("[{side_str}{archive_tag}] {notice}")
         } else {
             let count_info = if let Some(query) = &active.filter_query {
                 format!(
@@ -240,7 +252,7 @@ impl AppState {
                 }
             };
 
-            format!("[{side_str}] {count_info} | {sel_text}")
+            format!("[{side_str}{archive_tag}] {count_info} | {sel_text}")
         };
 
         let left_w = to_pcwstr(&left_info);

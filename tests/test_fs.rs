@@ -618,4 +618,275 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_archive_location_parsing() {
+        use p2f_lib::fs::{
+            ArchiveOutcome, compress_to_archive, is_navigable_path, parse_archive_location,
+        };
+        use std::env::temp_dir;
+        use std::sync::atomic::AtomicBool;
+
+        let base = temp_dir().join("p2f_arc_loc_parse_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let fake_zip_dir = base.join("folder.zip");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&fake_zip_dir).unwrap();
+        std::fs::write(src_dir.join("a.txt"), b"hello").unwrap();
+
+        // 実フォルダ名が .zip で終わっていても書庫とは誤認しない
+        assert_eq!(parse_archive_location(&fake_zip_dir), None);
+        assert!(is_navigable_path(&fake_zip_dir));
+
+        let arc_7z = base.join("bundle.7z");
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            compress_to_archive(
+                &src_dir,
+                &["a.txt".to_string()],
+                &arc_7z,
+                &cancel,
+                &mut |_| {}
+            )
+            .unwrap(),
+            ArchiveOutcome::Completed
+        );
+
+        // 書庫ルート
+        let loc_root = parse_archive_location(&arc_7z).expect("archive root");
+        assert_eq!(loc_root.archive_path, arc_7z);
+        assert_eq!(loc_root.inner_dir, "");
+
+        // 書庫内サブフォルダ
+        let sub_virtual = arc_7z.join("docs").join("v1");
+        let loc_sub = parse_archive_location(&sub_virtual).expect("archive sub");
+        assert_eq!(loc_sub.archive_path, arc_7z);
+        assert_eq!(loc_sub.inner_dir, "docs/v1");
+        assert_eq!(loc_sub.parent_path(), Some(arc_7z.join("docs")));
+        assert!(is_navigable_path(&sub_virtual));
+
+        // 親参照(..)を含む不正パスは拒否
+        assert_eq!(
+            parse_archive_location(&arc_7z.join("docs").join("..")),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_zip_and_7z_virtual_folder_lifecycle() {
+        use p2f_lib::fs::{
+            ArchiveOutcome, add_entries_to_archive, calculate_archive_selection_stats,
+            compress_to_archive, create_empty_file_in_archive, create_folder_in_archive,
+            delete_from_archive, extract_archive_items_to_temp, is_archive_self_or_ancestor,
+            list_directory, parse_archive_location, rename_in_archive,
+        };
+        use std::env::temp_dir;
+        use std::sync::atomic::AtomicBool;
+
+        let base = temp_dir().join("p2f_virtual_arc_lifecycle_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let add_dir = base.join("extra");
+        std::fs::create_dir_all(src_dir.join("サブフォルダ")).unwrap();
+        std::fs::create_dir_all(&add_dir).unwrap();
+        std::fs::write(src_dir.join("root.txt"), b"root-data").unwrap();
+        std::fs::write(
+            src_dir.join("サブフォルダ").join("元ファイル.txt"),
+            b"1234567890",
+        )
+        .unwrap();
+        let extra_file = add_dir.join("追加日本語.txt");
+        std::fs::write(&extra_file, b"added-body").unwrap();
+
+        let cancel = AtomicBool::new(false);
+
+        for ext in ["zip", "7z"] {
+            let arc_path = base.join(format!("test_virtual.{ext}"));
+            let items = vec!["root.txt".to_string(), "サブフォルダ".to_string()];
+            assert_eq!(
+                compress_to_archive(&src_dir, &items, &arc_path, &cancel, &mut |_| {}).unwrap(),
+                ArchiveOutcome::Completed
+            );
+
+            // 自己包含ガード検証
+            assert!(is_archive_self_or_ancestor(&arc_path, &arc_path));
+            assert!(is_archive_self_or_ancestor(&base, &arc_path));
+            assert!(!is_archive_self_or_ancestor(&extra_file, &arc_path));
+
+            // ルート閲覧
+            let root_entries = list_directory(&arc_path).unwrap();
+            assert_eq!(root_entries[0].name, "..");
+            assert!(
+                root_entries
+                    .iter()
+                    .any(|e| e.name == "root.txt" && !e.is_dir)
+            );
+            assert!(
+                root_entries
+                    .iter()
+                    .any(|e| e.name == "サブフォルダ" && e.is_dir)
+            );
+
+            // サブフォルダ閲覧
+            let sub_path = arc_path.join("サブフォルダ");
+            let sub_entries = list_directory(&sub_path).unwrap();
+            assert_eq!(sub_entries[0].name, "..");
+            assert!(
+                sub_entries
+                    .iter()
+                    .any(|e| e.name == "元ファイル.txt" && !e.is_dir && e.size == 10)
+            );
+
+            // サブフォルダへ追加
+            let sub_loc = parse_archive_location(&sub_path).unwrap();
+            assert_eq!(
+                add_entries_to_archive(
+                    &sub_loc,
+                    std::slice::from_ref(&extra_file),
+                    &cancel,
+                    &mut |_| {}
+                )
+                .unwrap(),
+                ArchiveOutcome::Completed
+            );
+
+            // サブフォルダ内に新規フォルダ・空ファイル作成
+            create_folder_in_archive(&sub_loc, "新規作成フォルダ").unwrap();
+            create_empty_file_in_archive(&sub_loc, "empty.log").unwrap();
+
+            let after_add = list_directory(&sub_path).unwrap();
+            assert!(after_add.iter().any(|e| e.name == "追加日本語.txt"));
+            assert!(
+                after_add
+                    .iter()
+                    .any(|e| e.name == "新規作成フォルダ" && e.is_dir)
+            );
+            assert!(after_add.iter().any(|e| e.name == "empty.log" && !e.is_dir));
+
+            // 名前変更＆同名衝突エラー検証
+            rename_in_archive(&sub_loc, "追加日本語.txt", "リネーム済み.txt").unwrap();
+            assert!(rename_in_archive(&sub_loc, "リネーム済み.txt", "元ファイル.txt").is_err());
+
+            // 選択統計検証
+            let root_loc = parse_archive_location(&arc_path).unwrap();
+            let stats = calculate_archive_selection_stats(
+                &root_loc,
+                &[("サブフォルダ".to_string(), true, 0)],
+                1000,
+            )
+            .unwrap();
+            assert_eq!(stats.selected_dirs, 1);
+            assert_eq!(stats.nested_files, 3);
+            assert_eq!(stats.total_bytes, 20);
+
+            // サブフォルダ内項目の個別抽出
+            let ext_temp = base.join(format!("ext_{ext}"));
+            let rel_target = sub_loc.join_inner("リネーム済み.txt");
+            assert_eq!(
+                extract_archive_items_to_temp(
+                    &arc_path,
+                    std::slice::from_ref(&rel_target),
+                    &ext_temp,
+                    &cancel,
+                    &mut |_| {}
+                )
+                .unwrap(),
+                ArchiveOutcome::Completed
+            );
+            let extracted_file = sub_loc
+                .temp_extract_base(&ext_temp)
+                .join("リネーム済み.txt");
+            assert_eq!(std::fs::read(&extracted_file).unwrap(), b"added-body");
+
+            // 書庫内項目の削除
+            assert_eq!(
+                delete_from_archive(
+                    &arc_path,
+                    &[sub_loc.join_inner("リネーム済み.txt")],
+                    &cancel,
+                    &mut |_| {}
+                )
+                .unwrap(),
+                ArchiveOutcome::Completed
+            );
+            let after_del = list_directory(&sub_path).unwrap();
+            assert!(!after_del.iter().any(|e| e.name == "リネーム済み.txt"));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_zip_slip_path_traversal_guard() {
+        use p2f_lib::fs::{extract_archive_items_to_temp, is_safe_archive_rel_path};
+        use std::env::temp_dir;
+        use std::sync::atomic::AtomicBool;
+
+        assert!(!is_safe_archive_rel_path("../evil.txt"));
+        assert!(!is_safe_archive_rel_path("a/../../evil.txt"));
+        assert!(!is_safe_archive_rel_path("/windows/system32/evil.dll"));
+        assert!(!is_safe_archive_rel_path("C:\\evil.txt"));
+        assert!(is_safe_archive_rel_path("safe/sub/file.txt"));
+
+        let cancel = AtomicBool::new(false);
+        let dummy_arc = temp_dir().join("nonexistent.zip");
+        let dummy_out = temp_dir().join("p2f_slip_out");
+        assert!(
+            extract_archive_items_to_temp(
+                &dummy_arc,
+                &["../evil.txt".to_string()],
+                &dummy_out,
+                &cancel,
+                &mut |_| {}
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_compound_tar_gz_extract() {
+        use p2f_lib::fs::{
+            ArchiveOutcome, compress_to_archive, extract_archive, is_extractable_archive_name,
+            strip_archive_extension,
+        };
+        use std::env::temp_dir;
+        use std::sync::atomic::AtomicBool;
+
+        assert!(is_extractable_archive_name("pkg.tar.gz"));
+        assert_eq!(strip_archive_extension("pkg.tar.gz"), "pkg");
+
+        let base = temp_dir().join("p2f_targz_roundtrip_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("hello.txt"), b"tar-gz-ok").unwrap();
+
+        let tgz_path = base.join("pkg.tar.gz");
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            compress_to_archive(
+                &src_dir,
+                &["hello.txt".to_string()],
+                &tgz_path,
+                &cancel,
+                &mut |_| {}
+            )
+            .unwrap(),
+            ArchiveOutcome::Completed
+        );
+        assert_eq!(
+            extract_archive(&tgz_path, &dst_dir, &cancel, &mut |_| {}).unwrap(),
+            ArchiveOutcome::Completed
+        );
+        assert_eq!(
+            std::fs::read(dst_dir.join("hello.txt")).unwrap(),
+            b"tar-gz-ok"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

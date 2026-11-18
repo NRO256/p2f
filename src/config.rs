@@ -111,13 +111,13 @@ impl AppConfig {
             match k {
                 "left_path" => {
                     let target_dir = PathBuf::from(v);
-                    if !verify_panes_exist || target_dir.is_dir() {
+                    if !verify_panes_exist || crate::fs::is_navigable_path(&target_dir) {
                         config.left_path = target_dir;
                     }
                 }
                 "right_path" => {
                     let target_dir = PathBuf::from(v);
-                    if !verify_panes_exist || target_dir.is_dir() {
+                    if !verify_panes_exist || crate::fs::is_navigable_path(&target_dir) {
                         config.right_path = target_dir;
                     }
                 }

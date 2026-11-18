@@ -1,4 +1,8 @@
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::dialogs::{
     ProgressReporter, prompt_filter_keyword, prompt_input, run_with_progress_dialog,
@@ -27,6 +31,7 @@ pub(crate) fn action_rename() {
     let Some((hwnd_main, old_path, old_name, is_dir)) = selected_single_entry(false) else {
         return;
     };
+    let archive_loc = with_state(|state| state.active_pane().archive_location()).flatten();
 
     let title = if is_dir {
         "フォルダ名の変更"
@@ -45,8 +50,13 @@ pub(crate) fn action_rename() {
             return;
         }
 
-        match fs::rename_entry(&old_path, &new_name) {
-            Ok(_) => {
+        let res = if let Some(loc) = archive_loc {
+            fs::rename_in_archive(&loc, &old_name, &new_name)
+        } else {
+            fs::rename_entry(&old_path, &new_name).map(|_| ())
+        };
+        match res {
+            Ok(()) => {
                 refresh_both_if_same(Some(&new_name));
                 beep();
             }
@@ -57,16 +67,14 @@ pub(crate) fn action_rename() {
     }
 }
 
-fn create_new_entry<F>(
+fn create_new_entry(
     title: &str,
     label: &str,
     default_name: &str,
     select_name_only: bool,
     err_title: &str,
-    create_fn: F,
-) where
-    F: FnOnce(&Path, &str) -> Result<PathBuf, String>,
-{
+    is_folder: bool,
+) {
     let hwnd_main = with_state(|state| state.hwnd_main).unwrap_or(0);
     let Some(name) = prompt_input(hwnd_main, title, label, default_name, select_name_only) else {
         return;
@@ -76,7 +84,19 @@ fn create_new_entry<F>(
         return;
     };
 
-    match create_fn(&cur_dir, &name) {
+    let res = if let Some(loc) = fs::parse_archive_location(&cur_dir) {
+        if is_folder {
+            fs::create_folder_in_archive(&loc, &name)
+        } else {
+            fs::create_empty_file_in_archive(&loc, &name)
+        }
+    } else if is_folder {
+        fs::create_folder(&cur_dir, &name)
+    } else {
+        fs::create_empty_file(&cur_dir, &name)
+    };
+
+    match res {
         Ok(_) => {
             refresh_both_if_same(Some(&name));
             beep();
@@ -94,7 +114,7 @@ pub(crate) fn action_new_folder() {
         "新しいフォルダー",
         false,
         "フォルダの作成に失敗しました",
-        fs::create_folder,
+        true,
     );
 }
 
@@ -105,7 +125,7 @@ pub(crate) fn action_new_file() {
         "新規テキスト ドキュメント.txt",
         true,
         "ファイルの作成に失敗しました",
-        fs::create_empty_file,
+        false,
     );
 }
 
@@ -164,18 +184,69 @@ impl ProgressTotals {
 }
 
 pub(crate) fn action_delete(permanently: bool) {
-    let (hwnd_main, targets): (HWND, Vec<(PathBuf, String, bool)>) = with_state(|state| {
-        let items = state
-            .active_pane()
+    let (hwnd_main, archive_loc, targets): (
+        HWND,
+        Option<fs::ArchiveLocation>,
+        Vec<(PathBuf, String, bool)>,
+    ) = with_state(|state| {
+        let pane = state.active_pane();
+        let items = pane
             .get_actionable_selected_entries()
             .into_iter()
             .map(|entry| (entry.path.clone(), entry.name.clone(), entry.is_dir))
             .collect();
-        (state.hwnd_main, items)
+        (state.hwnd_main, pane.archive_location(), items)
     })
-    .unwrap_or((0, Vec::new()));
+    .unwrap_or((0, None, Vec::new()));
 
     if targets.is_empty() {
+        return;
+    }
+
+    if let Some(loc) = archive_loc {
+        let confirm_msg = if targets.len() == 1 {
+            let (_, name, is_dir) = &targets[0];
+            let item_type = if *is_dir {
+                "フォルダ"
+            } else {
+                "ファイル"
+            };
+            format!("{item_type}「{name}」を書庫から削除しますか？\nこの操作は元に戻せません。")
+        } else {
+            format!(
+                "選択した {} 件の項目を書庫から削除しますか？\nこの操作は元に戻せません。",
+                targets.len()
+            )
+        };
+        if !ask_confirm_default_no_dialog(hwnd_main, "書庫内項目の削除確認", &confirm_msg, true)
+        {
+            return;
+        }
+        let inner_paths: Vec<String> = targets
+            .iter()
+            .map(|(_, name, _)| loc.join_inner(name))
+            .collect();
+        let count = inner_paths.len();
+        let arc_path = loc.archive_path;
+        let arc_name = arc_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "書庫".to_string());
+        run_archive_task(
+            hwnd_main,
+            ArchiveTaskSpec {
+                dlg_title: "書庫内項目の削除を実行中",
+                initial_detail: &format!("対象書庫: {arc_name}"),
+                progress_detail: format!("{arc_name} から {count} 件を削除中..."),
+                select_name: None,
+                success_notice: &format!("書庫から {count} 件を削除しました"),
+                cancel_notice: "書庫内項目の削除をキャンセルしました",
+                err_title: "書庫内項目の削除に失敗しました",
+            },
+            move |cancel, on_tick| {
+                fs::delete_from_archive(&arc_path, &inner_paths, cancel, on_tick)
+            },
+        );
         return;
     }
 
@@ -418,45 +489,758 @@ fn execute_transfer_batch(
     })
 }
 
+pub(crate) fn action_open_archive_file(loc: &fs::ArchiveLocation, entry_name: &str) {
+    let hwnd_main = with_state(|state| state.hwnd_main).unwrap_or(0);
+    let inner_rel = loc.join_inner(entry_name);
+
+    let mut hasher = DefaultHasher::new();
+    loc.archive_path
+        .to_string_lossy()
+        .to_lowercase()
+        .hash(&mut hasher);
+    inner_rel.to_lowercase().hash(&mut hasher);
+    let preview_root = std::env::temp_dir()
+        .join("p2f_archive_preview")
+        .join(format!("{:016x}", hasher.finish()));
+
+    let arc_path = loc.archive_path.clone();
+    let rel_clone = inner_rel.clone();
+    let dir_clone = preview_root.clone();
+    let name_owned = entry_name.to_string();
+
+    let res = run_with_progress_dialog(
+        hwnd_main,
+        "書庫内のファイルを開いています",
+        &format!("抽出中: {entry_name}"),
+        move |reporter| {
+            let mut last_tick = 0u64;
+            fs::extract_archive_items_to_temp(
+                &arc_path,
+                &[rel_clone],
+                &dir_clone,
+                reporter.cancel_flag(),
+                &mut |elapsed_ms| {
+                    let secs = elapsed_ms / 100;
+                    if secs != last_tick || last_tick == 0 {
+                        last_tick = secs;
+                        let bar = ((elapsed_ms / 120) % 100) * 10;
+                        reporter.update(
+                            &format!("{name_owned} を一時フォルダへ抽出中..."),
+                            &format!("経過時間: {:.1} 秒", elapsed_ms as f64 / 1000.0),
+                            bar,
+                            1000,
+                        );
+                    }
+                },
+            )
+        },
+    );
+
+    match res {
+        Some(Ok(fs::ArchiveOutcome::Completed)) => {
+            let extracted = loc.temp_extract_base(&preview_root).join(entry_name);
+            if !extracted.exists() {
+                show_error_dialog(
+                    "書庫ファイルを開くエラー",
+                    "書庫から該当ファイルを抽出できませんでした。",
+                );
+                return;
+            }
+            if fs::is_archive_file_name(entry_name) && extracted.is_file() {
+                let nav_err = with_state_mut(|state| {
+                    state.status_notice = None;
+                    let pane = state.active_pane_mut();
+                    let r = pane.load_directory(&extracted);
+                    if r.is_ok() {
+                        pane.set_focus();
+                    }
+                    state.update_title_and_status();
+                    r.err()
+                })
+                .flatten();
+                if let Some(e) = nav_err {
+                    show_error_dialog("書庫を開くエラー", &e);
+                }
+            } else {
+                super::wndproc::open_file_with_default_app(&extracted);
+            }
+        }
+        Some(Ok(fs::ArchiveOutcome::Cancelled)) | None => {
+            with_state_mut(|state| {
+                state.set_status_notice("書庫ファイルの展開をキャンセルしました");
+            });
+        }
+        Some(Err(e)) => {
+            show_error_dialog("書庫ファイルを開くエラー", &e);
+        }
+    }
+}
+
+fn build_archive_existing_map(raw_entries: &[fs::RawArchiveEntry]) -> HashMap<String, bool> {
+    let mut map = HashMap::with_capacity(raw_entries.len());
+    for entry in raw_entries {
+        map.insert(entry.path.to_lowercase(), entry.is_dir);
+        // 暗黙の親フォルダも登録
+        let mut cur = entry.path.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            map.entry(parent.to_lowercase()).or_insert(true);
+            cur = parent;
+        }
+    }
+    map
+}
+
+struct ArchiveStageCollector<'a> {
+    session: &'a mut fs::TransferSession,
+    reporter: &'a ProgressReporter,
+    dst_loc: &'a fs::ArchiveLocation,
+    existing_map: &'a HashMap<String, bool>,
+    is_move: bool,
+    completed_items: usize,
+    skipped_items: usize,
+    cancelled: bool,
+    files_to_remove: Vec<PathBuf>,
+    dirs_to_remove_if_empty: Vec<PathBuf>,
+}
+
+impl ArchiveStageCollector<'_> {
+    fn collect_entry(
+        &mut self,
+        src: &Path,
+        stage_dst: &Path,
+        archive_rel: &str,
+    ) -> Result<bool, String> {
+        if self.cancelled || self.session.is_cancelled() || self.reporter.is_cancelled() {
+            self.cancelled = true;
+            return Ok(false);
+        }
+
+        let meta = std::fs::symlink_metadata(src).map_err(|e| format!("操作元の参照失敗: {e}"))?;
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let rel_lower = archive_rel.to_lowercase();
+
+        if meta.is_dir() {
+            if self.existing_map.get(&rel_lower) == Some(&false) {
+                return Err(format!(
+                    "書庫内に同名のファイルが存在するためフォルダを統合できません: {archive_rel}"
+                ));
+            }
+            std::fs::create_dir_all(stage_dst)
+                .map_err(|e| format!("ステージングフォルダ作成失敗: {e}"))?;
+
+            let entries =
+                std::fs::read_dir(src).map_err(|e| format!("フォルダ読み込み失敗: {e}"))?;
+            let mut child_count = 0usize;
+            let mut had_child_skip = false;
+            for entry_res in entries {
+                if self.cancelled || self.reporter.is_cancelled() {
+                    self.cancelled = true;
+                    return Ok(false);
+                }
+                let entry = entry_res.map_err(|e| format!("項目読み込み失敗: {e}"))?;
+                child_count += 1;
+                let child_src = entry.path();
+                let child_name = entry.file_name();
+                let child_stage = stage_dst.join(&child_name);
+                let child_rel = format!("{archive_rel}/{}", child_name.to_string_lossy());
+                let staged_child = self.collect_entry(&child_src, &child_stage, &child_rel)?;
+                if !staged_child {
+                    had_child_skip = true;
+                }
+            }
+            if child_count == 0 {
+                self.completed_items += 1;
+            }
+            if !had_child_skip {
+                self.dirs_to_remove_if_empty.push(src.to_path_buf());
+            }
+            Ok(child_count == 0 || !had_child_skip)
+        } else {
+            if let Some(&existing_is_dir) = self.existing_map.get(&rel_lower) {
+                if existing_is_dir {
+                    return Err(format!(
+                        "書庫内に同名のフォルダが存在するため上書きできません: {archive_rel}"
+                    ));
+                }
+                let virtual_dst = self
+                    .dst_loc
+                    .archive_path
+                    .join(archive_rel.replace('/', "\\"));
+                let action = self
+                    .session
+                    .resolve_conflict(src, &virtual_dst, &mut |s, d| {
+                        self.reporter
+                            .ask_overwrite(s.to_path_buf(), d.to_path_buf(), self.is_move)
+                    });
+                match action {
+                    fs::ConflictAction::Overwrite | fs::ConflictAction::OverwriteAll => {}
+                    fs::ConflictAction::Skip => {
+                        self.skipped_items += 1;
+                        return Ok(false);
+                    }
+                    fs::ConflictAction::Cancel => {
+                        self.cancelled = true;
+                        return Ok(false);
+                    }
+                }
+            }
+
+            if let Some(parent) = stage_dst.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("ステージングフォルダ作成失敗: {e}"))?;
+            }
+            self.reporter.update(
+                &format!("準備中: {name}"),
+                "書庫追加用に準備しています...",
+                250,
+                1000,
+            );
+            std::fs::copy(src, stage_dst).map_err(|e| format!("一時コピー失敗: {e}"))?;
+            self.completed_items += 1;
+            self.files_to_remove.push(src.to_path_buf());
+            Ok(true)
+        }
+    }
+}
+
+fn stage_and_add_to_archive(
+    items: &[(PathBuf, String)],
+    dst_loc: &fs::ArchiveLocation,
+    is_move: bool,
+    reporter: &ProgressReporter,
+) -> BatchTransferReport {
+    let mut report = BatchTransferReport {
+        last_completed_name: None,
+        total_completed: 0,
+        total_skipped: 0,
+        cancelled: false,
+        first_error: None,
+    };
+
+    let raw_entries = match fs::list_archive_raw_entries(&dst_loc.archive_path) {
+        Ok(e) => e,
+        Err(e) => {
+            report.first_error = Some(e);
+            return report;
+        }
+    };
+    let existing_map = build_archive_existing_map(&raw_entries);
+    let stage = match fs::TempDirGuard::new("p2f_arc_stage") {
+        Ok(g) => g,
+        Err(e) => {
+            report.first_error = Some(e);
+            return report;
+        }
+    };
+
+    let mut session = fs::TransferSession::new();
+    let mut collector = ArchiveStageCollector {
+        session: &mut session,
+        reporter,
+        dst_loc,
+        existing_map: &existing_map,
+        is_move,
+        completed_items: 0,
+        skipped_items: 0,
+        cancelled: false,
+        files_to_remove: Vec::new(),
+        dirs_to_remove_if_empty: Vec::new(),
+    };
+
+    let mut staged_top_items: Vec<PathBuf> = Vec::new();
+    for (src_path, name) in items {
+        let stage_dst = stage.path().join(name);
+        let arc_rel = dst_loc.join_inner(name);
+        match collector.collect_entry(src_path, &stage_dst, &arc_rel) {
+            Ok(_) => {
+                if stage_dst.exists() {
+                    staged_top_items.push(stage_dst);
+                    report.last_completed_name = Some(name.clone());
+                }
+            }
+            Err(e) => {
+                report.first_error = Some(e);
+                return report;
+            }
+        }
+        if collector.cancelled {
+            report.cancelled = true;
+            report.total_skipped = collector.skipped_items;
+            return report;
+        }
+    }
+
+    report.total_skipped = collector.skipped_items;
+    if staged_top_items.is_empty() {
+        return report;
+    }
+
+    let arc_name = dst_loc
+        .archive_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "書庫".to_string());
+    let mut last_tick = 0u64;
+    match fs::add_entries_to_archive(
+        dst_loc,
+        &staged_top_items,
+        reporter.cancel_flag(),
+        &mut |elapsed_ms| {
+            let secs = elapsed_ms / 100;
+            if secs != last_tick || last_tick == 0 {
+                last_tick = secs;
+                let bar = 300 + ((elapsed_ms / 120) % 70) * 10;
+                reporter.update(
+                    &format!("{arc_name} へ書庫追加中..."),
+                    &format!("経過時間: {:.1} 秒", elapsed_ms as f64 / 1000.0),
+                    bar,
+                    1000,
+                );
+            }
+        },
+    ) {
+        Ok(fs::ArchiveOutcome::Completed) => {
+            report.total_completed = collector.completed_items;
+            if is_move {
+                for f in &collector.files_to_remove {
+                    if let Err(e) = std::fs::remove_file(f) {
+                        report.first_error = Some(format!("元ファイル削除失敗: {e}"));
+                        return report;
+                    }
+                }
+                for d in &collector.dirs_to_remove_if_empty {
+                    let is_empty = std::fs::read_dir(d)
+                        .map(|mut rd| rd.next().is_none())
+                        .unwrap_or(false);
+                    if is_empty {
+                        let _ = std::fs::remove_dir(d);
+                    }
+                }
+            }
+        }
+        Ok(fs::ArchiveOutcome::Cancelled) => {
+            report.cancelled = true;
+        }
+        Err(e) => {
+            report.first_error = Some(e);
+        }
+    }
+
+    report
+}
+
+fn execute_local_to_archive_transfer(
+    hwnd_main: HWND,
+    items: &[(PathBuf, String)],
+    dst_loc: &fs::ArchiveLocation,
+    is_move: bool,
+) -> BatchTransferReport {
+    let owned_items = items.to_vec();
+    let owned_dst = dst_loc.clone();
+    let op_label = if is_move { "移動" } else { "コピー" };
+    let title = format!("書庫へ{op_label}中");
+
+    run_with_progress_dialog(
+        hwnd_main,
+        &title,
+        &format!("{op_label}対象を確認しています..."),
+        move |reporter| stage_and_add_to_archive(&owned_items, &owned_dst, is_move, &reporter),
+    )
+    .unwrap_or(BatchTransferReport {
+        last_completed_name: None,
+        total_completed: 0,
+        total_skipped: 0,
+        cancelled: true,
+        first_error: None,
+    })
+}
+
+fn run_archive_extract_step(
+    archive_path: &Path,
+    inner_paths: &[String],
+    temp_dir: &Path,
+    reporter: &ProgressReporter,
+    detail: &str,
+) -> Result<fs::ArchiveOutcome, String> {
+    let mut last_tick = 0u64;
+    fs::extract_archive_items_to_temp(
+        archive_path,
+        inner_paths,
+        temp_dir,
+        reporter.cancel_flag(),
+        &mut |elapsed_ms| {
+            let secs = elapsed_ms / 100;
+            if secs != last_tick || last_tick == 0 {
+                last_tick = secs;
+                let bar = ((elapsed_ms / 120) % 50) * 10;
+                reporter.update(
+                    detail,
+                    &format!("経過時間: {:.1} 秒", elapsed_ms as f64 / 1000.0),
+                    bar,
+                    1000,
+                );
+            }
+        },
+    )
+}
+
+fn execute_archive_to_local_transfer(
+    hwnd_main: HWND,
+    src_loc: &fs::ArchiveLocation,
+    items: &[(PathBuf, String)],
+    dst_dir: &Path,
+    is_move: bool,
+) -> BatchTransferReport {
+    let owned_src = src_loc.clone();
+    let owned_items = items.to_vec();
+    let owned_dst = dst_dir.to_path_buf();
+    let op_label = if is_move { "移動" } else { "コピー" };
+    let title = format!("書庫から{op_label}中");
+
+    run_with_progress_dialog(
+        hwnd_main,
+        &title,
+        "書庫から項目を抽出しています...",
+        move |reporter| {
+            let mut report = BatchTransferReport {
+                last_completed_name: None,
+                total_completed: 0,
+                total_skipped: 0,
+                cancelled: false,
+                first_error: None,
+            };
+
+            let temp = match fs::TempDirGuard::new("p2f_arc_to_local") {
+                Ok(t) => t,
+                Err(e) => {
+                    report.first_error = Some(e);
+                    return report;
+                }
+            };
+            let inner_paths: Vec<String> = owned_items
+                .iter()
+                .map(|(_, name)| owned_src.join_inner(name))
+                .collect();
+
+            match run_archive_extract_step(
+                &owned_src.archive_path,
+                &inner_paths,
+                temp.path(),
+                &reporter,
+                "書庫から抽出中...",
+            ) {
+                Ok(fs::ArchiveOutcome::Completed) => {}
+                Ok(fs::ArchiveOutcome::Cancelled) => {
+                    report.cancelled = true;
+                    return report;
+                }
+                Err(e) => {
+                    report.first_error = Some(e);
+                    return report;
+                }
+            }
+
+            let temp_base = owned_src.temp_extract_base(temp.path());
+            let mut extracted_items: Vec<(PathBuf, String, String)> = Vec::new();
+            for ((_, name), inner_rel) in owned_items.iter().zip(inner_paths) {
+                let p = temp_base.join(name);
+                if p.exists() {
+                    extracted_items.push((p, name.clone(), inner_rel));
+                }
+            }
+            if extracted_items.is_empty() {
+                report.first_error =
+                    Some("書庫から抽出できる項目が見つかりませんでした".to_string());
+                return report;
+            }
+
+            let paths: Vec<PathBuf> = extracted_items.iter().map(|(p, _, _)| p.clone()).collect();
+            let totals = ProgressTotals::from_paths(&paths, reporter.cancel_flag());
+            let mut session = fs::TransferSession::new();
+            let mut done_bytes = 0u64;
+            let mut done_items = 0usize;
+            let verb = format!("{op_label}中");
+
+            let mut on_conflict = |src: &Path, dst: &Path| {
+                reporter.ask_overwrite(src.to_path_buf(), dst.to_path_buf(), is_move)
+            };
+            let mut on_progress = |name: &str, delta_bytes: u64, delta_items: usize| {
+                done_bytes = done_bytes.saturating_add(delta_bytes);
+                done_items += delta_items;
+                totals.report(&reporter, &verb, name, done_items, done_bytes);
+            };
+
+            let mut moved_inner_paths: Vec<String> = Vec::new();
+            for (temp_item, name, inner_rel) in &extracted_items {
+                if reporter.is_cancelled() {
+                    report.cancelled = true;
+                    break;
+                }
+                match fs::move_entry_with_progress(
+                    temp_item,
+                    &owned_dst,
+                    &mut session,
+                    reporter.cancel_flag(),
+                    &mut on_conflict,
+                    &mut on_progress,
+                ) {
+                    Ok(stats) => {
+                        report.total_completed += stats.completed_items;
+                        report.total_skipped += stats.skipped_items;
+                        if stats.completed_items > 0 {
+                            report.last_completed_name = Some(name.clone());
+                        }
+                        if !temp_item.exists() {
+                            moved_inner_paths.push(inner_rel.clone());
+                        }
+                        if stats.cancelled || session.is_cancelled() || reporter.is_cancelled() {
+                            report.cancelled = true;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        report.first_error = Some(e);
+                        break;
+                    }
+                }
+            }
+
+            if is_move
+                && !moved_inner_paths.is_empty()
+                && !report.cancelled
+                && report.first_error.is_none()
+            {
+                reporter.update("元書庫から移動済み項目を削除中...", "", 950, 1000);
+                match fs::delete_from_archive(
+                    &owned_src.archive_path,
+                    &moved_inner_paths,
+                    reporter.cancel_flag(),
+                    &mut |_| {},
+                ) {
+                    Ok(fs::ArchiveOutcome::Completed) => {}
+                    Ok(fs::ArchiveOutcome::Cancelled) => {
+                        report.cancelled = true;
+                    }
+                    Err(e) => {
+                        report.first_error = Some(e);
+                    }
+                }
+            }
+
+            report
+        },
+    )
+    .unwrap_or(BatchTransferReport {
+        last_completed_name: None,
+        total_completed: 0,
+        total_skipped: 0,
+        cancelled: true,
+        first_error: None,
+    })
+}
+
+fn execute_archive_to_archive_transfer(
+    hwnd_main: HWND,
+    src_loc: &fs::ArchiveLocation,
+    items: &[(PathBuf, String)],
+    dst_loc: &fs::ArchiveLocation,
+    is_move: bool,
+) -> BatchTransferReport {
+    let owned_src = src_loc.clone();
+    let owned_dst = dst_loc.clone();
+    let owned_items = items.to_vec();
+    let op_label = if is_move { "移動" } else { "コピー" };
+    let title = format!("書庫間で{op_label}中");
+
+    run_with_progress_dialog(
+        hwnd_main,
+        &title,
+        "元書庫から項目を抽出しています...",
+        move |reporter| {
+            let mut report = BatchTransferReport {
+                last_completed_name: None,
+                total_completed: 0,
+                total_skipped: 0,
+                cancelled: false,
+                first_error: None,
+            };
+
+            let temp = match fs::TempDirGuard::new("p2f_arc_to_arc") {
+                Ok(t) => t,
+                Err(e) => {
+                    report.first_error = Some(e);
+                    return report;
+                }
+            };
+            let inner_paths: Vec<String> = owned_items
+                .iter()
+                .map(|(_, name)| owned_src.join_inner(name))
+                .collect();
+
+            match run_archive_extract_step(
+                &owned_src.archive_path,
+                &inner_paths,
+                temp.path(),
+                &reporter,
+                "元書庫から抽出中...",
+            ) {
+                Ok(fs::ArchiveOutcome::Completed) => {}
+                Ok(fs::ArchiveOutcome::Cancelled) => {
+                    report.cancelled = true;
+                    return report;
+                }
+                Err(e) => {
+                    report.first_error = Some(e);
+                    return report;
+                }
+            }
+
+            let temp_base = owned_src.temp_extract_base(temp.path());
+            let mut extracted_pairs: Vec<(PathBuf, String)> = Vec::new();
+            let mut inner_by_name: Vec<(PathBuf, String)> = Vec::new();
+            for ((_, name), inner_rel) in owned_items.iter().zip(inner_paths) {
+                let p = temp_base.join(name);
+                if p.exists() {
+                    extracted_pairs.push((p.clone(), name.clone()));
+                    inner_by_name.push((p, inner_rel));
+                }
+            }
+            if extracted_pairs.is_empty() {
+                report.first_error =
+                    Some("書庫から抽出できる項目が見つかりませんでした".to_string());
+                return report;
+            }
+
+            report = stage_and_add_to_archive(&extracted_pairs, &owned_dst, is_move, &reporter);
+            if is_move && !report.cancelled && report.first_error.is_none() {
+                let moved_inner_paths: Vec<String> = inner_by_name
+                    .into_iter()
+                    .filter(|(p, _)| !p.exists())
+                    .map(|(_, rel)| rel)
+                    .collect();
+                if !moved_inner_paths.is_empty() {
+                    reporter.update("元書庫から移動済み項目を削除中...", "", 950, 1000);
+                    match fs::delete_from_archive(
+                        &owned_src.archive_path,
+                        &moved_inner_paths,
+                        reporter.cancel_flag(),
+                        &mut |_| {},
+                    ) {
+                        Ok(fs::ArchiveOutcome::Completed) => {}
+                        Ok(fs::ArchiveOutcome::Cancelled) => report.cancelled = true,
+                        Err(e) => report.first_error = Some(e),
+                    }
+                }
+            }
+
+            report
+        },
+    )
+    .unwrap_or(BatchTransferReport {
+        last_completed_name: None,
+        total_completed: 0,
+        total_skipped: 0,
+        cancelled: true,
+        first_error: None,
+    })
+}
+
 pub(crate) fn action_transfer_to_opposite(is_move: bool) {
     let op_info = with_state(|state| {
-        let entries = state.active_pane().get_actionable_selected_entries();
+        let active = state.active_pane();
+        let entries = active.get_actionable_selected_entries();
         if entries.is_empty() {
             None
         } else {
-            let items: Vec<(PathBuf, String)> = entries
+            let items: Vec<(PathBuf, String, bool)> = entries
                 .into_iter()
-                .map(|e| (e.path.clone(), e.name.clone()))
+                .map(|e| (e.path.clone(), e.name.clone(), e.is_dir))
                 .collect();
+            let src_dir = active.current_path.clone();
             let dst_dir = state.opposite_pane().current_path.clone();
-            Some((state.hwnd_main, items, dst_dir))
+            Some((state.hwnd_main, items, src_dir, dst_dir))
         }
     })
     .flatten();
 
-    let Some((hwnd_main, items, dst_dir)) = op_info else {
+    let Some((hwnd_main, items_with_dir, src_dir, dst_dir)) = op_info else {
         return;
     };
 
     let op_label = if is_move { "移動" } else { "コピー" };
+    let src_arc = fs::parse_archive_location(&src_dir);
+    let dst_arc = fs::parse_archive_location(&dst_dir);
 
-    // 同一フォルダ自己操作ガード
-    if let Some((first_src, _)) = items.first()
-        && let Some(src_parent) = first_src.parent()
-        && fs::paths_equal_ignore_case(src_parent, &dst_dir)
-    {
-        show_error_dialog(
-            &format!("{op_label}不可"),
-            &format!("同一フォルダへの{op_label}はできません。"),
-        );
-        return;
+    // 同一フォルダ自己操作・自己書庫ガード
+    match (&src_arc, &dst_arc) {
+        (None, None) => {
+            if fs::paths_equal_ignore_case(&src_dir, &dst_dir) {
+                show_error_dialog(
+                    &format!("{op_label}不可"),
+                    &format!("同一フォルダへの{op_label}はできません。"),
+                );
+                return;
+            }
+        }
+        (Some(sa), Some(da)) => {
+            if fs::paths_equal_ignore_case(&sa.archive_path, &da.archive_path) {
+                if sa.inner_dir.eq_ignore_ascii_case(&da.inner_dir) {
+                    show_error_dialog(
+                        &format!("{op_label}不可"),
+                        &format!("同一フォルダへの{op_label}はできません。"),
+                    );
+                    return;
+                }
+                for (_, name, is_dir) in &items_with_dir {
+                    if *is_dir {
+                        let item_rel = sa.join_inner(name);
+                        if fs::archive_rel_is_same_or_descendant(&item_rel, &da.inner_dir) {
+                            show_error_dialog(
+                                &format!("{op_label}不可"),
+                                &format!(
+                                    "自分自身またはそのサブフォルダへ{op_label}することはできません。"
+                                ),
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        (None, Some(da)) => {
+            for (src_path, _, _) in &items_with_dir {
+                if fs::is_archive_self_or_ancestor(src_path, &da.archive_path) {
+                    show_error_dialog(
+                        &format!("{op_label}不可"),
+                        "書庫ファイル自身またはそれを含むフォルダを書庫内へ追加することはできません。",
+                    );
+                    return;
+                }
+            }
+        }
+        (Some(_), None) => {}
     }
 
-    let report = execute_transfer_batch(hwnd_main, &items, &dst_dir, is_move);
+    let items: Vec<(PathBuf, String)> =
+        items_with_dir.into_iter().map(|(p, n, _)| (p, n)).collect();
 
-    if report.total_completed > 0 {
+    let report = match (src_arc, dst_arc) {
+        (None, None) => execute_transfer_batch(hwnd_main, &items, &dst_dir, is_move),
+        (Some(sa), None) => {
+            execute_archive_to_local_transfer(hwnd_main, &sa, &items, &dst_dir, is_move)
+        }
+        (None, Some(da)) => execute_local_to_archive_transfer(hwnd_main, &items, &da, is_move),
+        (Some(sa), Some(da)) => {
+            execute_archive_to_archive_transfer(hwnd_main, &sa, &items, &da, is_move)
+        }
+    };
+
+    if report.total_completed > 0 || (is_move && report.first_error.is_none()) {
         with_state_mut(|state| {
-            if is_move {
+            if is_move || report.total_completed > 0 {
                 let _ = state.active_pane_mut().refresh();
             }
             if let Some(name) = report.last_completed_name {
@@ -481,28 +1265,114 @@ pub(crate) fn action_transfer_to_opposite(is_move: bool) {
         with_state_mut(|state| {
             state.set_status_notice(format!("{op_label}完了: {} 件", report.total_completed));
         });
+    } else if report.total_skipped > 0 {
+        with_state_mut(|state| {
+            state.set_status_notice(format!(
+                "{op_label}をスキップしました（{} 件）",
+                report.total_skipped
+            ));
+        });
     }
 }
 
 pub(crate) fn action_clipboard_copy(is_cut: bool) {
     let copy_req = with_state(|state| {
-        let paths: Vec<PathBuf> = state
-            .active_pane()
-            .get_actionable_selected_entries()
-            .into_iter()
-            .map(|e| e.path.clone())
-            .collect();
-        if paths.is_empty() {
+        let pane = state.active_pane();
+        let entries = pane.get_actionable_selected_entries();
+        if entries.is_empty() {
             None
         } else {
-            Some((state.hwnd_main, paths))
+            let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+            let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+            Some((state.hwnd_main, pane.archive_location(), paths, names))
         }
     })
     .flatten();
 
-    let Some((hwnd_main, paths)) = copy_req else {
+    let Some((hwnd_main, archive_loc, paths, names)) = copy_req else {
         return;
     };
+
+    if let Some(loc) = archive_loc {
+        static CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir =
+            std::env::temp_dir().join(format!("p2f_clip_{}_{}", std::process::id(), seq));
+        let inner_paths: Vec<String> = names.iter().map(|n| loc.join_inner(n)).collect();
+        let arc_path = loc.archive_path.clone();
+        let inner_clone = inner_paths.clone();
+        let stage_clone = stage_dir.clone();
+
+        let ext_res = run_with_progress_dialog(
+            hwnd_main,
+            "クリップボード用に抽出中",
+            "書庫から選択項目を一時フォルダへ抽出しています...",
+            move |reporter| {
+                run_archive_extract_step(
+                    &arc_path,
+                    &inner_clone,
+                    &stage_clone,
+                    &reporter,
+                    "クリップボード用抽出中...",
+                )
+            },
+        );
+        match ext_res {
+            Some(Ok(fs::ArchiveOutcome::Completed)) => {}
+            Some(Ok(fs::ArchiveOutcome::Cancelled)) | None => {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                with_state_mut(|state| {
+                    state.set_status_notice("クリップボード操作をキャンセルしました");
+                });
+                return;
+            }
+            Some(Err(e)) => {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                show_error_dialog("クリップボードエラー", &e);
+                return;
+            }
+        }
+
+        let temp_base = loc.temp_extract_base(&stage_dir);
+        let extracted_paths: Vec<PathBuf> = names
+            .iter()
+            .map(|n| temp_base.join(n))
+            .filter(|p| p.exists())
+            .collect();
+        if extracted_paths.is_empty() {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            show_error_dialog(
+                "クリップボードエラー",
+                "書庫から項目を抽出できませんでした。",
+            );
+            return;
+        }
+
+        match copy_files_to_clipboard(hwnd_main, &extracted_paths, is_cut) {
+            Ok(()) => {
+                with_state_mut(|state| {
+                    let count = extracted_paths.len();
+                    state.clipboard_paths = extracted_paths;
+                    state.is_cut_operation = is_cut;
+                    state.archive_cut_source = if is_cut {
+                        Some((loc.archive_path, inner_paths))
+                    } else {
+                        None
+                    };
+                    let op = if is_cut { "切り取り" } else { "コピー" };
+                    state.set_status_notice(format!(
+                        "{count} 件を書庫からクリップボードへ{op}しました"
+                    ));
+                });
+                beep();
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                show_error_dialog("クリップボードエラー", &e);
+            }
+        }
+        return;
+    }
 
     match copy_files_to_clipboard(hwnd_main, &paths, is_cut) {
         Ok(()) => {
@@ -510,6 +1380,7 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
                 let count = paths.len();
                 state.clipboard_paths = paths;
                 state.is_cut_operation = is_cut;
+                state.archive_cut_source = None;
                 let op = if is_cut { "切り取り" } else { "コピー" };
                 state.set_status_notice(format!("{count} 件をクリップボードへ{op}しました"));
             });
@@ -560,7 +1431,41 @@ pub(crate) fn action_paste() {
         return;
     }
 
-    let report = execute_transfer_batch(hwnd_main, &items, &dst_dir, is_cut);
+    let matching_archive_cut = if is_cut {
+        with_state(|state| {
+            if let Some(ref arc_src) = state.archive_cut_source
+                && state.clipboard_paths.len() == src_paths.len()
+                && state
+                    .clipboard_paths
+                    .iter()
+                    .zip(src_paths.iter())
+                    .all(|(a, b)| fs::paths_equal_ignore_case(a, b))
+            {
+                Some(arc_src.clone())
+            } else {
+                None
+            }
+        })
+        .flatten()
+    } else {
+        None
+    };
+
+    let report = if let Some(dst_loc) = fs::parse_archive_location(&dst_dir) {
+        for (src_path, _) in &items {
+            if fs::is_archive_self_or_ancestor(src_path, &dst_loc.archive_path) {
+                show_error_dialog(
+                    "貼り付けエラー",
+                    "書庫ファイル自身またはそれを含むフォルダを書庫内へ追加することはできません。",
+                );
+                return;
+            }
+        }
+        let local_move = is_cut && matching_archive_cut.is_none();
+        execute_local_to_archive_transfer(hwnd_main, &items, &dst_loc, local_move)
+    } else {
+        execute_transfer_batch(hwnd_main, &items, &dst_dir, is_cut)
+    };
 
     if report.total_completed > 0 {
         refresh_both_if_same(report.last_completed_name.as_deref());
@@ -576,6 +1481,29 @@ pub(crate) fn action_paste() {
             ));
         });
     } else {
+        if let Some((src_arc_path, inner_paths)) = matching_archive_cut
+            && report.total_skipped == 0
+        {
+            let arc_name = src_arc_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "書庫".to_string());
+            let _ = run_with_progress_dialog(
+                hwnd_main,
+                "切り取り元書庫を更新中",
+                &format!("{arc_name} から移動済み項目を削除しています..."),
+                move |reporter| {
+                    fs::delete_from_archive(
+                        &src_arc_path,
+                        &inner_paths,
+                        reporter.cancel_flag(),
+                        &mut |_| {},
+                    )
+                },
+            );
+            refresh_both_if_same(report.last_completed_name.as_deref());
+        }
+
         if report.total_completed > 0 {
             beep();
             with_state_mut(|state| {
@@ -587,6 +1515,7 @@ pub(crate) fn action_paste() {
             with_state_mut(|state| {
                 state.clipboard_paths.clear();
                 state.is_cut_operation = false;
+                state.archive_cut_source = None;
             });
             if from_os_clipboard {
                 clear_clipboard(hwnd_main);
@@ -602,11 +1531,21 @@ fn refresh_both_if_same(target_select_name: Option<&str>) {
         }
         let _ = state.active_pane_mut().refresh();
 
-        // 左右が同一フォルダを開いていれば反対ペインも連動リフレッシュ
-        if fs::paths_equal_ignore_case(
-            &state.left_pane.current_path,
-            &state.right_pane.current_path,
-        ) {
+        let active_path = state.active_pane().current_path.clone();
+        let opp_path = state.opposite_pane().current_path.clone();
+        let same_dir = fs::paths_equal_ignore_case(&active_path, &opp_path);
+        let same_archive = matches!(
+            (
+                fs::parse_archive_location(&active_path),
+                fs::parse_archive_location(&opp_path)
+            ),
+            (Some(a), Some(b)) if fs::paths_equal_ignore_case(&a.archive_path, &b.archive_path)
+        );
+        let opp_holds_archive = fs::parse_archive_location(&active_path)
+            .and_then(|a| a.archive_path.parent().map(Path::to_path_buf))
+            .is_some_and(|p| fs::paths_equal_ignore_case(&p, &opp_path));
+
+        if same_dir || same_archive || opp_holds_archive {
             let _ = state.opposite_pane_mut().refresh();
         }
 
@@ -795,9 +1734,14 @@ pub(crate) fn action_show_selection_info() {
         if selected.is_empty() {
             return None;
         }
+        let archive_loc = pane.archive_location();
         let items: Vec<(PathBuf, bool, u64)> = selected
             .iter()
             .map(|e| (e.path.clone(), e.is_dir, e.size))
+            .collect();
+        let arc_items: Vec<(String, bool, u64)> = selected
+            .iter()
+            .map(|e| (e.name.clone(), e.is_dir, e.size))
             .collect();
         let single_meta = if selected.len() == 1 {
             let e = selected[0];
@@ -811,16 +1755,26 @@ pub(crate) fn action_show_selection_info() {
         } else {
             None
         };
-        Some((items, single_meta))
+        Some((archive_loc, items, arc_items, single_meta))
     })
     .flatten();
 
-    let Some((items, single_meta)) = info else {
+    let Some((archive_loc, items, arc_items, single_meta)) = info else {
         show_info_dialog("選択項目の詳細・合計サイズ", "項目が選択されていません。");
         return;
     };
 
-    let stats = fs::calculate_selection_stats(&items, MAX_SCAN_ITEMS);
+    let stats = if let Some(loc) = archive_loc {
+        match fs::calculate_archive_selection_stats(&loc, &arc_items, MAX_SCAN_ITEMS) {
+            Ok(s) => s,
+            Err(e) => {
+                show_error_dialog("選択項目の詳細取得エラー", &e);
+                return;
+            }
+        }
+    } else {
+        fs::calculate_selection_stats(&items, MAX_SCAN_ITEMS)
+    };
     let total_size_str = fs::format_size(stats.total_bytes);
     let truncated_note = if stats.truncated {
         format!("\n※ 計測上限（{MAX_SCAN_ITEMS} 件）に達したため、以降の項目は未計上です。")
@@ -1147,8 +2101,17 @@ pub(crate) fn action_toggle_show_hidden() {
 
 fn launch_shell_in_current_dir(exe_name: &str, display_name: &str) {
     let info = with_state(|state| (state.hwnd_main, state.active_pane().current_path.clone()));
-    let Some((hwnd_main, current_dir)) = info else {
+    let Some((hwnd_main, raw_dir)) = info else {
         return;
+    };
+
+    let current_dir = if let Some(loc) = fs::parse_archive_location(&raw_dir) {
+        loc.archive_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(raw_dir)
+    } else {
+        raw_dir
     };
 
     if !current_dir.is_dir() {
@@ -1194,22 +2157,7 @@ pub(crate) fn action_open_cmd() {
     launch_shell_in_current_dir("cmd.exe", "コマンドプロンプト");
 }
 
-pub(crate) fn is_zip_file_name(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-}
-
-fn normalize_zip_filename(input: &str) -> String {
-    let trimmed = input.trim();
-    if is_zip_file_name(trimmed) {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}.zip")
-    }
-}
-
-fn default_zip_name(names: &[String], current_dir: &Path) -> String {
+fn default_archive_name(names: &[String], current_dir: &Path) -> String {
     if names.len() == 1 {
         let single = &names[0];
         let p = Path::new(single);
@@ -1296,6 +2244,9 @@ where
 pub(crate) fn action_zip_compress() {
     let info = with_state(|state| {
         let pane = state.active_pane();
+        if pane.is_in_archive() {
+            return None;
+        }
         let names: Vec<String> = pane
             .get_actionable_selected_entries()
             .into_iter()
@@ -1313,36 +2264,36 @@ pub(crate) fn action_zip_compress() {
         return;
     };
 
-    let initial_name = default_zip_name(&item_names, &current_dir);
+    let initial_name = default_archive_name(&item_names, &current_dir);
     let Some(input_name) = prompt_input(
         hwnd_main,
-        "ZIP 書庫の作成",
-        "作成する ZIP ファイル名を入力してください:",
+        "書庫の作成 (ZIP / 7z / TAR)",
+        "作成する書庫ファイル名を入力してください (.zip / .7z / .tar):",
         &initial_name,
         true,
     ) else {
         return;
     };
 
-    let zip_name = normalize_zip_filename(&input_name);
-    let dst_zip = current_dir.join(&zip_name);
+    let archive_name = fs::normalize_archive_filename(&input_name);
+    let dst_archive = current_dir.join(&archive_name);
 
-    if dst_zip.exists() {
-        if dst_zip.is_dir() {
+    if dst_archive.exists() {
+        if dst_archive.is_dir() {
             show_error_dialog(
-                "ZIP 圧縮エラー",
+                "書庫圧縮エラー",
                 "出力先と同じ名前のフォルダが既に存在します。",
             );
             return;
         }
-        let msg = format!("「{zip_name}」は既に存在します。\n上書きしてもよろしいですか？");
+        let msg = format!("「{archive_name}」は既に存在します。\n上書きしてもよろしいですか？");
         if !ask_confirm_default_no_dialog(hwnd_main, "上書き確認", &msg, true) {
             return;
         }
-        if let Err(e) = std::fs::remove_file(&dst_zip) {
+        if let Err(e) = std::fs::remove_file(&dst_archive) {
             show_error_dialog(
-                "ZIP 圧縮エラー",
-                &format!("既存の ZIP ファイルを削除できませんでした: {e}"),
+                "書庫圧縮エラー",
+                &format!("既存の書庫ファイルを削除できませんでした: {e}"),
             );
             return;
         }
@@ -1352,51 +2303,57 @@ pub(crate) fn action_zip_compress() {
     run_archive_task(
         hwnd_main,
         ArchiveTaskSpec {
-            dlg_title: "ZIP 圧縮を実行中",
-            initial_detail: &format!("圧縮先: {zip_name}"),
-            progress_detail: format!("{zip_name} に {item_count} 件を圧縮中..."),
-            select_name: Some(&zip_name),
-            success_notice: &format!("ZIP 圧縮完了: {zip_name}"),
-            cancel_notice: "ZIP 圧縮をキャンセルしました",
-            err_title: "ZIP 圧縮エラー",
+            dlg_title: "書庫圧縮を実行中",
+            initial_detail: &format!("圧縮先: {archive_name}"),
+            progress_detail: format!("{archive_name} に {item_count} 件を圧縮中..."),
+            select_name: Some(&archive_name),
+            success_notice: &format!("書庫圧縮完了: {archive_name}"),
+            cancel_notice: "書庫圧縮をキャンセルしました",
+            err_title: "書庫圧縮エラー",
         },
         move |cancel, on_tick| {
-            fs::compress_to_zip(&current_dir, &item_names, &dst_zip, cancel, on_tick)
+            fs::compress_to_archive(&current_dir, &item_names, &dst_archive, cancel, on_tick)
         },
     );
 }
 
 pub(crate) fn action_zip_extract() {
     let info = selected_single_entry(true)
-        .filter(|(_, _, name, _)| is_zip_file_name(name))
-        .and_then(|(hwnd_main, zip_path, zip_name, _)| {
+        .filter(|(_, _, name, _)| fs::is_extractable_archive_name(name))
+        .and_then(|(hwnd_main, archive_path, archive_name, _)| {
             with_state(|state| {
-                (
+                let pane = state.active_pane();
+                if pane.is_in_archive() {
+                    return None;
+                }
+                Some((
                     hwnd_main,
-                    state.active_pane().current_path.clone(),
-                    zip_path,
-                    zip_name,
-                )
+                    pane.current_path.clone(),
+                    archive_path,
+                    archive_name,
+                ))
             })
+            .flatten()
         });
 
-    let Some((hwnd_main, current_dir, zip_path, zip_name)) = info else {
+    let Some((hwnd_main, current_dir, archive_path, archive_name)) = info else {
         show_info_dialog(
-            "ZIP 展開",
-            "展開したい .zip ファイルを1つ選択してください。",
+            "書庫ファイルの展開",
+            "展開したい書庫ファイル (.zip / .7z / .tar 等) を1つ選択してください。",
         );
         return;
     };
 
-    let default_folder = Path::new(&zip_name)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "extracted".to_string());
+    let stripped = fs::strip_archive_extension(&archive_name);
+    let default_folder = if stripped.is_empty() {
+        "extracted".to_string()
+    } else {
+        stripped.to_string()
+    };
 
     let Some(target_input) = prompt_input(
         hwnd_main,
-        "ZIP ファイルの展開",
+        "書庫ファイルの展開",
         "展開先フォルダ名またはパスを入力してください:",
         &default_folder,
         false,
@@ -1418,7 +2375,7 @@ pub(crate) fn action_zip_extract() {
 
     if dst_dir.is_file() {
         show_error_dialog(
-            "ZIP 展開エラー",
+            "書庫展開エラー",
             "展開先に同名のファイルが存在するためフォルダを作成できません。",
         );
         return;
@@ -1434,22 +2391,22 @@ pub(crate) fn action_zip_extract() {
     run_archive_task(
         hwnd_main,
         ArchiveTaskSpec {
-            dlg_title: "ZIP 展開を実行中",
-            initial_detail: &format!("展開中: {zip_name}"),
-            progress_detail: format!("{zip_name} を展開中..."),
+            dlg_title: "書庫展開を実行中",
+            initial_detail: &format!("展開中: {archive_name}"),
+            progress_detail: format!("{archive_name} を展開中..."),
             select_name: focus_name.as_deref(),
-            success_notice: &format!("ZIP 展開完了: {dst_display}"),
-            cancel_notice: "ZIP 展開をキャンセルしました",
-            err_title: "ZIP 展開エラー",
+            success_notice: &format!("書庫展開完了: {dst_display}"),
+            cancel_notice: "書庫展開をキャンセルしました",
+            err_title: "書庫展開エラー",
         },
-        move |cancel, on_tick| fs::extract_zip(&zip_path, &dst_dir, cancel, on_tick),
+        move |cancel, on_tick| fs::extract_archive(&archive_path, &dst_dir, cancel, on_tick),
     );
 }
 
 pub(crate) fn action_show_shortcuts() {
     let msg = "\
 【移動・フォーカス】
-  Enter / ダブルクリック : フォルダを開く / ファイルを既定のアプリで実行
+  Enter / ダブルクリック : フォルダ・書庫(ZIP/7z/TAR)を開く / ファイルを実行
   BackSpace / Alt+↑ : 親フォルダへ戻る
   Tab : 左右ペインの切り替え
   Alt+1 / Alt+2 : 左ペイン / 右ペインへ移動
@@ -1478,7 +2435,7 @@ pub(crate) fn action_show_shortcuts() {
 【表示・外部連携・その他】
   Ctrl+H : 隠しファイルの表示切り替え
   Ctrl+T : 現在のフォルダで PowerShell を開く
-  Alt+T : ツールメニューを開く（コマンドプロンプト / ZIP圧縮・展開）
+  Alt+T : ツールメニューを開く（コマンドプロンプト / 書庫圧縮・展開）
   列見出しクリック : 名前 / サイズ / 更新日時 / 拡張子で並び替え
   Ctrl+R : 最新の情報に更新
   Shift+F10 / アプリケーションキー : 右クリックメニュー表示
@@ -1664,26 +2621,29 @@ pub(crate) fn action_power_shutdown() {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_about_message, default_zip_name, is_zip_file_name, normalize_zip_filename};
+    use super::{build_about_message, default_archive_name};
+    use crate::fs::{is_archive_file_name, normalize_archive_filename};
     use std::path::Path;
 
     #[test]
-    fn test_zip_name_helpers() {
-        assert!(is_zip_file_name("archive.zip"));
-        assert!(is_zip_file_name("ARCHIVE.ZIP"));
-        assert!(!is_zip_file_name("archive.txt"));
-        assert!(!is_zip_file_name("zip"));
+    fn test_archive_name_helpers() {
+        assert!(is_archive_file_name("archive.zip"));
+        assert!(is_archive_file_name("ARCHIVE.ZIP"));
+        assert!(is_archive_file_name("backup.7z"));
+        assert!(is_archive_file_name("bundle.tar"));
+        assert!(!is_archive_file_name("archive.txt"));
+        assert!(!is_archive_file_name("zip"));
 
-        assert_eq!(normalize_zip_filename("backup"), "backup.zip");
-        assert_eq!(normalize_zip_filename("backup.zip"), "backup.zip");
-        assert_eq!(normalize_zip_filename("Backup.ZIP"), "Backup.ZIP");
+        assert_eq!(normalize_archive_filename("backup"), "backup.zip");
+        assert_eq!(normalize_archive_filename("backup.zip"), "backup.zip");
+        assert_eq!(normalize_archive_filename("Backup.7Z"), "Backup.7Z");
 
         assert_eq!(
-            default_zip_name(&["report.txt".to_string()], Path::new("C:\\Work")),
+            default_archive_name(&["report.txt".to_string()], Path::new("C:\\Work")),
             "report.zip"
         );
         assert_eq!(
-            default_zip_name(
+            default_archive_name(
                 &["a.txt".to_string(), "b.txt".to_string()],
                 Path::new("C:\\Work")
             ),

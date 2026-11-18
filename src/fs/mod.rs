@@ -1,15 +1,23 @@
+pub mod archive;
 pub mod entry;
 
 use std::fs;
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
+pub use archive::{
+    ArchiveLocation, RawArchiveEntry, TempDirGuard, add_entries_to_archive,
+    archive_rel_is_same_or_descendant, calculate_archive_selection_stats, compress_to_archive,
+    create_empty_file_in_archive, create_folder_in_archive, delete_from_archive, extract_archive,
+    extract_archive_items_to_temp, is_archive_file_name, is_archive_self_or_ancestor,
+    is_extractable_archive_name, is_navigable_path, is_safe_archive_rel_path,
+    list_archive_raw_entries, normalize_archive_filename, parse_archive_location,
+    rename_in_archive, strip_archive_extension,
+};
 pub use entry::{FileEntry, SortKey};
 
 #[link(name = "shlwapi")]
@@ -45,7 +53,11 @@ pub fn natural_cmp(s1: &str, s2: &str) -> std::cmp::Ordering {
     })
 }
 
-pub(crate) fn list_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
+pub fn list_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
+    if let Some(loc) = archive::parse_archive_location(dir) {
+        return archive::list_archive_directory(&loc);
+    }
+
     let read_dir = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => return Err(format!("フォルダを開けません: {e}")),
@@ -122,6 +134,11 @@ fn format_system_time(st: SystemTime) -> String {
 }
 
 pub(crate) fn format_file_brief(path: &Path) -> String {
+    if let Some(loc) = archive::parse_archive_location(path)
+        && let Some(brief) = archive::format_archive_entry_brief(&loc)
+    {
+        return brief;
+    }
     let Ok(meta) = fs::metadata(path) else {
         return "詳細不明".to_string();
     };
@@ -402,7 +419,12 @@ impl TransferSession {
         self.cancelled
     }
 
-    fn resolve_conflict<F>(&mut self, src: &Path, dst: &Path, on_conflict: &mut F) -> ConflictAction
+    pub fn resolve_conflict<F>(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        on_conflict: &mut F,
+    ) -> ConflictAction
     where
         F: FnMut(&Path, &Path) -> ConflictAction,
     {
@@ -790,66 +812,6 @@ pub enum ArchiveOutcome {
     Cancelled,
 }
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-fn run_tar_with_cancel(
-    cmd: &mut Command,
-    cancel: &AtomicBool,
-    on_tick: &mut dyn FnMut(u64),
-    cleanup_on_cancel: Option<&Path>,
-    err_prefix: &str,
-) -> Result<ArchiveOutcome, String> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("{err_prefix}: tar.exe の起動に失敗しました: {e}"))?;
-
-    let started = Instant::now();
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Some(p) = cleanup_on_cancel {
-                let _ = fs::remove_file(p);
-            }
-            return Ok(ArchiveOutcome::Cancelled);
-        }
-
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(ArchiveOutcome::Completed);
-                }
-                let stderr_msg = child
-                    .stderr
-                    .take()
-                    .and_then(|mut s| {
-                        let mut buf = Vec::new();
-                        s.read_to_end(&mut buf).ok()?;
-                        Some(String::from_utf8_lossy(&buf).trim().to_string())
-                    })
-                    .unwrap_or_default();
-                let code_desc = status
-                    .code()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "不明".to_string());
-                if stderr_msg.is_empty() {
-                    return Err(format!("{err_prefix} (終了コード: {code_desc})"));
-                }
-                return Err(format!("{err_prefix}: {stderr_msg}"));
-            }
-            Ok(None) => {
-                on_tick(started.elapsed().as_millis() as u64);
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => return Err(format!("{err_prefix}: 待機に失敗しました: {e}")),
-        }
-    }
-}
-
 pub fn compress_to_zip(
     src_base_dir: &Path,
     item_names: &[String],
@@ -857,23 +819,7 @@ pub fn compress_to_zip(
     cancel: &AtomicBool,
     on_tick: &mut dyn FnMut(u64),
 ) -> Result<ArchiveOutcome, String> {
-    if item_names.is_empty() {
-        return Err("圧縮する項目が選択されていません".to_string());
-    }
-
-    let mut cmd = Command::new("tar.exe");
-    cmd.arg("-a")
-        .arg("-c")
-        .arg("-f")
-        .arg(dst_zip)
-        .arg("-C")
-        .arg(src_base_dir)
-        .arg("--");
-    for name in item_names {
-        cmd.arg(name);
-    }
-
-    run_tar_with_cancel(&mut cmd, cancel, on_tick, Some(dst_zip), "ZIP 圧縮失敗")
+    archive::compress_to_archive(src_base_dir, item_names, dst_zip, cancel, on_tick)
 }
 
 pub fn extract_zip(
@@ -882,10 +828,7 @@ pub fn extract_zip(
     cancel: &AtomicBool,
     on_tick: &mut dyn FnMut(u64),
 ) -> Result<ArchiveOutcome, String> {
-    fs::create_dir_all(dst_dir).map_err(|e| format!("展開先フォルダを作成できません: {e}"))?;
-    let mut cmd = Command::new("tar.exe");
-    cmd.arg("-x").arg("-f").arg(zip_path).arg("-C").arg(dst_dir);
-    run_tar_with_cancel(&mut cmd, cancel, on_tick, None, "ZIP 展開失敗")
+    archive::extract_archive(zip_path, dst_dir, cancel, on_tick)
 }
 
 #[cfg(test)]

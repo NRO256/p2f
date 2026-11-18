@@ -1,1 +1,14 @@
 /target
+*.ini
+.env
+.env.*
+config.json
+credentials.json
+*.exe
+*.pdb
+*.log
+*.tmp
+*.bak
+Thumbs.db
+.DS_Store
+

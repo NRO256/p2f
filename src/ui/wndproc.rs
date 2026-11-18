@@ -419,6 +419,7 @@ pub(crate) fn handle_item_activated(side: PaneSide) {
     enum ActivatedOutcome {
         None,
         OpenFile(std::path::PathBuf),
+        OpenArchiveFile(crate::fs::ArchiveLocation, String),
         NavError(String),
     }
 
@@ -429,21 +430,34 @@ pub(crate) fn handle_item_activated(side: PaneSide) {
 
         let target_info = {
             let pane = state.active_pane();
+            let in_archive = pane.archive_location();
             pane.get_selected_entry()
-                .map(|e| (e.name.clone(), e.path.clone(), e.is_dir))
+                .map(|e| (e.name.clone(), e.path.clone(), e.is_dir, in_archive))
         };
 
-        if let Some((entry_name, entry_path, is_dir)) = target_info {
+        if let Some((entry_name, entry_path, is_dir, in_archive)) = target_info {
             let pane = state.active_pane_mut();
             if is_dir && entry_name == ".." {
                 if let Err(e) = pane.go_parent() {
                     res = ActivatedOutcome::NavError(e);
                 }
-            } else if let Some(target_dir) = if is_dir {
+            } else if let Some(loc) = in_archive {
+                if is_dir {
+                    if let Err(e) = pane.load_directory(&entry_path) {
+                        res = ActivatedOutcome::NavError(e);
+                    } else {
+                        pane.set_focus();
+                    }
+                } else {
+                    res = ActivatedOutcome::OpenArchiveFile(loc, entry_name);
+                }
+            } else if let Some(target_dir) = if is_dir
+                || (crate::fs::is_archive_file_name(&entry_name) && entry_path.is_file())
+            {
                 Some(entry_path.clone())
             } else {
-                // フォルダへのショートカット（.lnk）はExplorerではなくP2F内で開く
-                resolve_shortcut_target(&entry_path).filter(|p| p.is_dir())
+                // フォルダや書庫へのショートカット（.lnk）はExplorerではなくP2F内で開く
+                resolve_shortcut_target(&entry_path).filter(|p| crate::fs::is_navigable_path(p))
             } {
                 if let Err(e) = pane.load_directory(&target_dir) {
                     res = ActivatedOutcome::NavError(e);
@@ -462,6 +476,9 @@ pub(crate) fn handle_item_activated(side: PaneSide) {
     match outcome {
         ActivatedOutcome::None => {}
         ActivatedOutcome::OpenFile(path) => open_file_with_default_app(&path),
+        ActivatedOutcome::OpenArchiveFile(loc, name) => {
+            actions::action_open_archive_file(&loc, &name);
+        }
         ActivatedOutcome::NavError(err) => show_error_dialog("フォルダ移動エラー", &err),
     }
 }
@@ -551,7 +568,7 @@ fn on_context_menu(hwnd_main: HWND, hwnd_target: HWND, lparam: LPARAM) -> bool {
     true
 }
 
-fn open_file_with_default_app(path: &Path) {
+pub(crate) fn open_file_with_default_app(path: &Path) {
     let file_w = to_pcwstr(&path.to_string_lossy());
     let dir_w = path.parent().map(|p| to_pcwstr(&p.to_string_lossy()));
     let dir_ptr = dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());

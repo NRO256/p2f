@@ -281,11 +281,11 @@ const TOOL_MENU_ITEMS: &[MenuItemDef] = &[
     MenuItemDef { id: 0, label: "" },
     MenuItemDef {
         id: IDM_TOOL_ZIP_COMPRESS,
-        label: "選択項目を ZIP 圧縮(&Z)...",
+        label: "選択項目を書庫に圧縮 (ZIP/7z)(&Z)...",
     },
     MenuItemDef {
         id: IDM_TOOL_ZIP_EXTRACT,
-        label: "ZIP ファイルを展開(&U)...",
+        label: "書庫ファイルを展開(&U)...",
     },
 ];
 
@@ -593,7 +593,9 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
     let summary = with_state(|state| {
         let active = state.active_pane();
         let has_selection = active.get_selected_entry().is_some();
-        let (actionable_count, is_single_file, is_single_zip) = active.actionable_selection_info();
+        let (actionable_count, is_single_file, is_single_archive) =
+            active.actionable_selection_info();
+        let in_archive = active.is_in_archive();
         let has_any_selectable = active.entries.iter().any(|e| e.name != "..");
         let has_clipboard = !state.clipboard_paths.is_empty() || has_clipboard_files();
         let has_parent = active.current_path.parent().is_some();
@@ -602,7 +604,8 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
             has_selection,
             actionable_count,
             is_single_file,
-            is_single_zip,
+            is_single_archive,
+            in_archive,
             has_any_selectable,
             has_clipboard,
             has_parent,
@@ -617,7 +620,8 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
         has_selection,
         actionable_count,
         is_single_file,
-        is_single_zip,
+        is_single_archive,
+        in_archive,
         has_any_selectable,
         has_clipboard,
         has_parent,
@@ -647,14 +651,14 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
     };
 
     set_enabled(IDM_FILE_OPEN, has_selection);
-    set_enabled(IDM_FILE_RUN_ADMIN, is_single_file);
+    set_enabled(IDM_FILE_RUN_ADMIN, is_single_file && !in_archive);
     set_enabled(IDM_FILE_RENAME, is_single_actionable);
     set_enabled(IDM_FILE_DELETE_TRASH, has_actionable);
     set_enabled(IDM_FILE_DELETE_PERM, has_actionable);
     set_enabled(IDM_FILE_COPY_OPPOSITE, has_actionable);
     set_enabled(IDM_FILE_MOVE_OPPOSITE, has_actionable);
     set_enabled(IDM_FILE_SELECTION_INFO, has_actionable);
-    set_enabled(IDM_FILE_PROPERTIES, is_single_actionable);
+    set_enabled(IDM_FILE_PROPERTIES, is_single_actionable && !in_archive);
 
     set_enabled(IDM_EDIT_COPY, has_actionable);
     set_enabled(IDM_EDIT_CUT, has_actionable);
@@ -665,8 +669,8 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
     set_enabled(IDM_VIEW_PARENT, has_parent);
     set_enabled(IDM_VIEW_CLEAR_FILTER, is_filtered);
 
-    set_enabled(IDM_TOOL_ZIP_COMPRESS, has_actionable);
-    set_enabled(IDM_TOOL_ZIP_EXTRACT, is_single_zip);
+    set_enabled(IDM_TOOL_ZIP_COMPRESS, has_actionable && !in_archive);
+    set_enabled(IDM_TOOL_ZIP_EXTRACT, is_single_archive && !in_archive);
 
     set_checked(IDM_VIEW_SHOW_HIDDEN, show_hidden);
     set_checked(IDM_VIEW_SORT_NAME, sort_key == SortKey::Name);
@@ -678,24 +682,32 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
 }
 
 pub(crate) fn show_context_menu(hwnd_main: HWND, side: PaneSide, x: i32, y: i32) {
-    let Some((actionable_count, is_single_file, is_single_zip, is_parent_dotdot, has_clipboard)) =
-        with_state(|state| {
-            let pane = state.pane(side);
-            let (actionable_count, is_single_file, is_single_zip) =
-                pane.actionable_selection_info();
-            let is_parent_dotdot = actionable_count == 0
-                && pane
-                    .get_selected_entry()
-                    .is_some_and(|entry| entry.name == "..");
-            let has_clipboard = !state.clipboard_paths.is_empty() || has_clipboard_files();
-            (
-                actionable_count,
-                is_single_file,
-                is_single_zip,
-                is_parent_dotdot,
-                has_clipboard,
-            )
-        })
+    let Some((
+        actionable_count,
+        is_single_file,
+        is_single_archive,
+        in_archive,
+        is_parent_dotdot,
+        has_clipboard,
+    )) = with_state(|state| {
+        let pane = state.pane(side);
+        let (actionable_count, is_single_file, is_single_archive) =
+            pane.actionable_selection_info();
+        let in_archive = pane.is_in_archive();
+        let is_parent_dotdot = actionable_count == 0
+            && pane
+                .get_selected_entry()
+                .is_some_and(|entry| entry.name == "..");
+        let has_clipboard = !state.clipboard_paths.is_empty() || has_clipboard_files();
+        (
+            actionable_count,
+            is_single_file,
+            is_single_archive,
+            in_archive,
+            is_parent_dotdot,
+            has_clipboard,
+        )
+    })
     else {
         return;
     };
@@ -710,7 +722,10 @@ pub(crate) fn show_context_menu(hwnd_main: HWND, side: PaneSide, x: i32, y: i32)
 
         if actionable_count > 0 {
             let single_flag = menu_flag(actionable_count == 1);
-            let admin_flag = menu_flag(is_single_file);
+            let admin_flag = menu_flag(is_single_file && !in_archive);
+            let prop_flag = menu_flag(actionable_count == 1 && !in_archive);
+            let compress_flag = menu_flag(!in_archive);
+            let extract_flag = menu_flag(is_single_archive && !in_archive);
             append_flagged_items(
                 h_popup,
                 &[
@@ -725,19 +740,19 @@ pub(crate) fn show_context_menu(hwnd_main: HWND, side: PaneSide, x: i32, y: i32)
                     (IDM_FILE_COPY_OPPOSITE, "反対ペインへコピー(&K)", MF_STRING),
                     (IDM_FILE_MOVE_OPPOSITE, "反対ペインへ移動(&M)", MF_STRING),
                     (0, "", MF_SEPARATOR),
-                    (IDM_TOOL_ZIP_COMPRESS, "ZIP 圧縮(&E)...", MF_STRING),
                     (
-                        IDM_TOOL_ZIP_EXTRACT,
-                        "ZIP を展開(&U)...",
-                        menu_flag(is_single_zip),
+                        IDM_TOOL_ZIP_COMPRESS,
+                        "書庫に圧縮 (ZIP/7z)(&E)...",
+                        compress_flag,
                     ),
+                    (IDM_TOOL_ZIP_EXTRACT, "書庫を展開(&U)...", extract_flag),
                     (0, "", MF_SEPARATOR),
                     (IDM_FILE_RENAME, "名前の変更(&N)", single_flag),
                     (IDM_FILE_DELETE_TRASH, "ごみ箱へ移動(&D)", MF_STRING),
                     (IDM_FILE_DELETE_PERM, "完全に削除(&Z)", MF_STRING),
                     (0, "", MF_SEPARATOR),
                     (IDM_FILE_SELECTION_INFO, "詳細・合計サイズ(&I)", MF_STRING),
-                    (IDM_FILE_PROPERTIES, "プロパティ(&R)", single_flag),
+                    (IDM_FILE_PROPERTIES, "プロパティ(&R)", prop_flag),
                 ],
             );
         } else {

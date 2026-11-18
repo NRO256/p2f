@@ -1,10 +1,14 @@
 [package]
 name = "p2f"
-version = "0.5.1"
+version = "0.6.0"
 authors = ["NRO / Antigravity"]
 edition = "2024"
 description = "P2F (2-Pane Filer) - Lightweight Portable Two-Pane File Manager for Windows"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/NRO256/p2f"
+keywords = ["file-manager", "two-pane", "windows", "win32", "portable"]
+categories = ["filesystem", "os::windows-apis"]
 
 [lib]
 name = "p2f_lib"

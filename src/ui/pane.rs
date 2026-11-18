@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use super::actions;
 use super::ffi::*;
 use super::helpers::{encode_utf16_into, set_window_text};
 use crate::fs::{self, FileEntry, SortKey};
@@ -77,6 +76,14 @@ impl Pane {
 
     pub(crate) fn is_filtered(&self) -> bool {
         self.filter_query.is_some()
+    }
+
+    pub(crate) fn archive_location(&self) -> Option<fs::ArchiveLocation> {
+        fs::parse_archive_location(&self.current_path)
+    }
+
+    pub(crate) fn is_in_archive(&self) -> bool {
+        self.archive_location().is_some()
     }
 
     pub(crate) fn total_actionable_count(&self) -> usize {
@@ -297,22 +304,22 @@ impl Pane {
         result
     }
 
-    /// (".." を除いた選択件数, 単一ファイル選択か, 単一ZIPファイル選択か) をヒープ確保なしで返す。
+    /// (".." を除いた選択件数, 単一ファイル選択か, 単一書庫ファイル選択か) をヒープ確保なしで返す。
     pub(crate) fn actionable_selection_info(&self) -> (usize, bool, bool) {
         let mut count = 0usize;
         let mut first_is_file = false;
-        let mut first_is_zip = false;
+        let mut first_is_archive = false;
         self.visit_actionable_selected(|entry| {
             if count == 0 {
                 first_is_file = !entry.is_dir;
-                first_is_zip = !entry.is_dir && actions::is_zip_file_name(&entry.name);
+                first_is_archive = !entry.is_dir && fs::is_extractable_archive_name(&entry.name);
             }
             count += 1;
         });
         (
             count,
             count == 1 && first_is_file,
-            count == 1 && first_is_zip,
+            count == 1 && first_is_archive,
         )
     }
 
