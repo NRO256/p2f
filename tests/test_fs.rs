@@ -102,8 +102,10 @@ mod tests {
             .unwrap();
         assert!(status.success());
 
-        let resolved = resolve_shortcut_target(&lnk_path);
-        assert_eq!(resolved, Some(target_dir.clone()));
+        let resolved =
+            resolve_shortcut_target(&lnk_path).and_then(|p| std::fs::canonicalize(p).ok());
+        let expected = std::fs::canonicalize(&target_dir).ok();
+        assert_eq!(resolved, expected);
 
         let _ = std::fs::remove_dir_all(&base_dir);
     }
