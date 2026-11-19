@@ -1214,6 +1214,26 @@ pub fn create_empty_file_in_archive(loc: &ArchiveLocation, name: &str) -> Result
     Ok(loc.virtual_child_path(name))
 }
 
+pub fn cleanup_p2f_temp_dirs_in(base_temp_dir: &Path, pid: u32) {
+    let preview_dir = base_temp_dir.join("p2f_archive_preview");
+    if preview_dir.exists() {
+        let _ = fs::remove_dir_all(&preview_dir);
+    }
+
+    let clip_prefix = format!("p2f_clip_{pid}_");
+    if let Ok(entries) = fs::read_dir(base_temp_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(&clip_prefix) {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

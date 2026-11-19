@@ -305,23 +305,12 @@ pub(crate) fn has_clipboard_files() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP) != 0 }
 }
 
-pub(crate) fn read_files_from_clipboard(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
-    if !has_clipboard_files() {
-        return None;
-    }
-    if unsafe { OpenClipboard(hwnd) } == 0 {
-        return None;
-    }
-    let _clip_guard = ClipboardGuard;
-
-    let h_drop = unsafe { GetClipboardData(CF_HDROP) };
-    if h_drop == 0 {
-        return None;
-    }
-
+/// # Safety
+/// `h_drop` must be a valid `HDROP` handle from clipboard or `WM_DROPFILES`.
+pub(crate) unsafe fn query_hdrop_paths(h_drop: HANDLE) -> Vec<PathBuf> {
     let count = unsafe { DragQueryFileW(h_drop, 0xFFFF_FFFF, std::ptr::null_mut(), 0) };
     if count == 0 {
-        return None;
+        return Vec::new();
     }
 
     let mut paths = Vec::with_capacity(count as usize);
@@ -340,7 +329,24 @@ pub(crate) fn read_files_from_clipboard(hwnd: HWND) -> Option<(Vec<PathBuf>, boo
             }
         }
     }
+    paths
+}
 
+pub(crate) fn read_files_from_clipboard(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
+    if !has_clipboard_files() {
+        return None;
+    }
+    if unsafe { OpenClipboard(hwnd) } == 0 {
+        return None;
+    }
+    let _clip_guard = ClipboardGuard;
+
+    let h_drop = unsafe { GetClipboardData(CF_HDROP) };
+    if h_drop == 0 {
+        return None;
+    }
+
+    let paths = unsafe { query_hdrop_paths(h_drop) };
     if paths.is_empty() {
         return None;
     }
@@ -399,6 +405,60 @@ pub(crate) fn blend_colorref(c1: COLORREF, c2: COLORREF, ratio_c2_percent: u32) 
     let g = (g1 * p1 + g2 * p2) / 100;
     let b = (b1 * p1 + b2 * p2) / 100;
     r | (g << 8) | (b << 16)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PaneThemeColors {
+    pub active_bg: COLORREF,
+    pub active_fg: COLORREF,
+    pub active_sel_bg: COLORREF,
+    pub active_sel_fg: COLORREF,
+    pub inactive_bg: COLORREF,
+    pub inactive_fg: COLORREF,
+    pub inactive_sel_bg: COLORREF,
+    pub inactive_sel_fg: COLORREF,
+}
+
+pub(crate) fn compute_pane_theme_colors(
+    window_bg: COLORREF,
+    window_fg: COLORREF,
+    highlight_bg: COLORREF,
+    highlight_fg: COLORREF,
+    btn_face: COLORREF,
+    shadow_3d: COLORREF,
+) -> PaneThemeColors {
+    let base_gray = blend_colorref(btn_face, shadow_3d, 35);
+    let inactive_bg = blend_colorref(window_bg, base_gray, 85);
+    let inactive_fg = blend_colorref(window_fg, inactive_bg, 50);
+    let inactive_sel_bg = blend_colorref(inactive_bg, shadow_3d, 35);
+    let inactive_sel_fg = blend_colorref(window_fg, inactive_sel_bg, 35);
+    PaneThemeColors {
+        active_bg: window_bg,
+        active_fg: window_fg,
+        active_sel_bg: highlight_bg,
+        active_sel_fg: highlight_fg,
+        inactive_bg,
+        inactive_fg,
+        inactive_sel_bg,
+        inactive_sel_fg,
+    }
+}
+
+pub(crate) const RGB_WHITE: COLORREF = 0x00FF_FFFF;
+
+pub(crate) fn current_pane_theme_colors() -> PaneThemeColors {
+    unsafe {
+        let mut colors = compute_pane_theme_colors(
+            GetSysColor(COLOR_WINDOW),
+            GetSysColor(COLOR_WINDOWTEXT),
+            GetSysColor(COLOR_HIGHLIGHT),
+            GetSysColor(COLOR_HIGHLIGHTTEXT),
+            GetSysColor(COLOR_BTNFACE),
+            GetSysColor(COLOR_3DSHADOW),
+        );
+        colors.active_bg = RGB_WHITE;
+        colors
+    }
 }
 
 pub(crate) fn format_paths_for_clipboard(
@@ -556,7 +616,10 @@ pub fn resolve_shortcut_target(lnk_path: &std::path::Path) -> Option<std::path::
 
 #[cfg(test)]
 mod tests {
-    use super::{blend_colorref, build_dropfiles_payload, format_paths_for_clipboard};
+    use super::{
+        blend_colorref, build_dropfiles_payload, compute_pane_theme_colors,
+        format_paths_for_clipboard,
+    };
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -604,5 +667,23 @@ mod tests {
         assert_eq!(blend_colorref(0x0000_0000, 0x0064_6464, 0), 0x0000_0000);
         assert_eq!(blend_colorref(0x0000_0000, 0x0064_6464, 100), 0x0064_6464);
         assert_eq!(blend_colorref(0x0000_0000, 0x0064_6464, 50), 0x0032_3232);
+    }
+
+    #[test]
+    fn test_compute_pane_theme_colors() {
+        // 標準ライトテーマ相当 (白背景, 黒文字, 青ハイライト, 灰色BtnFace/3DShadow)
+        let pal = compute_pane_theme_colors(
+            0x00FF_FFFF,
+            0x0000_0000,
+            0x00D7_7800,
+            0x00FF_FFFF,
+            0x00F0_F0F0,
+            0x00A0_A0A0,
+        );
+        assert_eq!(pal.active_bg, 0x00FF_FFFF);
+        assert_eq!(pal.active_fg, 0x0000_0000);
+        assert_ne!(pal.inactive_bg, pal.active_bg);
+        assert_ne!(pal.inactive_fg, pal.active_fg);
+        assert_ne!(pal.inactive_sel_bg, pal.active_sel_bg);
     }
 }

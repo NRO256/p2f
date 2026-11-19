@@ -1,6 +1,33 @@
 use super::ffi::*;
 use super::helpers::get_window_dpi;
 
+pub(crate) fn compute_listview_column_widths(list_client_w: i32, dpi: u32) -> [i32; 4] {
+    let scale = |px: i32| ((px as i64 * dpi as i64 + 48) / 96) as i32;
+    let size_w = scale(96);
+    let date_w = scale(144);
+    let attr_w = scale(64);
+    let min_name_w = scale(140);
+    let pad = scale(6);
+    let name_w = (list_client_w - size_w - date_w - attr_w - pad).max(min_name_w);
+    [name_w, size_w, date_w, attr_w]
+}
+
+fn update_listview_columns(hwnd_list: HWND, dpi: u32) {
+    if hwnd_list == 0 {
+        return;
+    }
+    let mut client_rc = RECT::default();
+    if unsafe { GetClientRect(hwnd_list, &raw mut client_rc) } == 0 {
+        return;
+    }
+    let widths = compute_listview_column_widths(client_rc.right - client_rc.left, dpi);
+    for (idx, w) in widths.into_iter().enumerate() {
+        unsafe {
+            SendMessageW(hwnd_list, LVM_SETCOLUMNWIDTH, idx, w as LPARAM);
+        }
+    }
+}
+
 pub(crate) fn relayout(
     hwnd_main: HWND,
     hwnd_left_edit: HWND,
@@ -54,6 +81,7 @@ pub(crate) fn relayout(
         }
         if hwnd_left_list != 0 {
             MoveWindow(hwnd_left_list, left_x, list_y, half_w, list_h, 1);
+            update_listview_columns(hwnd_left_list, dpi);
         }
 
         // 右ペイン
@@ -62,6 +90,7 @@ pub(crate) fn relayout(
         }
         if hwnd_right_list != 0 {
             MoveWindow(hwnd_right_list, right_x, list_y, half_w, list_h, 1);
+            update_listview_columns(hwnd_right_list, dpi);
         }
 
         // ステータスバー
@@ -76,5 +105,29 @@ pub(crate) fn relayout(
                 part_widths.as_ptr() as LPARAM,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_listview_column_widths;
+
+    #[test]
+    fn test_compute_listview_column_widths_scaling_and_clamp() {
+        let w96 = compute_listview_column_widths(600, 96);
+        assert_eq!(w96[1], 96);
+        assert_eq!(w96[2], 144);
+        assert_eq!(w96[3], 64);
+        assert_eq!(w96[0], 600 - 96 - 144 - 64 - 6);
+
+        let w144 = compute_listview_column_widths(900, 144);
+        assert_eq!(w144[1], 144);
+        assert_eq!(w144[2], 216);
+        assert_eq!(w144[3], 96);
+        assert!(w144[0] > w96[0]);
+
+        // 狭い幅でも名前列の最小幅を保証する
+        let w_narrow = compute_listview_column_widths(200, 96);
+        assert_eq!(w_narrow[0], 140);
     }
 }

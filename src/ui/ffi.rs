@@ -81,6 +81,7 @@ pub(crate) const WS_EX_CLIENTEDGE: DWORD = 0x0000_0200;
 
 pub(crate) const ES_AUTOHSCROLL: DWORD = 0x0080;
 pub(crate) const EM_SETSEL: UINT = 0x00B1;
+pub(crate) const EN_SETFOCUS: usize = 0x0100;
 pub(crate) const EN_CHANGE: usize = 0x0300;
 pub(crate) const SS_NOPREFIX: DWORD = 0x0080;
 
@@ -110,12 +111,16 @@ pub(crate) const WA_INACTIVE: usize = 0;
 pub(crate) const WM_SETREDRAW: UINT = 0x000B;
 pub(crate) const WM_PAINT: UINT = 0x000F;
 pub(crate) const WM_CLOSE: UINT = 0x0010;
+pub(crate) const WM_SYSCOLORCHANGE: UINT = 0x0015;
+pub(crate) const WM_SETTINGCHANGE: UINT = 0x001A;
 pub(crate) const WM_SETFONT: UINT = 0x0030;
 pub(crate) const WM_NOTIFY: UINT = 0x004E;
 pub(crate) const WM_KEYDOWN: UINT = 0x0100;
 pub(crate) const WM_SYSKEYDOWN: UINT = 0x0104;
 pub(crate) const WM_COMMAND: UINT = 0x0111;
 pub(crate) const WM_INITMENUPOPUP: UINT = 0x0117;
+pub(crate) const WM_CTLCOLOREDIT: UINT = 0x0133;
+pub(crate) const WM_DROPFILES: UINT = 0x0233;
 pub(crate) const WM_CONTEXTMENU: UINT = 0x007B;
 pub(crate) const WM_DPICHANGED: UINT = 0x02E0;
 pub(crate) const WM_USER: UINT = 0x0400;
@@ -126,6 +131,7 @@ pub(crate) const DM_SETDEFID: UINT = WM_USER + 1;
 pub(crate) const DC_HASDEFID: usize = 0x534B;
 
 pub(crate) const SW_SHOWNORMAL: i32 = 1;
+pub(crate) const SW_MAXIMIZE: i32 = 3;
 pub(crate) const SW_SHOW: i32 = 5;
 pub(crate) const CW_USEDEFAULT: i32 = 0x8000_0000_u32 as i32;
 
@@ -134,6 +140,7 @@ pub(crate) const COLOR_WINDOWTEXT: i32 = 8;
 pub(crate) const COLOR_HIGHLIGHT: i32 = 13;
 pub(crate) const COLOR_HIGHLIGHTTEXT: i32 = 14;
 pub(crate) const COLOR_BTNFACE: i32 = 15;
+pub(crate) const COLOR_3DSHADOW: i32 = 16;
 pub(crate) const SPI_GETHIGHCONTRAST: UINT = 0x0042;
 pub(crate) const HCF_HIGHCONTRASTON: DWORD = 0x0000_0001;
 pub(crate) const IDC_ARROW: usize = 32512;
@@ -143,13 +150,18 @@ pub(crate) const CLEARTYPE_QUALITY: u8 = 5;
 
 // ListView Messages
 pub(crate) const LVM_FIRST: UINT = 0x1000;
+pub(crate) const LVM_SETBKCOLOR: UINT = LVM_FIRST + 1;
 pub(crate) const LVM_SETEXTENDEDLISTVIEWSTYLE: UINT = LVM_FIRST + 54;
 pub(crate) const LVM_INSERTCOLUMNW: UINT = LVM_FIRST + 97;
+pub(crate) const LVM_SETCOLUMNWIDTH: UINT = LVM_FIRST + 30;
 pub(crate) const LVM_INSERTITEMW: UINT = LVM_FIRST + 77;
 pub(crate) const LVM_SETITEMW: UINT = LVM_FIRST + 76;
 pub(crate) const LVM_DELETEALLITEMS: UINT = LVM_FIRST + 9;
 pub(crate) const LVM_GETNEXTITEM: UINT = LVM_FIRST + 12;
+pub(crate) const LVM_SETTEXTCOLOR: UINT = LVM_FIRST + 36;
+pub(crate) const LVM_SETTEXTBKCOLOR: UINT = LVM_FIRST + 38;
 pub(crate) const LVM_SETITEMSTATE: UINT = LVM_FIRST + 43;
+pub(crate) const LVM_GETITEMSTATE: UINT = LVM_FIRST + 44;
 pub(crate) const LVM_ENSUREVISIBLE: UINT = LVM_FIRST + 19;
 pub(crate) const LVM_GETITEMRECT: UINT = LVM_FIRST + 14;
 pub(crate) const LVM_GETSELECTEDCOUNT: UINT = LVM_FIRST + 50;
@@ -205,7 +217,10 @@ pub(crate) const VK_SHIFT: i32 = 0x10;
 pub(crate) const VK_CONTROL: i32 = 0x11;
 pub(crate) const VK_MENU: i32 = 0x12;
 pub(crate) const VK_ESCAPE: usize = 0x1B;
+pub(crate) const VK_SPACE: usize = 0x20;
+pub(crate) const VK_LEFT: usize = 0x25;
 pub(crate) const VK_UP: usize = 0x26;
+pub(crate) const VK_RIGHT: usize = 0x27;
 pub(crate) const VK_DELETE: usize = 0x2E;
 pub(crate) const VK_1: usize = 0x31;
 pub(crate) const VK_2: usize = 0x32;
@@ -640,6 +655,7 @@ unsafe extern "system" {
     pub(crate) fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     pub(crate) fn IsWindow(hWnd: HWND) -> BOOL;
     pub(crate) fn IsChild(hWndParent: HWND, hWnd: HWND) -> BOOL;
+    pub(crate) fn IsZoomed(hWnd: HWND) -> BOOL;
     pub(crate) fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub(crate) fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub(crate) fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
@@ -725,8 +741,11 @@ unsafe extern "system" {
         ppszPath: *mut *mut u16,
     ) -> i32;
     pub(crate) fn SHGetPathFromIDListW(pidl: *const std::ffi::c_void, pszPath: *mut u16) -> BOOL;
+    pub(crate) fn DragAcceptFiles(hWnd: HWND, fAccept: BOOL);
     pub(crate) fn DragQueryFileW(hDrop: HANDLE, iFile: UINT, lpszFile: *mut u16, cch: UINT)
     -> UINT;
+    pub(crate) fn DragQueryPoint(hDrop: HANDLE, ppt: *mut POINT) -> BOOL;
+    pub(crate) fn DragFinish(hDrop: HANDLE);
 }
 
 #[link(name = "kernel32")]
@@ -775,6 +794,9 @@ unsafe extern "system" {
 #[link(name = "gdi32")]
 unsafe extern "system" {
     pub(crate) fn CreateFontIndirectW(lplf: *const LOGFONTW) -> HFONT;
+    pub(crate) fn CreateSolidBrush(color: COLORREF) -> HBRUSH;
+    pub(crate) fn SetBkColor(hdc: HDC, color: COLORREF) -> COLORREF;
+    pub(crate) fn SetTextColor(hdc: HDC, color: COLORREF) -> COLORREF;
     pub(crate) fn DeleteObject(ho: isize) -> BOOL;
 }
 

@@ -46,6 +46,8 @@ pub(crate) const IDM_VIEW_SORT_EXT: usize = 2216;
 pub(crate) const IDM_VIEW_SORT_ASC: usize = 2217;
 pub(crate) const IDM_VIEW_SORT_DESC: usize = 2218;
 pub(crate) const IDM_VIEW_SHOW_HIDDEN: usize = 2219;
+pub(crate) const IDM_VIEW_BACK: usize = 2220;
+pub(crate) const IDM_VIEW_FORWARD: usize = 2221;
 
 pub(crate) const IDM_HELP_SHORTCUTS: usize = 2301;
 pub(crate) const IDM_HELP_ABOUT: usize = 2302;
@@ -176,6 +178,14 @@ const VIEW_MENU_ITEMS: &[MenuItemDef] = &[
     MenuItemDef {
         id: IDM_VIEW_PARENT,
         label: "親フォルダへ(&U)\tAlt+↑ / BackSpace",
+    },
+    MenuItemDef {
+        id: IDM_VIEW_BACK,
+        label: "前のフォルダへ戻る(&B)\tAlt+←",
+    },
+    MenuItemDef {
+        id: IDM_VIEW_FORWARD,
+        label: "次のフォルダへ進む(&N)\tAlt+→",
     },
     MenuItemDef {
         id: IDM_VIEW_DESKTOP,
@@ -469,10 +479,21 @@ fn rebuild_drive_menu(h_popup: HMENU) {
         let Some(cmd_id) = drive_letter_to_cmd_id(drive.letter) else {
             continue;
         };
+        let size_suffix = match (drive.free_bytes, drive.total_bytes) {
+            (Some(free), Some(total)) => format!(
+                " - 空き {} / {}",
+                crate::fs::format_size(free),
+                crate::fs::format_size(total)
+            ),
+            _ => String::new(),
+        };
         let label = if drive.label.is_empty() {
-            format!("&{}: ({})", drive.letter, drive.kind_label)
+            format!("&{}: ({}){size_suffix}", drive.letter, drive.kind_label)
         } else {
-            format!("&{}: {} ({})", drive.letter, drive.label, drive.kind_label)
+            format!(
+                "&{}: {} ({}){size_suffix}",
+                drive.letter, drive.label, drive.kind_label
+            )
         };
         let flags = if current_letter == Some(drive.letter) {
             MF_STRING | MF_CHECKED
@@ -599,6 +620,8 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
         let has_any_selectable = active.entries.iter().any(|e| e.name != "..");
         let has_clipboard = !state.clipboard_paths.is_empty() || has_clipboard_files();
         let has_parent = active.current_path.parent().is_some();
+        let can_go_back = active.can_go_back();
+        let can_go_forward = active.can_go_forward();
         let is_filtered = active.is_filtered();
         (
             has_selection,
@@ -609,6 +632,8 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
             has_any_selectable,
             has_clipboard,
             has_parent,
+            can_go_back,
+            can_go_forward,
             is_filtered,
             state.show_hidden,
             state.sort_key,
@@ -625,6 +650,8 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
         has_any_selectable,
         has_clipboard,
         has_parent,
+        can_go_back,
+        can_go_forward,
         is_filtered,
         show_hidden,
         sort_key,
@@ -667,6 +694,8 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
     set_enabled(IDM_EDIT_SELECT_ALL, has_any_selectable);
 
     set_enabled(IDM_VIEW_PARENT, has_parent);
+    set_enabled(IDM_VIEW_BACK, can_go_back);
+    set_enabled(IDM_VIEW_FORWARD, can_go_forward);
     set_enabled(IDM_VIEW_CLEAR_FILTER, is_filtered);
 
     set_enabled(IDM_TOOL_ZIP_COMPRESS, has_actionable && !in_archive);
@@ -825,6 +854,8 @@ pub(crate) fn handle_menu_command(hwnd_main: HWND, cmd_id: usize) {
         IDM_EDIT_COPY_PATH => actions::action_copy_full_paths(),
         IDM_EDIT_SELECT_ALL => actions::action_select_all(),
         IDM_VIEW_PARENT => actions::action_go_parent(),
+        IDM_VIEW_BACK => actions::action_go_back(),
+        IDM_VIEW_FORWARD => actions::action_go_forward(),
         IDM_VIEW_DESKTOP => actions::action_go_desktop(),
         IDM_VIEW_USER_PROFILE => actions::action_go_user_profile(),
         IDM_VIEW_FILTER => actions::action_filter_folder(),

@@ -3,6 +3,12 @@ use std::path::{Path, PathBuf};
 
 use crate::fs::SortKey;
 
+pub const DEFAULT_WINDOW_WIDTH: i32 = 1000;
+pub const DEFAULT_WINDOW_HEIGHT: i32 = 650;
+pub const MIN_WINDOW_WIDTH: i32 = 640;
+pub const MIN_WINDOW_HEIGHT: i32 = 420;
+pub const MAX_WINDOW_DIM: i32 = 7680;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bookmark {
     pub name: String,
@@ -17,6 +23,9 @@ pub struct AppConfig {
     pub show_hidden: bool,
     pub sort_key: SortKey,
     pub sort_asc: bool,
+    pub window_width: i32,
+    pub window_height: i32,
+    pub window_maximized: bool,
 }
 
 impl Default for AppConfig {
@@ -29,6 +38,9 @@ impl Default for AppConfig {
             show_hidden: true,
             sort_key: SortKey::Name,
             sort_asc: true,
+            window_width: DEFAULT_WINDOW_WIDTH,
+            window_height: DEFAULT_WINDOW_HEIGHT,
+            window_maximized: false,
         }
     }
 }
@@ -130,6 +142,23 @@ impl AppConfig {
                 "sort_asc" => {
                     config.sort_asc = parse_bool(v, config.sort_asc);
                 }
+                "window_width" => {
+                    if let Ok(w) = v.parse::<i32>()
+                        && (MIN_WINDOW_WIDTH..=MAX_WINDOW_DIM).contains(&w)
+                    {
+                        config.window_width = w;
+                    }
+                }
+                "window_height" => {
+                    if let Ok(h) = v.parse::<i32>()
+                        && (MIN_WINDOW_HEIGHT..=MAX_WINDOW_DIM).contains(&h)
+                    {
+                        config.window_height = h;
+                    }
+                }
+                "window_maximized" => {
+                    config.window_maximized = parse_bool(v, config.window_maximized);
+                }
                 "bookmark" => {
                     if v.is_empty() {
                         continue;
@@ -174,6 +203,9 @@ impl AppConfig {
         let _ = writeln!(out, "show_hidden={}", self.show_hidden);
         let _ = writeln!(out, "sort_key={}", sort_key_to_str(self.sort_key));
         let _ = writeln!(out, "sort_asc={}", self.sort_asc);
+        let _ = writeln!(out, "window_width={}", self.window_width);
+        let _ = writeln!(out, "window_height={}", self.window_height);
+        let _ = writeln!(out, "window_maximized={}", self.window_maximized);
         for bm in &self.bookmarks {
             let safe_name = bm.name.replace(['|', '\r', '\n'], "_");
             let _ = writeln!(out, "bookmark={safe_name}|{}", bm.path.to_string_lossy());
@@ -200,6 +232,9 @@ mod tests {
         assert!(cfg.show_hidden);
         assert_eq!(cfg.sort_key, SortKey::Name);
         assert!(cfg.sort_asc);
+        assert_eq!(cfg.window_width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(cfg.window_height, DEFAULT_WINDOW_HEIGHT);
+        assert!(!cfg.window_maximized);
         assert!(cfg.bookmarks.is_empty());
     }
 
@@ -212,6 +247,9 @@ mod tests {
             show_hidden: false,
             sort_key: SortKey::Modified,
             sort_asc: false,
+            window_width: 1280,
+            window_height: 800,
+            window_maximized: true,
         };
         upsert_bookmark(
             &mut cfg.bookmarks,
@@ -229,6 +267,9 @@ mod tests {
         assert!(!parsed.show_hidden);
         assert_eq!(parsed.sort_key, SortKey::Modified);
         assert!(!parsed.sort_asc);
+        assert_eq!(parsed.window_width, 1280);
+        assert_eq!(parsed.window_height, 800);
+        assert!(parsed.window_maximized);
         assert_eq!(parsed.bookmarks.len(), 2);
         assert_eq!(parsed.bookmarks[0].name, "作業");
         assert_eq!(
@@ -241,5 +282,18 @@ mod tests {
             Path::new("c:\\work")
         ));
         assert_eq!(cfg.bookmarks.len(), 1);
+    }
+
+    #[test]
+    fn test_config_window_bounds_validation() {
+        let out_of_range = "\
+window_width=100
+window_height=99999
+window_maximized=yes
+";
+        let cfg = AppConfig::parse_from_str(out_of_range, false);
+        assert_eq!(cfg.window_width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(cfg.window_height, DEFAULT_WINDOW_HEIGHT);
+        assert!(cfg.window_maximized);
     }
 }

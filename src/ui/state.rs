@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use super::ffi::*;
@@ -7,8 +7,57 @@ use super::pane::{Pane, PaneSide};
 use crate::config::{AppConfig, Bookmark};
 use crate::fs::SortKey;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct UiRenderSnapshot {
+    pub active_side: PaneSide,
+    pub left_edit: HWND,
+    pub left_list: HWND,
+    pub right_edit: HWND,
+    pub right_list: HWND,
+    pub hbr_active_edit: HBRUSH,
+    pub hbr_inactive_edit: HBRUSH,
+}
+
+impl UiRenderSnapshot {
+    pub(crate) fn active_handles(self) -> (HWND, HWND) {
+        match self.active_side {
+            PaneSide::Left => (self.left_edit, self.left_list),
+            PaneSide::Right => (self.right_edit, self.right_list),
+        }
+    }
+
+    pub(crate) fn active_edit(self) -> HWND {
+        match self.active_side {
+            PaneSide::Left => self.left_edit,
+            PaneSide::Right => self.right_edit,
+        }
+    }
+
+    pub(crate) fn inactive_edit(self) -> HWND {
+        match self.active_side {
+            PaneSide::Left => self.right_edit,
+            PaneSide::Right => self.left_edit,
+        }
+    }
+}
+
 thread_local! {
     pub(crate) static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
+    static UI_RENDER_SNAPSHOT: Cell<UiRenderSnapshot> = const {
+        Cell::new(UiRenderSnapshot {
+            active_side: PaneSide::Left,
+            left_edit: 0,
+            left_list: 0,
+            right_edit: 0,
+            right_list: 0,
+            hbr_active_edit: 0,
+            hbr_inactive_edit: 0,
+        })
+    };
+}
+
+pub(crate) fn ui_render_snapshot() -> UiRenderSnapshot {
+    UI_RENDER_SNAPSHOT.with(Cell::get)
 }
 
 pub(crate) fn with_state<F, R>(f: F) -> Option<R>
@@ -40,6 +89,8 @@ where
 pub(crate) struct AppState {
     pub hwnd_main: HWND,
     pub hfont: HFONT,
+    pub hbr_active_edit: HBRUSH,
+    pub hbr_inactive_edit: HBRUSH,
     pub h_drive_menu: HMENU,
     pub h_bookmark_menu: HMENU,
     pub left_pane: Pane,
@@ -55,6 +106,9 @@ pub(crate) struct AppState {
     pub show_hidden: bool,
     pub sort_key: SortKey,
     pub sort_asc: bool,
+    pub window_width: i32,
+    pub window_height: i32,
+    pub window_maximized: bool,
 }
 
 impl AppState {
@@ -62,6 +116,8 @@ impl AppState {
         let mut state = Self {
             hwnd_main,
             hfont: 0,
+            hbr_active_edit: 0,
+            hbr_inactive_edit: 0,
             h_drive_menu: 0,
             h_bookmark_menu: 0,
             left_pane: Pane::new(config.left_path.clone()),
@@ -77,6 +133,9 @@ impl AppState {
             show_hidden: config.show_hidden,
             sort_key: config.sort_key,
             sort_asc: config.sort_asc,
+            window_width: config.window_width,
+            window_height: config.window_height,
+            window_maximized: config.window_maximized,
         };
         state.apply_view_settings_to_panes(false);
         state
@@ -90,6 +149,9 @@ impl AppState {
             show_hidden: self.show_hidden,
             sort_key: self.sort_key,
             sort_asc: self.sort_asc,
+            window_width: self.window_width,
+            window_height: self.window_height,
+            window_maximized: self.window_maximized,
         }
     }
 
@@ -139,22 +201,107 @@ impl AppState {
         self.pane_mut(self.active_side.opposite())
     }
 
+    pub(crate) fn sync_render_snapshot(&self) {
+        UI_RENDER_SNAPSHOT.with(|cell| {
+            cell.set(UiRenderSnapshot {
+                active_side: self.active_side,
+                left_edit: self.left_pane.hwnd_edit,
+                left_list: self.left_pane.hwnd_list,
+                right_edit: self.right_pane.hwnd_edit,
+                right_list: self.right_pane.hwnd_list,
+                hbr_active_edit: self.hbr_active_edit,
+                hbr_inactive_edit: self.hbr_inactive_edit,
+            });
+        });
+    }
+
+    pub(crate) fn release_theme_brushes(&mut self) {
+        for hbr in [&mut self.hbr_active_edit, &mut self.hbr_inactive_edit] {
+            if *hbr != 0 {
+                unsafe {
+                    DeleteObject(*hbr);
+                }
+                *hbr = 0;
+            }
+        }
+    }
+
+    pub(crate) fn refresh_theme_resources(&mut self) {
+        self.release_theme_brushes();
+        if !super::helpers::is_high_contrast() {
+            let colors = super::helpers::current_pane_theme_colors();
+            self.hbr_active_edit = unsafe { CreateSolidBrush(colors.active_bg) };
+            self.hbr_inactive_edit = unsafe { CreateSolidBrush(colors.inactive_bg) };
+        }
+        self.sync_render_snapshot();
+        self.sync_pane_visual_states();
+    }
+
+    pub(crate) fn sync_pane_visual_states(&self) {
+        self.sync_render_snapshot();
+        let (active_bg, active_fg, inactive_bg, inactive_fg) = if super::helpers::is_high_contrast()
+        {
+            let bg = unsafe { GetSysColor(COLOR_WINDOW) };
+            let fg = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
+            (bg, fg, bg, fg)
+        } else {
+            let colors = super::helpers::current_pane_theme_colors();
+            (
+                colors.active_bg,
+                colors.active_fg,
+                colors.inactive_bg,
+                colors.inactive_fg,
+            )
+        };
+
+        for side in [PaneSide::Left, PaneSide::Right] {
+            let hwnd_list = self.pane(side).hwnd_list;
+            if hwnd_list == 0 {
+                continue;
+            }
+            let (bg, fg) = if side == self.active_side {
+                (active_bg, active_fg)
+            } else {
+                (inactive_bg, inactive_fg)
+            };
+            unsafe {
+                SendMessageW(hwnd_list, LVM_SETBKCOLOR, 0, bg as LPARAM);
+                SendMessageW(hwnd_list, LVM_SETTEXTBKCOLOR, 0, bg as LPARAM);
+                SendMessageW(hwnd_list, LVM_SETTEXTCOLOR, 0, fg as LPARAM);
+            }
+        }
+    }
+
     pub(crate) fn invalidate_panes(&self) {
+        self.sync_pane_visual_states();
         unsafe {
-            if self.hwnd_main != 0 {
-                InvalidateRect(self.hwnd_main, std::ptr::null(), 1);
+            for hwnd in [
+                self.hwnd_main,
+                self.left_pane.hwnd_edit,
+                self.right_pane.hwnd_edit,
+                self.left_pane.hwnd_list,
+                self.right_pane.hwnd_list,
+            ] {
+                if hwnd != 0 {
+                    InvalidateRect(hwnd, std::ptr::null(), 1);
+                }
             }
-            if self.left_pane.hwnd_list != 0 {
-                InvalidateRect(self.left_pane.hwnd_list, std::ptr::null(), 0);
-            }
-            if self.right_pane.hwnd_list != 0 {
-                InvalidateRect(self.right_pane.hwnd_list, std::ptr::null(), 0);
-            }
+        }
+    }
+
+    pub(crate) fn set_active_side_without_list_focus(&mut self, side: PaneSide) {
+        if self.active_side != side {
+            self.active_side = side;
+            self.sync_render_snapshot();
+            self.status_notice = None;
+            self.update_title_and_status();
+            self.invalidate_panes();
         }
     }
 
     pub(crate) fn switch_to_side(&mut self, side: PaneSide) {
         self.active_side = side;
+        self.sync_render_snapshot();
         self.status_notice = None;
         self.update_title_and_status();
         self.invalidate_panes();
@@ -252,7 +399,14 @@ impl AppState {
                 }
             };
 
-            format!("[{side_str}{archive_tag}] {count_info} | {sel_text}")
+            let disk_info = match crate::fs::query_disk_space(&active.current_path) {
+                Some((free_bytes, _)) => {
+                    format!(" | 空き: {}", crate::fs::format_size(free_bytes))
+                }
+                None => String::new(),
+            };
+
+            format!("[{side_str}{archive_tag}] {count_info} | {sel_text}{disk_info}")
         };
 
         let left_w = to_pcwstr(&left_info);
@@ -269,5 +423,34 @@ impl AppState {
     pub(crate) fn update_title_and_status(&self) {
         self.update_title();
         self.update_status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_render_snapshot_readable_during_mut_borrow() {
+        let cfg = AppConfig::default();
+        APP_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(AppState::from_config(0, &cfg));
+        });
+
+        with_state_mut(|state| {
+            // 可変借用中は with_state が None になる
+            assert!(with_state(|s| s.active_side).is_none());
+
+            state.set_active_side_without_list_focus(PaneSide::Right);
+            // スナップショットからは借用競合なしで最新のアクティブペインを取得できる
+            assert_eq!(ui_render_snapshot().active_side, PaneSide::Right);
+
+            state.set_active_side_without_list_focus(PaneSide::Left);
+            assert_eq!(ui_render_snapshot().active_side, PaneSide::Left);
+        });
+
+        APP_STATE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
     }
 }

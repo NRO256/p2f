@@ -4,8 +4,9 @@ use super::ffi::*;
 use super::helpers::{encode_utf16_into, set_window_text};
 use crate::fs::{self, FileEntry, SortKey};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum PaneSide {
+    #[default]
     Left,
     Right,
 }
@@ -26,6 +27,21 @@ impl PaneSide {
     }
 }
 
+const MAX_NAV_HISTORY: usize = 50;
+
+fn push_history_capped(stack: &mut Vec<PathBuf>, path: PathBuf) {
+    if stack
+        .last()
+        .is_some_and(|prev| fs::paths_equal_ignore_case(prev, &path))
+    {
+        return;
+    }
+    if stack.len() >= MAX_NAV_HISTORY {
+        stack.remove(0);
+    }
+    stack.push(path);
+}
+
 pub(crate) struct Pane {
     pub current_path: PathBuf,
     pub all_entries: Vec<FileEntry>,
@@ -38,6 +54,8 @@ pub(crate) struct Pane {
     pub hwnd_edit: HWND,
     pub hwnd_list: HWND,
     pub last_entered_dir_name: Option<String>,
+    pub history_back: Vec<PathBuf>,
+    pub history_forward: Vec<PathBuf>,
 }
 
 impl Pane {
@@ -54,12 +72,22 @@ impl Pane {
             hwnd_edit: 0,
             hwnd_list: 0,
             last_entered_dir_name: None,
+            history_back: Vec::new(),
+            history_forward: Vec::new(),
         }
     }
 
     pub(crate) fn load_directory(&mut self, path: &Path) -> Result<(), String> {
+        self.load_directory_internal(path, true)
+    }
+
+    fn load_directory_internal(&mut self, path: &Path, record_history: bool) -> Result<(), String> {
         let entries = fs::list_directory(path)?;
         if !fs::paths_equal_ignore_case(&self.current_path, path) {
+            if record_history {
+                push_history_capped(&mut self.history_back, self.current_path.clone());
+                self.history_forward.clear();
+            }
             self.filter_query = None;
         }
         self.current_path = path.to_path_buf();
@@ -72,6 +100,42 @@ impl Pane {
         self.rebuild_visible_entries();
 
         Ok(())
+    }
+
+    pub(crate) fn can_go_back(&self) -> bool {
+        !self.history_back.is_empty()
+    }
+
+    pub(crate) fn can_go_forward(&self) -> bool {
+        !self.history_forward.is_empty()
+    }
+
+    pub(crate) fn go_back(&mut self) -> Result<bool, String> {
+        let Some(target) = self.history_back.pop() else {
+            return Ok(false);
+        };
+        let current = self.current_path.clone();
+        if let Err(e) = self.load_directory_internal(&target, false) {
+            self.history_back.push(target);
+            return Err(e);
+        }
+        push_history_capped(&mut self.history_forward, current);
+        self.set_focus();
+        Ok(true)
+    }
+
+    pub(crate) fn go_forward(&mut self) -> Result<bool, String> {
+        let Some(target) = self.history_forward.pop() else {
+            return Ok(false);
+        };
+        let current = self.current_path.clone();
+        if let Err(e) = self.load_directory_internal(&target, false) {
+            self.history_forward.push(target);
+            return Err(e);
+        }
+        push_history_capped(&mut self.history_back, current);
+        self.set_focus();
+        Ok(true)
     }
 
     pub(crate) fn is_filtered(&self) -> bool {
@@ -373,11 +437,100 @@ impl Pane {
         }
     }
 
+    pub(crate) fn toggle_select_and_advance(&mut self) {
+        if self.hwnd_list == 0 || self.entries.is_empty() {
+            return;
+        }
+        let cur_idx = self
+            .next_listview_item(-1, LVNI_FOCUSED)
+            .unwrap_or_else(|| self.cursor_idx.min(self.entries.len() - 1));
+
+        if self.entries[cur_idx].name != ".." {
+            unsafe {
+                let state_bits = SendMessageW(
+                    self.hwnd_list,
+                    LVM_GETITEMSTATE,
+                    cur_idx,
+                    LVIS_SELECTED as LPARAM,
+                ) as UINT;
+                let new_sel = if (state_bits & LVIS_SELECTED) != 0 {
+                    0
+                } else {
+                    LVIS_SELECTED
+                };
+                let item_state = LVITEMW {
+                    state: new_sel,
+                    stateMask: LVIS_SELECTED,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    self.hwnd_list,
+                    LVM_SETITEMSTATE,
+                    cur_idx,
+                    &raw const item_state as LPARAM,
+                );
+            }
+        }
+
+        let next_idx = (cur_idx + 1).min(self.entries.len() - 1);
+        if next_idx != cur_idx {
+            unsafe {
+                let unfocus = LVITEMW {
+                    state: 0,
+                    stateMask: LVIS_FOCUSED,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    self.hwnd_list,
+                    LVM_SETITEMSTATE,
+                    cur_idx,
+                    &raw const unfocus as LPARAM,
+                );
+                let focus_next = LVITEMW {
+                    state: LVIS_FOCUSED,
+                    stateMask: LVIS_FOCUSED,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    self.hwnd_list,
+                    LVM_SETITEMSTATE,
+                    next_idx,
+                    &raw const focus_next as LPARAM,
+                );
+                SendMessageW(self.hwnd_list, LVM_ENSUREVISIBLE, next_idx, 0);
+            }
+            self.cursor_idx = next_idx;
+        }
+    }
+
     pub(crate) fn set_focus(&self) {
         if self.hwnd_list != 0 {
             unsafe {
                 SetFocus(self.hwnd_list);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_NAV_HISTORY, push_history_capped};
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_push_history_capped_dedup_and_limit() {
+        let mut stack = Vec::new();
+        push_history_capped(&mut stack, PathBuf::from("C:\\Work"));
+        push_history_capped(&mut stack, PathBuf::from("c:\\work"));
+        assert_eq!(stack.len(), 1);
+
+        for i in 0..(MAX_NAV_HISTORY + 10) {
+            push_history_capped(&mut stack, PathBuf::from(format!("C:\\Dir{i}")));
+        }
+        assert_eq!(stack.len(), MAX_NAV_HISTORY);
+        assert_eq!(
+            stack.last(),
+            Some(&PathBuf::from(format!("C:\\Dir{}", MAX_NAV_HISTORY + 9)))
+        );
     }
 }

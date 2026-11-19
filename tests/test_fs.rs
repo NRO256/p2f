@@ -891,4 +891,32 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_cleanup_p2f_temp_dirs_in() {
+        use p2f_lib::fs::cleanup_p2f_temp_dirs_in;
+        use std::env::temp_dir;
+
+        let base = temp_dir().join("p2f_cleanup_unit_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let preview_dir = base.join("p2f_archive_preview").join("sub");
+        let clip_own = base.join("p2f_clip_4242_1");
+        let clip_other = base.join("p2f_clip_9999_1");
+        let keep_dir = base.join("unrelated_dir");
+        std::fs::create_dir_all(&preview_dir).unwrap();
+        std::fs::create_dir_all(&clip_own).unwrap();
+        std::fs::create_dir_all(&clip_other).unwrap();
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        std::fs::write(preview_dir.join("tmp.txt"), b"x").unwrap();
+        std::fs::write(clip_own.join("c.txt"), b"y").unwrap();
+
+        cleanup_p2f_temp_dirs_in(&base, 4242);
+
+        assert!(!base.join("p2f_archive_preview").exists());
+        assert!(!clip_own.exists());
+        assert!(clip_other.exists());
+        assert!(keep_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -11,12 +11,12 @@ use std::time::SystemTime;
 
 pub use archive::{
     ArchiveLocation, RawArchiveEntry, TempDirGuard, add_entries_to_archive,
-    archive_rel_is_same_or_descendant, calculate_archive_selection_stats, compress_to_archive,
-    create_empty_file_in_archive, create_folder_in_archive, delete_from_archive, extract_archive,
-    extract_archive_items_to_temp, is_archive_file_name, is_archive_self_or_ancestor,
-    is_extractable_archive_name, is_navigable_path, is_safe_archive_rel_path,
-    list_archive_raw_entries, normalize_archive_filename, parse_archive_location,
-    rename_in_archive, strip_archive_extension,
+    archive_rel_is_same_or_descendant, calculate_archive_selection_stats, cleanup_p2f_temp_dirs_in,
+    compress_to_archive, create_empty_file_in_archive, create_folder_in_archive,
+    delete_from_archive, extract_archive, extract_archive_items_to_temp, is_archive_file_name,
+    is_archive_self_or_ancestor, is_extractable_archive_name, is_navigable_path,
+    is_safe_archive_rel_path, list_archive_raw_entries, normalize_archive_filename,
+    parse_archive_location, rename_in_archive, strip_archive_extension,
 };
 pub use entry::{FileEntry, SortKey};
 
@@ -856,6 +856,12 @@ unsafe extern "system" {
         lpFileSystemNameBuffer: *mut u16,
         nFileSystemNameSize: u32,
     ) -> i32;
+    fn GetDiskFreeSpaceExW(
+        lpDirectoryName: *const u16,
+        lpFreeBytesAvailableToCaller: *mut u64,
+        lpTotalNumberOfBytes: *mut u64,
+        lpTotalNumberOfFreeBytes: *mut u64,
+    ) -> i32;
     fn SetErrorMode(uMode: u32) -> u32;
 }
 
@@ -874,6 +880,54 @@ pub(crate) struct DriveInfo {
     pub letter: char,
     pub label: String,
     pub kind_label: &'static str,
+    pub free_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+}
+
+fn query_disk_space_wide(wide_ptr: *const u16) -> Option<(u64, u64)> {
+    let mut free_avail: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide_ptr,
+            &raw mut free_avail,
+            &raw mut total_bytes,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        Some((free_avail, total_bytes))
+    } else {
+        None
+    }
+}
+
+pub fn query_disk_space(path: &Path) -> Option<(u64, u64)> {
+    let base = if let Some(loc) = archive::parse_archive_location(path) {
+        loc.archive_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(loc.archive_path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let target = if base.is_dir() {
+        base
+    } else {
+        let s = base.to_string_lossy();
+        let mut chars = s.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), Some(':')) if c.is_ascii_alphabetic() => {
+                PathBuf::from(format!("{}:\\", c.to_ascii_uppercase()))
+            }
+            _ => base,
+        }
+    };
+
+    let prev_mode = unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
+    let _guard = ErrorModeGuard(prev_mode);
+    with_wide_z(&target.to_string_lossy(), query_disk_space_wide)
 }
 
 pub(crate) fn drive_type_label(drive_type: u32) -> &'static str {
@@ -930,10 +984,17 @@ pub(crate) fn list_drives() -> Vec<DriveInfo> {
             String::new()
         };
 
+        let (free_bytes, total_bytes) = match query_disk_space_wide(root_w.as_ptr()) {
+            Some((f, t)) => (Some(f), Some(t)),
+            None => (None, None),
+        };
+
         drives.push(DriveInfo {
             letter,
             label,
             kind_label: drive_type_label(drive_type),
+            free_bytes,
+            total_bytes,
         });
     }
 
@@ -951,15 +1012,71 @@ fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(n))
 }
 
+fn wildcard_match_slices<T: Copy>(
+    text: &[T],
+    pattern: &[T],
+    star: T,
+    qmark: T,
+    eq: impl Fn(T, T) -> bool,
+) -> bool {
+    let mut ti = 0usize;
+    let mut pi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut match_ti = 0usize;
+
+    while ti < text.len() {
+        if pi < pattern.len() && (eq(pattern[pi], qmark) || eq(pattern[pi], text[ti])) {
+            ti += 1;
+            pi += 1;
+        } else if pi < pattern.len() && eq(pattern[pi], star) {
+            star_pi = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < pattern.len() && eq(pattern[pi], star) {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+pub fn wildcard_match_ignore_case(text: &str, pattern: &str) -> bool {
+    if text.is_ascii() && pattern.is_ascii() {
+        return wildcard_match_slices(text.as_bytes(), pattern.as_bytes(), b'*', b'?', |a, b| {
+            a.eq_ignore_ascii_case(&b)
+        });
+    }
+    let text_chars: Vec<char> = text.to_lowercase().chars().collect();
+    let pat_chars: Vec<char> = pattern.to_lowercase().chars().collect();
+    wildcard_match_slices(&text_chars, &pat_chars, '*', '?', |a, b| a == b)
+}
+
+fn entry_matches_token(entry_name: &str, entry_lower: &mut Option<String>, token: &str) -> bool {
+    if token.contains(['*', '?']) {
+        return wildcard_match_ignore_case(entry_name, token);
+    }
+    if entry_name.is_ascii() && token.is_ascii() {
+        return contains_ascii_ignore_case(entry_name, token);
+    }
+    let lower = entry_lower.get_or_insert_with(|| entry_name.to_lowercase());
+    lower.contains(token)
+}
+
 fn entry_matches_query(entry: &FileEntry, query_lower: &str) -> bool {
     if entry.name == ".." {
         return false;
     }
-    if entry.name.is_ascii() && query_lower.is_ascii() {
-        contains_ascii_ignore_case(&entry.name, query_lower)
-    } else {
-        entry.name.to_lowercase().contains(query_lower)
-    }
+    let mut entry_lower: Option<String> = None;
+    query_lower
+        .split_whitespace()
+        .all(|token| entry_matches_token(&entry.name, &mut entry_lower, token))
 }
 
 fn compare_entries(a: &FileEntry, b: &FileEntry, key: SortKey, asc: bool) -> std::cmp::Ordering {
@@ -1168,5 +1285,57 @@ mod tests {
             Path::new("C:\\Work"),
             Path::new("C:\\Work\\Docs")
         ));
+    }
+
+    #[test]
+    fn test_wildcard_and_multi_token_and_filter() {
+        assert!(wildcard_match_ignore_case("Report_2026.TXT", "*.txt"));
+        assert!(wildcard_match_ignore_case("report_01.md", "report_??.md"));
+        assert!(!wildcard_match_ignore_case("report_1.md", "report_??.md"));
+        assert!(wildcard_match_ignore_case(
+            "資料_2026_最終版.pdf",
+            "*2026*最終*"
+        ));
+        assert!(!wildcard_match_ignore_case("資料_2025.pdf", "*2026*"));
+
+        let entries = vec![
+            FileEntry::new_parent_dir(PathBuf::from("C:\\")),
+            FileEntry {
+                name: "report_2026_final.txt".to_string(),
+                path: PathBuf::from("C:\\report_2026_final.txt"),
+                ..Default::default()
+            },
+            FileEntry {
+                name: "report_2025_draft.txt".to_string(),
+                path: PathBuf::from("C:\\report_2025_draft.txt"),
+                ..Default::default()
+            },
+            FileEntry {
+                name: "日本語_議事録_2026.md".to_string(),
+                path: PathBuf::from("C:\\日本語_議事録_2026.md"),
+                ..Default::default()
+            },
+        ];
+
+        // 複数語 AND 検索
+        let res_and =
+            build_visible_entries(&entries, true, Some("report 2026"), SortKey::Name, true);
+        assert_eq!(res_and.len(), 1);
+        assert_eq!(res_and[0].name, "report_2026_final.txt");
+
+        // ワイルドカード + キーワード AND 検索
+        let res_wc =
+            build_visible_entries(&entries, true, Some("*.md 議事録"), SortKey::Name, true);
+        assert_eq!(res_wc.len(), 1);
+        assert_eq!(res_wc[0].name, "日本語_議事録_2026.md");
+    }
+
+    #[test]
+    fn test_query_disk_space_returns_valid_values() {
+        let cur = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\"));
+        if let Some((free, total)) = query_disk_space(&cur) {
+            assert!(total > 0);
+            assert!(free <= total);
+        }
     }
 }

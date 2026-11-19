@@ -8,7 +8,7 @@ use super::helpers::*;
 use super::layout;
 use super::menu;
 use super::pane::PaneSide;
-use super::state::{with_state, with_state_mut};
+use super::state::{ui_render_snapshot, with_state, with_state_mut};
 
 pub(crate) unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
@@ -67,7 +67,57 @@ pub(crate) unsafe extern "system" fn wnd_proc(
                 menu::handle_menu_command(hwnd, cmd_id);
                 return 0;
             }
+            let code = (wparam >> 16) & 0xFFFF;
+            let ctl_id = wparam & 0xFFFF;
+            if code == EN_SETFOCUS {
+                let side = if ctl_id == IDC_LEFT_EDIT {
+                    Some(PaneSide::Left)
+                } else if ctl_id == IDC_RIGHT_EDIT {
+                    Some(PaneSide::Right)
+                } else {
+                    None
+                };
+                if let Some(s) = side {
+                    with_state_mut(|state| {
+                        state.set_active_side_without_list_focus(s);
+                    });
+                }
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = wparam as HDC;
+            let h_edit = lparam as HWND;
+            if !is_high_contrast() {
+                let snap = ui_render_snapshot();
+                let colors = current_pane_theme_colors();
+                if h_edit == snap.inactive_edit() && snap.hbr_inactive_edit != 0 {
+                    unsafe {
+                        SetBkColor(hdc, colors.inactive_bg);
+                        SetTextColor(hdc, colors.inactive_fg);
+                    }
+                    return snap.hbr_inactive_edit as LRESULT;
+                }
+                if h_edit == snap.active_edit() && snap.hbr_active_edit != 0 {
+                    unsafe {
+                        SetBkColor(hdc, colors.active_bg);
+                        SetTextColor(hdc, colors.active_fg);
+                    }
+                    return snap.hbr_active_edit as LRESULT;
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
+            with_state_mut(|state| {
+                state.refresh_theme_resources();
+                state.invalidate_panes();
+            });
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_DROPFILES => {
+            on_drop_files(hwnd, wparam as HANDLE);
+            0
         }
         WM_INITMENUPOPUP => {
             menu::update_menu_states(wparam as HMENU);
@@ -85,6 +135,7 @@ pub(crate) unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             with_state_mut(|state| {
+                capture_window_placement(hwnd, state);
                 state.to_config().save();
                 if state.hfont != 0 {
                     unsafe {
@@ -92,7 +143,10 @@ pub(crate) unsafe extern "system" fn wnd_proc(
                     }
                     state.hfont = 0;
                 }
+                state.release_theme_brushes();
+                state.sync_render_snapshot();
             });
+            crate::fs::cleanup_p2f_temp_dirs_in(&std::env::temp_dir(), std::process::id());
             unsafe {
                 PostQuitMessage(0);
             }
@@ -139,6 +193,9 @@ fn on_create(hwnd: HWND) {
         state.right_pane.hwnd_list = h_right_list;
         state.hwnd_status = h_status;
 
+        // テーマ用ブラシ・ペイン色同期
+        state.refresh_theme_resources();
+
         // 初期フォルダ読み込み
         let left_dir = state.left_pane.current_path.clone();
         let right_dir = state.right_pane.current_path.clone();
@@ -148,6 +205,10 @@ fn on_create(hwnd: HWND) {
 
         state.update_title_and_status();
     });
+
+    unsafe {
+        DragAcceptFiles(hwnd, 1);
+    }
 
     // 初期レイアウト
     layout::relayout(
@@ -168,9 +229,9 @@ fn on_paint(hwnd: HWND) {
     }
 
     if !is_high_contrast() {
-        let active_list = with_state(|state| state.active_pane().hwnd_list).unwrap_or(0);
+        let (active_edit, active_list) = ui_render_snapshot().active_handles();
         if active_list != 0 {
-            paint_list_focus_frame(hwnd, hdc, active_list);
+            paint_pane_focus_frame(hwnd, hdc, active_edit, active_list);
         }
     }
 
@@ -179,14 +240,14 @@ fn on_paint(hwnd: HWND) {
     }
 }
 
-fn paint_list_focus_frame(hwnd_main: HWND, hdc: HDC, hwnd_list: HWND) {
-    let mut rc = RECT::default();
-    unsafe {
-        if GetWindowRect(hwnd_list, &raw mut rc) == 0 {
-            return;
-        }
+fn window_rect_in_client(hwnd_main: HWND, hwnd_child: HWND) -> Option<RECT> {
+    if hwnd_child == 0 {
+        return None;
     }
-
+    let mut rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd_child, &raw mut rc) } == 0 {
+        return None;
+    }
     let mut tl = POINT {
         x: rc.left,
         y: rc.top,
@@ -199,32 +260,76 @@ fn paint_list_focus_frame(hwnd_main: HWND, hdc: HDC, hwnd_list: HWND) {
         ScreenToClient(hwnd_main, &raw mut tl);
         ScreenToClient(hwnd_main, &raw mut br);
     }
+    Some(RECT {
+        left: tl.x,
+        top: tl.y,
+        right: br.x,
+        bottom: br.y,
+    })
+}
 
+fn paint_rect_outline(hdc: HDC, rect: &RECT, thickness: i32, h_brush: HANDLE) {
+    for i in 1..=thickness {
+        let r = RECT {
+            left: rect.left - i,
+            top: rect.top - i,
+            right: rect.right + i,
+            bottom: rect.bottom + i,
+        };
+        unsafe {
+            FrameRect(hdc, &raw const r, h_brush);
+        }
+    }
+}
+
+fn paint_pane_focus_frame(hwnd_main: HWND, hdc: HDC, hwnd_edit: HWND, hwnd_list: HWND) {
+    let Some(list_rc) = window_rect_in_client(hwnd_main, hwnd_list) else {
+        return;
+    };
     let h_brush = unsafe { GetSysColorBrush(COLOR_HIGHLIGHT) };
     if h_brush == 0 {
         return;
     }
 
-    let outer = RECT {
-        left: tl.x - 2,
-        top: tl.y - 2,
-        right: br.x + 2,
-        bottom: br.y + 2,
-    };
-    let inner = RECT {
-        left: tl.x - 1,
-        top: tl.y - 1,
-        right: br.x + 1,
-        bottom: br.y + 1,
-    };
-    unsafe {
-        FrameRect(hdc, &raw const outer, h_brush);
-        FrameRect(hdc, &raw const inner, h_brush);
+    let dpi = get_window_dpi(hwnd_main);
+    let thickness = super::dialogs::scale_for_dpi(2, dpi).clamp(2, 3);
+
+    if let Some(edit_rc) = window_rect_in_client(hwnd_main, hwnd_edit) {
+        let pane_rc = RECT {
+            left: edit_rc.left.min(list_rc.left),
+            top: edit_rc.top.min(list_rc.top),
+            right: edit_rc.right.max(list_rc.right),
+            bottom: edit_rc.bottom.max(list_rc.bottom),
+        };
+        paint_rect_outline(hdc, &pane_rc, thickness, h_brush);
+    }
+    paint_rect_outline(hdc, &list_rc, thickness, h_brush);
+}
+
+fn capture_window_placement(hwnd: HWND, state: &mut super::state::AppState) {
+    if hwnd == 0 {
+        return;
+    }
+    let zoomed = unsafe { IsZoomed(hwnd) != 0 };
+    state.window_maximized = zoomed;
+    if !zoomed {
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &raw mut rc) } != 0 {
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            if (crate::config::MIN_WINDOW_WIDTH..=crate::config::MAX_WINDOW_DIM).contains(&w) {
+                state.window_width = w;
+            }
+            if (crate::config::MIN_WINDOW_HEIGHT..=crate::config::MAX_WINDOW_DIM).contains(&h) {
+                state.window_height = h;
+            }
+        }
     }
 }
 
 fn on_size(hwnd: HWND) {
-    with_state(|state| {
+    with_state_mut(|state| {
+        capture_window_placement(hwnd, state);
         layout::relayout(
             hwnd,
             state.left_pane.hwnd_edit,
@@ -237,6 +342,41 @@ fn on_size(hwnd: HWND) {
     unsafe {
         InvalidateRect(hwnd, std::ptr::null(), 1);
     }
+}
+
+fn on_drop_files(hwnd_main: HWND, h_drop: HANDLE) {
+    if h_drop == 0 {
+        return;
+    }
+    let mut pt = POINT::default();
+    let has_pt = unsafe { DragQueryPoint(h_drop, &raw mut pt) != 0 };
+    let paths = unsafe { query_hdrop_paths(h_drop) };
+    unsafe {
+        DragFinish(h_drop);
+    }
+    if paths.is_empty() {
+        return;
+    }
+
+    if has_pt {
+        let mut client_rc = RECT::default();
+        unsafe {
+            GetClientRect(hwnd_main, &raw mut client_rc);
+        }
+        let mid_x = (client_rc.left + client_rc.right) / 2;
+        let target_side = if pt.x >= mid_x {
+            PaneSide::Right
+        } else {
+            PaneSide::Left
+        };
+        with_state_mut(|state| {
+            if state.active_side != target_side {
+                state.switch_to_side(target_side);
+            }
+        });
+    }
+
+    actions::action_accept_dropped_files(paths);
 }
 
 fn on_dpi_changed(hwnd: HWND, lparam: LPARAM) {
@@ -294,12 +434,7 @@ fn on_notify(_hwnd: HWND, lparam: LPARAM) -> LRESULT {
         NM_SETFOCUS => {
             // ペインがフォーカスを得たとき、アクティブペインを同期
             with_state_mut(|state| {
-                if state.active_side != side {
-                    state.active_side = side;
-                    state.status_notice = None;
-                    state.update_title_and_status();
-                    state.invalidate_panes();
-                }
+                state.set_active_side_without_list_focus(side);
             });
             0
         }
@@ -344,12 +479,7 @@ fn on_notify(_hwnd: HWND, lparam: LPARAM) -> LRESULT {
 #[derive(Clone, Copy)]
 struct CustomDrawPalette {
     is_active: bool,
-    window_bg: COLORREF,
-    window_fg: COLORREF,
-    highlight_bg: COLORREF,
-    highlight_fg: COLORREF,
-    btn_face: COLORREF,
-    inactive_bg: COLORREF,
+    colors: PaneThemeColors,
 }
 
 thread_local! {
@@ -366,26 +496,10 @@ fn handle_custom_draw(side: PaneSide, lparam: LPARAM) -> LRESULT {
                 CUSTOM_DRAW_PALETTE.with(|c| c.set(None));
                 return CDRF_DODEFAULT;
             }
-            let is_active = with_state(|state| state.active_side == side).unwrap_or(false);
-            let (window_bg, window_fg, highlight_bg, highlight_fg, btn_face) = unsafe {
-                (
-                    GetSysColor(COLOR_WINDOW),
-                    GetSysColor(COLOR_WINDOWTEXT),
-                    GetSysColor(COLOR_HIGHLIGHT),
-                    GetSysColor(COLOR_HIGHLIGHTTEXT),
-                    GetSysColor(COLOR_BTNFACE),
-                )
-            };
+            let is_active = ui_render_snapshot().active_side == side;
+            let colors = current_pane_theme_colors();
             CUSTOM_DRAW_PALETTE.with(|c| {
-                c.set(Some(CustomDrawPalette {
-                    is_active,
-                    window_bg,
-                    window_fg,
-                    highlight_bg,
-                    highlight_fg,
-                    btn_face,
-                    inactive_bg: blend_colorref(window_bg, btn_face, 30),
-                }));
+                c.set(Some(CustomDrawPalette { is_active, colors }));
             });
             CDRF_NOTIFYITEMDRAW
         }
@@ -394,21 +508,14 @@ fn handle_custom_draw(side: PaneSide, lparam: LPARAM) -> LRESULT {
                 return CDRF_DODEFAULT;
             };
             let is_selected = (lvcd.nmcd.uItemState & CDIS_SELECTED) != 0;
-            if is_selected {
-                if pal.is_active {
-                    lvcd.clrTextBk = pal.highlight_bg;
-                    lvcd.clrText = pal.highlight_fg;
-                } else {
-                    lvcd.clrTextBk = pal.btn_face;
-                    lvcd.clrText = pal.window_fg;
-                }
-            } else if pal.is_active {
-                lvcd.clrTextBk = pal.window_bg;
-                lvcd.clrText = pal.window_fg;
-            } else {
-                lvcd.clrTextBk = pal.inactive_bg;
-                lvcd.clrText = pal.window_fg;
-            }
+            let (bg, fg) = match (pal.is_active, is_selected) {
+                (true, true) => (pal.colors.active_sel_bg, pal.colors.active_sel_fg),
+                (true, false) => (pal.colors.active_bg, pal.colors.active_fg),
+                (false, true) => (pal.colors.inactive_sel_bg, pal.colors.inactive_sel_fg),
+                (false, false) => (pal.colors.inactive_bg, pal.colors.inactive_fg),
+            };
+            lvcd.clrTextBk = bg;
+            lvcd.clrText = fg;
             CDRF_NEWFONT
         }
         _ => CDRF_DODEFAULT,
@@ -424,7 +531,7 @@ pub(crate) fn handle_item_activated(side: PaneSide) {
     }
 
     let outcome = with_state_mut(|state| {
-        state.active_side = side;
+        state.set_active_side_without_list_focus(side);
         state.status_notice = None;
         let mut res = ActivatedOutcome::None;
 
@@ -487,7 +594,7 @@ fn handle_listview_keydown(side: PaneSide, vkey: usize) {
     if vkey == VK_BACK {
         // BackSpace: 親フォルダへ戻る
         with_state_mut(|state| {
-            state.active_side = side;
+            state.set_active_side_without_list_focus(side);
         });
         actions::action_go_parent();
     }
@@ -544,11 +651,7 @@ fn on_context_menu(hwnd_main: HWND, hwnd_target: HWND, lparam: LPARAM) -> bool {
             None
         }?;
 
-        if state.active_side != side {
-            state.active_side = side;
-            state.update_title_and_status();
-            state.invalidate_panes();
-        }
+        state.set_active_side_without_list_focus(side);
         let pane = state.active_pane();
         let sel_idx = if pane.entries.is_empty() {
             -1

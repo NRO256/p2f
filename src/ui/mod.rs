@@ -54,6 +54,11 @@ pub fn run_app() -> Result<(), String> {
     });
 
     let title = to_pcwstr("P2F - 2-Pane Filer");
+    let (win_w, win_h, win_max) = (
+        config.window_width,
+        config.window_height,
+        config.window_maximized,
+    );
     let hwnd_main = unsafe {
         CreateWindowExW(
             WS_EX_CLIENTEDGE,
@@ -62,8 +67,8 @@ pub fn run_app() -> Result<(), String> {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1000,
-            650,
+            win_w,
+            win_h,
             0,
             0,
             hinst,
@@ -75,8 +80,9 @@ pub fn run_app() -> Result<(), String> {
         return Err("メインウィンドウの作成に失敗しました".to_string());
     }
 
+    let show_cmd = if win_max { SW_MAXIMIZE } else { SW_SHOW };
     unsafe {
-        ShowWindow(hwnd_main, SW_SHOW);
+        ShowWindow(hwnd_main, show_cmd);
         UpdateWindow(hwnd_main);
     }
 
@@ -137,6 +143,14 @@ fn handle_pre_translate_key(msg: &MSG) -> bool {
     }
     if is_alt && !is_ctrl && !is_shift && vkey == VK_UP {
         actions::action_go_parent();
+        return true;
+    }
+    if is_alt && !is_ctrl && !is_shift && vkey == VK_LEFT {
+        actions::action_go_back();
+        return true;
+    }
+    if is_alt && !is_ctrl && !is_shift && vkey == VK_RIGHT {
+        actions::action_go_forward();
         return true;
     }
     if !is_alt && !is_ctrl && vkey == VK_TAB {
@@ -227,6 +241,7 @@ fn handle_listview_shortcut(vkey: usize, is_ctrl: bool, is_alt: bool, is_shift: 
     }
 
     match vkey {
+        VK_SPACE if !is_ctrl && !is_alt && !is_shift => actions::action_toggle_mark_item(),
         VK_F2 if !is_ctrl && !is_alt && !is_shift => actions::action_rename(),
         VK_F5 if !is_alt && !is_ctrl && !is_shift => actions::action_transfer_to_opposite(false),
         VK_F6 if !is_alt && !is_ctrl && !is_shift => actions::action_transfer_to_opposite(true),

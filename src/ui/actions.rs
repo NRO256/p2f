@@ -1148,6 +1148,23 @@ fn execute_archive_to_archive_transfer(
     })
 }
 
+fn guard_local_to_archive_add(
+    items: &[(PathBuf, String)],
+    dst_loc: &fs::ArchiveLocation,
+    err_title: &str,
+) -> bool {
+    for (src_path, _) in items {
+        if fs::is_archive_self_or_ancestor(src_path, &dst_loc.archive_path) {
+            show_error_dialog(
+                err_title,
+                "書庫ファイル自身またはそれを含むフォルダを書庫内へ追加することはできません。",
+            );
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn action_transfer_to_opposite(is_move: bool) {
     let op_info = with_state(|state| {
         let active = state.active_pane();
@@ -1210,22 +1227,19 @@ pub(crate) fn action_transfer_to_opposite(is_move: bool) {
                 }
             }
         }
-        (None, Some(da)) => {
-            for (src_path, _, _) in &items_with_dir {
-                if fs::is_archive_self_or_ancestor(src_path, &da.archive_path) {
-                    show_error_dialog(
-                        &format!("{op_label}不可"),
-                        "書庫ファイル自身またはそれを含むフォルダを書庫内へ追加することはできません。",
-                    );
-                    return;
-                }
-            }
-        }
+        (None, Some(_)) => {}
         (Some(_), None) => {}
     }
 
     let items: Vec<(PathBuf, String)> =
         items_with_dir.into_iter().map(|(p, n, _)| (p, n)).collect();
+
+    if let Some(ref da) = dst_arc
+        && src_arc.is_none()
+        && !guard_local_to_archive_add(&items, da, &format!("{op_label}不可"))
+    {
+        return;
+    }
 
     let report = match (src_arc, dst_arc) {
         (None, None) => execute_transfer_batch(hwnd_main, &items, &dst_dir, is_move),
@@ -1390,6 +1404,16 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
     }
 }
 
+fn collect_transfer_items(src_paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
+    src_paths
+        .iter()
+        .filter_map(|p| {
+            p.file_name()
+                .map(|n| (p.clone(), n.to_string_lossy().into_owned()))
+        })
+        .collect()
+}
+
 pub(crate) fn action_select_all() {
     with_state(|state| {
         state.active_pane().select_all();
@@ -1420,13 +1444,7 @@ pub(crate) fn action_paste() {
         },
     };
 
-    let items: Vec<(PathBuf, String)> = src_paths
-        .iter()
-        .filter_map(|p| {
-            p.file_name()
-                .map(|n| (p.clone(), n.to_string_lossy().into_owned()))
-        })
-        .collect();
+    let items = collect_transfer_items(&src_paths);
     if items.is_empty() {
         return;
     }
@@ -1452,14 +1470,8 @@ pub(crate) fn action_paste() {
     };
 
     let report = if let Some(dst_loc) = fs::parse_archive_location(&dst_dir) {
-        for (src_path, _) in &items {
-            if fs::is_archive_self_or_ancestor(src_path, &dst_loc.archive_path) {
-                show_error_dialog(
-                    "貼り付けエラー",
-                    "書庫ファイル自身またはそれを含むフォルダを書庫内へ追加することはできません。",
-                );
-                return;
-            }
+        if !guard_local_to_archive_add(&items, &dst_loc, "貼り付けエラー") {
+            return;
         }
         let local_move = is_cut && matching_archive_cut.is_none();
         execute_local_to_archive_transfer(hwnd_main, &items, &dst_loc, local_move)
@@ -1553,6 +1565,67 @@ fn refresh_both_if_same(target_select_name: Option<&str>) {
     });
 }
 
+pub(crate) fn action_accept_dropped_files(src_paths: Vec<PathBuf>) {
+    let target_info =
+        with_state(|state| (state.hwnd_main, state.active_pane().current_path.clone()));
+    let Some((hwnd_main, dst_dir)) = target_info else {
+        return;
+    };
+
+    let items = collect_transfer_items(&src_paths);
+    if items.is_empty() {
+        return;
+    }
+
+    let report = if let Some(dst_loc) = fs::parse_archive_location(&dst_dir) {
+        if !guard_local_to_archive_add(&items, &dst_loc, "ドロップエラー") {
+            return;
+        }
+        execute_local_to_archive_transfer(hwnd_main, &items, &dst_loc, false)
+    } else {
+        for (src_path, _) in &items {
+            if src_path
+                .parent()
+                .is_some_and(|p| fs::paths_equal_ignore_case(p, &dst_dir))
+            {
+                show_error_dialog("ドロップ不可", "同一フォルダへのコピーはできません。");
+                return;
+            }
+        }
+        execute_transfer_batch(hwnd_main, &items, &dst_dir, false)
+    };
+
+    if report.total_completed > 0 {
+        refresh_both_if_same(report.last_completed_name.as_deref());
+    }
+
+    if let Some(err) = report.first_error {
+        show_error_dialog("ドロップエラー", &err);
+    } else if report.cancelled {
+        with_state_mut(|state| {
+            state.set_status_notice(format!(
+                "ドロップによるコピーをキャンセルしました（完了: {} 件）",
+                report.total_completed
+            ));
+        });
+    } else if report.total_completed > 0 {
+        beep();
+        with_state_mut(|state| {
+            state.set_status_notice(format!(
+                "ドロップ完了: {} 件をコピーしました",
+                report.total_completed
+            ));
+        });
+    } else if report.total_skipped > 0 {
+        with_state_mut(|state| {
+            state.set_status_notice(format!(
+                "ドロップコピーをスキップしました（{} 件）",
+                report.total_skipped
+            ));
+        });
+    }
+}
+
 pub(crate) fn action_go_parent() {
     let err_msg = with_state_mut(|state| {
         state.status_notice = None;
@@ -1564,6 +1637,38 @@ pub(crate) fn action_go_parent() {
     if let Some(e) = err_msg {
         show_error_dialog("フォルダ移動エラー", &e);
     }
+}
+
+pub(crate) fn action_go_back() {
+    let outcome = with_state_mut(|state| {
+        state.status_notice = None;
+        let res = state.active_pane_mut().go_back();
+        state.update_title_and_status();
+        res
+    });
+    if let Some(Err(e)) = outcome {
+        show_error_dialog("履歴移動エラー", &e);
+    }
+}
+
+pub(crate) fn action_go_forward() {
+    let outcome = with_state_mut(|state| {
+        state.status_notice = None;
+        let res = state.active_pane_mut().go_forward();
+        state.update_title_and_status();
+        res
+    });
+    if let Some(Err(e)) = outcome {
+        show_error_dialog("履歴移動エラー", &e);
+    }
+}
+
+pub(crate) fn action_toggle_mark_item() {
+    with_state_mut(|state| {
+        state.status_notice = None;
+        state.active_pane_mut().toggle_select_and_advance();
+        state.update_status();
+    });
 }
 
 pub(crate) fn action_refresh() {
@@ -2076,10 +2181,7 @@ pub(crate) fn action_click_column_sort(side: PaneSide, col_idx: i32) {
         _ => return,
     };
     with_state_mut(|state| {
-        if state.active_side != side {
-            state.active_side = side;
-            state.invalidate_panes();
-        }
+        state.set_active_side_without_list_focus(side);
     });
     action_set_sort(key);
 }
@@ -2408,17 +2510,19 @@ pub(crate) fn action_show_shortcuts() {
 【移動・フォーカス】
   Enter / ダブルクリック : フォルダ・書庫(ZIP/7z/TAR)を開く / ファイルを実行
   BackSpace / Alt+↑ : 親フォルダへ戻る
+  Alt+← / Alt+→ : フォルダ移動履歴を戻る / 進む
   Tab : 左右ペインの切り替え
   Alt+1 / Alt+2 : 左ペイン / 右ペインへ移動
   Ctrl+L : アドレス欄へ移動（Escで一覧に戻る）
   Ctrl+= : 反対ペインを現在のフォルダに同期
   Ctrl+U : 左右ペインのフォルダを入れ替え
-  Ctrl+F : フォルダ内検索・絞り込み（Escで解除）
+  Ctrl+F : フォルダ内検索・絞り込み（複数語AND / *・?ワイルドカード対応、Escで解除）
   Ctrl+D : 現在のフォルダをブックマーク登録
   Ctrl+1〜Ctrl+9 : 登録済みブックマークへ移動
-  Alt+D : ドライブメニューを開く（ドライブ文字キーで即移動）
+  Alt+D : ドライブメニューを開く（空き容量表示・ドライブ文字キーで即移動）
 
 【ファイル操作】
+  Space : 選択状態を切り替えて次の行へ移動（連続マーク）
   F2 : 名前の変更
   F5 : 反対ペインへコピー
   F6 : 反対ペインへ移動
@@ -2426,7 +2530,7 @@ pub(crate) fn action_show_shortcuts() {
   Shift+F7 / Ctrl+Alt+N : 新規ファイル作成
   Delete : ごみ箱へ移動
   Shift+Delete : 完全に削除
-  Ctrl+C / Ctrl+X / Ctrl+V : コピー / 切り取り / 貼り付け（Explorer連携対応）
+  Ctrl+C / Ctrl+X / Ctrl+V : コピー / 切り取り / 貼り付け（Explorer連携・D&D受入対応）
   Ctrl+Shift+C : 選択項目のフルパスをコピー
   Ctrl+I : 選択項目の詳細・合計サイズを確認
   Ctrl+A : すべて選択
