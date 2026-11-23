@@ -1,3 +1,4 @@
+pub(crate) mod a11y;
 pub(crate) mod actions;
 pub(crate) mod controls;
 pub(crate) mod dialogs;

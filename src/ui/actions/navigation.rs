@@ -331,33 +331,39 @@ fn sort_key_label_ja(key: SortKey) -> &'static str {
     }
 }
 
-fn apply_and_save_sort(state: &mut AppState) {
-    state.apply_view_settings_to_panes(true);
+fn apply_and_save_active_pane_sort(state: &mut AppState) {
+    state.active_pane_mut().rebuild_visible_entries();
     state.to_config().save();
-    let dir = if state.sort_asc { "昇順" } else { "降順" };
+    let (sort_key, sort_asc) = {
+        let pane = state.active_pane();
+        (pane.sort_key, pane.sort_asc)
+    };
+    let dir = if sort_asc { "昇順" } else { "降順" };
     state.update_title_and_status();
     state.set_status_notice(format!(
-        "並び替え: {} ({dir})",
-        sort_key_label_ja(state.sort_key)
+        "{}の並び替え: {} ({dir})",
+        state.active_side.name_ja(),
+        sort_key_label_ja(sort_key)
     ));
 }
 
 pub(crate) fn action_set_sort(key: SortKey) {
     with_state_mut(|state| {
-        if state.sort_key == key {
-            state.sort_asc = !state.sort_asc;
+        let pane = state.active_pane_mut();
+        if pane.sort_key == key {
+            pane.sort_asc = !pane.sort_asc;
         } else {
-            state.sort_key = key;
-            state.sort_asc = true;
+            pane.sort_key = key;
+            pane.sort_asc = true;
         }
-        apply_and_save_sort(state);
+        apply_and_save_active_pane_sort(state);
     });
 }
 
 pub(crate) fn action_set_sort_asc(asc: bool) {
     with_state_mut(|state| {
-        state.sort_asc = asc;
-        apply_and_save_sort(state);
+        state.active_pane_mut().sort_asc = asc;
+        apply_and_save_active_pane_sort(state);
     });
 }
 
@@ -378,7 +384,7 @@ pub(crate) fn action_click_column_sort(side: PaneSide, col_idx: i32) {
 pub(crate) fn action_toggle_show_hidden() {
     with_state_mut(|state| {
         state.show_hidden = !state.show_hidden;
-        state.apply_view_settings_to_panes(true);
+        state.apply_show_hidden_to_panes(true);
         state.to_config().save();
         let msg = if state.show_hidden {
             "隠しファイルを表示します"

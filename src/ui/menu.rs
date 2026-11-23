@@ -66,6 +66,7 @@ pub(crate) const IDM_TOOL_POWERSHELL: usize = 2901;
 pub(crate) const IDM_TOOL_CMD: usize = 2902;
 pub(crate) const IDM_TOOL_ZIP_COMPRESS: usize = 2903;
 pub(crate) const IDM_TOOL_ZIP_EXTRACT: usize = 2904;
+pub(crate) const IDM_TOOL_CONFIRM_TRANSFER: usize = 2905;
 
 pub(crate) const IDM_POWER_SLEEP: usize = 2501;
 pub(crate) const IDM_POWER_HIBERNATE: usize = 2502;
@@ -296,6 +297,11 @@ const TOOL_MENU_ITEMS: &[MenuItemDef] = &[
     MenuItemDef {
         id: IDM_TOOL_ZIP_EXTRACT,
         label: "書庫ファイルを展開(&U)...",
+    },
+    MenuItemDef { id: 0, label: "" },
+    MenuItemDef {
+        id: IDM_TOOL_CONFIRM_TRANSFER,
+        label: "反対ペインへのコピー・移動前に確認(&F)",
     },
 ];
 
@@ -636,8 +642,9 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
             can_go_forward,
             is_filtered,
             state.show_hidden,
-            state.sort_key,
-            state.sort_asc,
+            active.sort_key,
+            active.sort_asc,
+            state.confirm_transfer,
         )
     });
 
@@ -656,6 +663,7 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
         show_hidden,
         sort_key,
         sort_asc,
+        confirm_transfer,
     )) = summary
     else {
         return;
@@ -708,6 +716,7 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
     set_checked(IDM_VIEW_SORT_EXT, sort_key == SortKey::Extension);
     set_checked(IDM_VIEW_SORT_ASC, sort_asc);
     set_checked(IDM_VIEW_SORT_DESC, !sort_asc);
+    set_checked(IDM_TOOL_CONFIRM_TRANSFER, confirm_transfer);
 }
 
 pub(crate) fn show_context_menu(hwnd_main: HWND, side: PaneSide, x: i32, y: i32) {
@@ -894,6 +903,7 @@ pub(crate) fn handle_menu_command(hwnd_main: HWND, cmd_id: usize) {
         IDM_TOOL_CMD => actions::action_open_cmd(),
         IDM_TOOL_ZIP_COMPRESS => actions::action_zip_compress(),
         IDM_TOOL_ZIP_EXTRACT => actions::action_zip_extract(),
+        IDM_TOOL_CONFIRM_TRANSFER => actions::action_toggle_confirm_transfer(),
         IDM_POWER_SLEEP => actions::action_power_suspend(false),
         IDM_POWER_HIBERNATE => actions::action_power_suspend(true),
         IDM_POWER_LOCK => actions::action_power_lock(),

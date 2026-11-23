@@ -5,7 +5,6 @@ use super::ffi::*;
 use super::helpers::{set_window_text, to_pcwstr};
 use super::pane::{Pane, PaneSide};
 use crate::config::{AppConfig, Bookmark};
-use crate::fs::SortKey;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct UiRenderSnapshot {
@@ -104,8 +103,7 @@ pub(crate) struct AppState {
     pub status_notice: Option<String>,
     pub bookmarks: Vec<Bookmark>,
     pub show_hidden: bool,
-    pub sort_key: SortKey,
-    pub sort_asc: bool,
+    pub confirm_transfer: bool,
     pub window_width: i32,
     pub window_height: i32,
     pub window_maximized: bool,
@@ -113,6 +111,14 @@ pub(crate) struct AppState {
 
 impl AppState {
     pub(crate) fn from_config(hwnd_main: HWND, config: &AppConfig) -> Self {
+        let mut left_pane = Pane::new(config.left_path.clone());
+        left_pane.sort_key = config.left_sort_key;
+        left_pane.sort_asc = config.left_sort_asc;
+
+        let mut right_pane = Pane::new(config.right_path.clone());
+        right_pane.sort_key = config.right_sort_key;
+        right_pane.sort_asc = config.right_sort_asc;
+
         let mut state = Self {
             hwnd_main,
             hfont: 0,
@@ -120,8 +126,8 @@ impl AppState {
             hbr_inactive_edit: 0,
             h_drive_menu: 0,
             h_bookmark_menu: 0,
-            left_pane: Pane::new(config.left_path.clone()),
-            right_pane: Pane::new(config.right_path.clone()),
+            left_pane,
+            right_pane,
             active_side: PaneSide::Left,
             hwnd_status: 0,
             last_focus: 0,
@@ -131,13 +137,12 @@ impl AppState {
             status_notice: None,
             bookmarks: config.bookmarks.clone(),
             show_hidden: config.show_hidden,
-            sort_key: config.sort_key,
-            sort_asc: config.sort_asc,
+            confirm_transfer: config.confirm_transfer,
             window_width: config.window_width,
             window_height: config.window_height,
             window_maximized: config.window_maximized,
         };
-        state.apply_view_settings_to_panes(false);
+        state.apply_show_hidden_to_panes(false);
         state
     }
 
@@ -147,19 +152,20 @@ impl AppState {
             right_path: self.right_pane.current_path.clone(),
             bookmarks: self.bookmarks.clone(),
             show_hidden: self.show_hidden,
-            sort_key: self.sort_key,
-            sort_asc: self.sort_asc,
+            left_sort_key: self.left_pane.sort_key,
+            left_sort_asc: self.left_pane.sort_asc,
+            right_sort_key: self.right_pane.sort_key,
+            right_sort_asc: self.right_pane.sort_asc,
+            confirm_transfer: self.confirm_transfer,
             window_width: self.window_width,
             window_height: self.window_height,
             window_maximized: self.window_maximized,
         }
     }
 
-    pub(crate) fn apply_view_settings_to_panes(&mut self, rebuild: bool) {
+    pub(crate) fn apply_show_hidden_to_panes(&mut self, rebuild: bool) {
         for pane in [&mut self.left_pane, &mut self.right_pane] {
             pane.show_hidden = self.show_hidden;
-            pane.sort_key = self.sort_key;
-            pane.sort_asc = self.sort_asc;
             if rebuild {
                 pane.rebuild_visible_entries();
             }
@@ -167,8 +173,10 @@ impl AppState {
     }
 
     pub(crate) fn set_status_notice(&mut self, notice: impl Into<String>) {
-        self.status_notice = Some(notice.into());
+        let msg = notice.into();
+        self.status_notice = Some(msg.clone());
         self.update_status();
+        super::a11y::notify_screen_reader(self.hwnd_main, &msg);
     }
 
     pub(crate) fn pane(&self, side: PaneSide) -> &Pane {
@@ -452,5 +460,37 @@ mod tests {
         APP_STATE.with(|cell| {
             *cell.borrow_mut() = None;
         });
+    }
+
+    #[test]
+    fn test_independent_pane_sort_and_show_hidden_preserves_sort() {
+        let cfg = AppConfig {
+            left_sort_key: crate::fs::SortKey::Name,
+            left_sort_asc: true,
+            right_sort_key: crate::fs::SortKey::Modified,
+            right_sort_asc: false,
+            confirm_transfer: false,
+            ..AppConfig::default()
+        };
+
+        let mut state = AppState::from_config(0, &cfg);
+        assert_eq!(state.left_pane.sort_key, crate::fs::SortKey::Name);
+        assert!(state.left_pane.sort_asc);
+        assert_eq!(state.right_pane.sort_key, crate::fs::SortKey::Modified);
+        assert!(!state.right_pane.sort_asc);
+        assert!(!state.confirm_transfer);
+
+        state.show_hidden = false;
+        state.apply_show_hidden_to_panes(false);
+        state.left_pane.sort_key = crate::fs::SortKey::Size;
+        state.left_pane.sort_asc = false;
+
+        let out = state.to_config();
+        assert!(!out.show_hidden);
+        assert_eq!(out.left_sort_key, crate::fs::SortKey::Size);
+        assert!(!out.left_sort_asc);
+        assert_eq!(out.right_sort_key, crate::fs::SortKey::Modified);
+        assert!(!out.right_sort_asc);
+        assert!(!out.confirm_transfer);
     }
 }

@@ -32,8 +32,11 @@ pub struct AppConfig {
     pub right_path: PathBuf,
     pub bookmarks: Vec<Bookmark>,
     pub show_hidden: bool,
-    pub sort_key: SortKey,
-    pub sort_asc: bool,
+    pub left_sort_key: SortKey,
+    pub left_sort_asc: bool,
+    pub right_sort_key: SortKey,
+    pub right_sort_asc: bool,
+    pub confirm_transfer: bool,
     pub window_width: i32,
     pub window_height: i32,
     pub window_maximized: bool,
@@ -47,8 +50,11 @@ impl Default for AppConfig {
             right_path: default_dir,
             bookmarks: Vec::new(),
             show_hidden: true,
-            sort_key: SortKey::Name,
-            sort_asc: true,
+            left_sort_key: SortKey::Name,
+            left_sort_asc: true,
+            right_sort_key: SortKey::Name,
+            right_sort_asc: true,
+            confirm_transfer: true,
             window_width: DEFAULT_WINDOW_WIDTH,
             window_height: DEFAULT_WINDOW_HEIGHT,
             window_maximized: false,
@@ -119,6 +125,12 @@ impl AppConfig {
 
     pub fn parse_from_str(content: &str, verify_panes_exist: bool) -> Self {
         let mut config = Self::default();
+        let mut legacy_sort_key: Option<SortKey> = None;
+        let mut legacy_sort_asc: Option<bool> = None;
+        let mut left_sort_key: Option<SortKey> = None;
+        let mut left_sort_asc: Option<bool> = None;
+        let mut right_sort_key: Option<SortKey> = None;
+        let mut right_sort_asc: Option<bool> = None;
 
         for line in content.lines() {
             let trimmed = line.trim();
@@ -148,10 +160,25 @@ impl AppConfig {
                     config.show_hidden = parse_bool(v, config.show_hidden);
                 }
                 "sort_key" => {
-                    config.sort_key = parse_sort_key(v);
+                    legacy_sort_key = Some(parse_sort_key(v));
                 }
                 "sort_asc" => {
-                    config.sort_asc = parse_bool(v, config.sort_asc);
+                    legacy_sort_asc = Some(parse_bool(v, true));
+                }
+                "left_sort_key" => {
+                    left_sort_key = Some(parse_sort_key(v));
+                }
+                "left_sort_asc" => {
+                    left_sort_asc = Some(parse_bool(v, true));
+                }
+                "right_sort_key" => {
+                    right_sort_key = Some(parse_sort_key(v));
+                }
+                "right_sort_asc" => {
+                    right_sort_asc = Some(parse_bool(v, true));
+                }
+                "confirm_transfer" => {
+                    config.confirm_transfer = parse_bool(v, config.confirm_transfer);
                 }
                 "window_width" => {
                     if let Ok(w) = v.parse::<i32>()
@@ -193,6 +220,19 @@ impl AppConfig {
             }
         }
 
+        if let Some(k) = left_sort_key.or(legacy_sort_key) {
+            config.left_sort_key = k;
+        }
+        if let Some(a) = left_sort_asc.or(legacy_sort_asc) {
+            config.left_sort_asc = a;
+        }
+        if let Some(k) = right_sort_key.or(legacy_sort_key) {
+            config.right_sort_key = k;
+        }
+        if let Some(a) = right_sort_asc.or(legacy_sort_asc) {
+            config.right_sort_asc = a;
+        }
+
         config
     }
 
@@ -212,8 +252,15 @@ impl AppConfig {
         let _ = writeln!(out, "left_path={}", self.left_path.to_string_lossy());
         let _ = writeln!(out, "right_path={}", self.right_path.to_string_lossy());
         let _ = writeln!(out, "show_hidden={}", self.show_hidden);
-        let _ = writeln!(out, "sort_key={}", sort_key_to_str(self.sort_key));
-        let _ = writeln!(out, "sort_asc={}", self.sort_asc);
+        let _ = writeln!(out, "left_sort_key={}", sort_key_to_str(self.left_sort_key));
+        let _ = writeln!(out, "left_sort_asc={}", self.left_sort_asc);
+        let _ = writeln!(
+            out,
+            "right_sort_key={}",
+            sort_key_to_str(self.right_sort_key)
+        );
+        let _ = writeln!(out, "right_sort_asc={}", self.right_sort_asc);
+        let _ = writeln!(out, "confirm_transfer={}", self.confirm_transfer);
         let _ = writeln!(out, "window_width={}", self.window_width);
         let _ = writeln!(out, "window_height={}", self.window_height);
         let _ = writeln!(out, "window_maximized={}", self.window_maximized);
@@ -285,8 +332,11 @@ mod tests {
         assert_eq!(cfg.left_path, PathBuf::from("C:\\Work"));
         assert_eq!(cfg.right_path, PathBuf::from("D:\\Data"));
         assert!(cfg.show_hidden);
-        assert_eq!(cfg.sort_key, SortKey::Name);
-        assert!(cfg.sort_asc);
+        assert_eq!(cfg.left_sort_key, SortKey::Name);
+        assert!(cfg.left_sort_asc);
+        assert_eq!(cfg.right_sort_key, SortKey::Name);
+        assert!(cfg.right_sort_asc);
+        assert!(cfg.confirm_transfer);
         assert_eq!(cfg.window_width, DEFAULT_WINDOW_WIDTH);
         assert_eq!(cfg.window_height, DEFAULT_WINDOW_HEIGHT);
         assert!(!cfg.window_maximized);
@@ -300,8 +350,11 @@ mod tests {
             right_path: PathBuf::from("D:\\B"),
             bookmarks: Vec::new(),
             show_hidden: false,
-            sort_key: SortKey::Modified,
-            sort_asc: false,
+            left_sort_key: SortKey::Modified,
+            left_sort_asc: false,
+            right_sort_key: SortKey::Size,
+            right_sort_asc: true,
+            confirm_transfer: false,
             window_width: 1280,
             window_height: 800,
             window_maximized: true,
@@ -320,8 +373,11 @@ mod tests {
         let serialized = cfg.serialize();
         let parsed = AppConfig::parse_from_str(&serialized, false);
         assert!(!parsed.show_hidden);
-        assert_eq!(parsed.sort_key, SortKey::Modified);
-        assert!(!parsed.sort_asc);
+        assert_eq!(parsed.left_sort_key, SortKey::Modified);
+        assert!(!parsed.left_sort_asc);
+        assert_eq!(parsed.right_sort_key, SortKey::Size);
+        assert!(parsed.right_sort_asc);
+        assert!(!parsed.confirm_transfer);
         assert_eq!(parsed.window_width, 1280);
         assert_eq!(parsed.window_height, 800);
         assert!(parsed.window_maximized);
@@ -369,8 +425,11 @@ window_maximized=yes
         cfg.save_to_path(&cfg_path).unwrap();
 
         cfg.show_hidden = false;
-        cfg.sort_key = SortKey::Size;
-        cfg.sort_asc = false;
+        cfg.left_sort_key = SortKey::Size;
+        cfg.left_sort_asc = false;
+        cfg.right_sort_key = SortKey::Extension;
+        cfg.right_sort_asc = true;
+        cfg.confirm_transfer = false;
         cfg.window_maximized = true;
         upsert_bookmark(
             &mut cfg.bookmarks,
@@ -382,8 +441,11 @@ window_maximized=yes
         let loaded_str = fs::read_to_string(&cfg_path).unwrap();
         let parsed = AppConfig::parse_from_str(&loaded_str, false);
         assert!(!parsed.show_hidden);
-        assert_eq!(parsed.sort_key, SortKey::Size);
-        assert!(!parsed.sort_asc);
+        assert_eq!(parsed.left_sort_key, SortKey::Size);
+        assert!(!parsed.left_sort_asc);
+        assert_eq!(parsed.right_sort_key, SortKey::Extension);
+        assert!(parsed.right_sort_asc);
+        assert!(!parsed.confirm_transfer);
         assert!(parsed.window_maximized);
         assert_eq!(parsed.bookmarks.len(), 1);
         assert_eq!(parsed.bookmarks[0].name, "作業");
@@ -396,5 +458,23 @@ window_maximized=yes
         assert!(leftovers.is_empty());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_config_legacy_sort_fallback_and_independent_pane_sort() {
+        let legacy = "sort_key=modified\nsort_asc=false\n";
+        let cfg = AppConfig::parse_from_str(legacy, false);
+        assert_eq!(cfg.left_sort_key, SortKey::Modified);
+        assert!(!cfg.left_sort_asc);
+        assert_eq!(cfg.right_sort_key, SortKey::Modified);
+        assert!(!cfg.right_sort_asc);
+        assert!(cfg.confirm_transfer);
+
+        let mixed = "sort_key=modified\nsort_asc=false\nright_sort_key=size\nright_sort_asc=true\n";
+        let mixed_cfg = AppConfig::parse_from_str(mixed, false);
+        assert_eq!(mixed_cfg.left_sort_key, SortKey::Modified);
+        assert!(!mixed_cfg.left_sort_asc);
+        assert_eq!(mixed_cfg.right_sort_key, SortKey::Size);
+        assert!(mixed_cfg.right_sort_asc);
     }
 }

@@ -35,7 +35,7 @@ pub(crate) use system::{
     action_power_shutdown, action_power_sign_out, action_power_suspend, action_show_about,
     action_show_shortcuts,
 };
-pub(crate) use transfer::action_transfer_to_opposite;
+pub(crate) use transfer::{action_toggle_confirm_transfer, action_transfer_to_opposite};
 
 pub(super) fn selected_single_entry(require_file: bool) -> Option<(HWND, PathBuf, String, bool)> {
     with_state(|state| {

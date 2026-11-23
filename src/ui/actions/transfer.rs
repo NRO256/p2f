@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use super::super::dialogs::run_with_progress_dialog;
 use super::super::ffi::HWND;
-use super::super::helpers::{beep, show_error_dialog};
+use super::super::helpers::{ask_confirm_default_no_dialog, beep, show_error_dialog};
 use super::super::state::{with_state, with_state_mut};
 use super::ProgressTotals;
 use super::archive_transfer::{
@@ -132,6 +132,44 @@ pub(super) fn guard_local_to_archive_add(
     true
 }
 
+fn build_transfer_confirm_message(
+    items: &[(PathBuf, String, bool)],
+    dst_dir: &Path,
+    is_move: bool,
+) -> String {
+    let op_label = if is_move { "移動" } else { "コピー" };
+    let dst_str = dst_dir.to_string_lossy();
+    if items.len() == 1 {
+        let (_, name, is_dir) = &items[0];
+        let item_type = if *is_dir {
+            "フォルダ"
+        } else {
+            "ファイル"
+        };
+        format!(
+            "{item_type}「{name}」を次のフォルダへ{op_label}しますか？\n\n{op_label}先: {dst_str}"
+        )
+    } else {
+        format!(
+            "選択した {} 件の項目を次のフォルダへ{op_label}しますか？\n\n{op_label}先: {dst_str}",
+            items.len()
+        )
+    }
+}
+
+pub(crate) fn action_toggle_confirm_transfer() {
+    with_state_mut(|state| {
+        state.confirm_transfer = !state.confirm_transfer;
+        state.to_config().save();
+        let msg = if state.confirm_transfer {
+            "反対ペインへのコピー・移動前の確認を有効にしました"
+        } else {
+            "反対ペインへのコピー・移動前の確認を無効にしました"
+        };
+        state.set_status_notice(msg);
+    });
+}
+
 pub(crate) fn action_transfer_to_opposite(is_move: bool) {
     let op_info = with_state(|state| {
         let active = state.active_pane();
@@ -145,12 +183,18 @@ pub(crate) fn action_transfer_to_opposite(is_move: bool) {
                 .collect();
             let src_dir = active.current_path.clone();
             let dst_dir = state.opposite_pane().current_path.clone();
-            Some((state.hwnd_main, items, src_dir, dst_dir))
+            Some((
+                state.hwnd_main,
+                items,
+                src_dir,
+                dst_dir,
+                state.confirm_transfer,
+            ))
         }
     })
     .flatten();
 
-    let Some((hwnd_main, items_with_dir, src_dir, dst_dir)) = op_info else {
+    let Some((hwnd_main, items_with_dir, src_dir, dst_dir, confirm_transfer)) = op_info else {
         return;
     };
 
@@ -198,14 +242,28 @@ pub(crate) fn action_transfer_to_opposite(is_move: bool) {
         (Some(_), None) => {}
     }
 
-    let items: Vec<(PathBuf, String)> =
-        items_with_dir.into_iter().map(|(p, n, _)| (p, n)).collect();
+    let items: Vec<(PathBuf, String)> = items_with_dir
+        .iter()
+        .map(|(p, n, _)| (p.clone(), n.clone()))
+        .collect();
 
     if let Some(ref da) = dst_arc
         && src_arc.is_none()
         && !guard_local_to_archive_add(&items, da, &format!("{op_label}不可"))
     {
         return;
+    }
+
+    if confirm_transfer {
+        let confirm_title = if is_move {
+            "移動の確認"
+        } else {
+            "コピーの確認"
+        };
+        let confirm_msg = build_transfer_confirm_message(&items_with_dir, &dst_dir, is_move);
+        if !ask_confirm_default_no_dialog(hwnd_main, confirm_title, &confirm_msg, is_move) {
+            return;
+        }
     }
 
     let report = match (src_arc, dst_arc) {
@@ -253,5 +311,35 @@ pub(crate) fn action_transfer_to_opposite(is_move: bool) {
                 report.total_skipped
             ));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_transfer_confirm_message;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn test_build_transfer_confirm_message() {
+        let single_file = vec![(PathBuf::from("C:\\Src\\a.txt"), "a.txt".to_string(), false)];
+        let msg_copy = build_transfer_confirm_message(&single_file, Path::new("D:\\Dst"), false);
+        assert!(msg_copy.contains("ファイル「a.txt」"));
+        assert!(msg_copy.contains("コピーしますか？"));
+        assert!(msg_copy.contains("コピー先: D:\\Dst"));
+
+        let single_dir = vec![(PathBuf::from("C:\\Src\\Dir"), "Dir".to_string(), true)];
+        let msg_move_dir = build_transfer_confirm_message(&single_dir, Path::new("D:\\Dst"), true);
+        assert!(msg_move_dir.contains("フォルダ「Dir」"));
+        assert!(msg_move_dir.contains("移動しますか？"));
+        assert!(msg_move_dir.contains("移動先: D:\\Dst"));
+
+        let multi = vec![
+            (PathBuf::from("C:\\Src\\a.txt"), "a.txt".to_string(), false),
+            (PathBuf::from("C:\\Src\\Dir"), "Dir".to_string(), true),
+        ];
+        let msg_multi = build_transfer_confirm_message(&multi, Path::new("D:\\Dst"), true);
+        assert!(msg_multi.contains("選択した 2 件の項目"));
+        assert!(msg_multi.contains("移動しますか？"));
+        assert!(msg_multi.contains("移動先: D:\\Dst"));
     }
 }
