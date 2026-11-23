@@ -128,8 +128,25 @@ P2F（ピー・ツー・エフ）は、Rust言語で開発されたWindows向け
 - 多重起動: 複数ウィンドウの同時起動に対応しています。作業用の一時フォルダは PID 単位で分離され、`config.ini` はアトミック置換による後勝ち保存で破損を防ぎます。
 - 長いパス（260文字超）: Windows の長いパス設定が有効な環境では通常の一覧・開く・コピー・移動・完全削除に対応します。ただしごみ箱移動（`Delete`）および外部書庫ツール（`7z.exe` / `tar.exe`）は各 API・ツール側のパス長制限を受けるため、260文字超の項目を削除する場合は `Shift+Delete`（完全削除）や短いパスへの移動をご利用ください。
 
+## ダウンロードと導入方法
+1. [Releases](https://github.com/NRO256/p2f/releases) から `p2f-v0.8.0-win.zip` をダウンロードします。
+2. 任意のフォルダへ ZIP を展開します（内部に `p2f/` フォルダが含まれます）。
+3. 展開された `p2f/p2f.exe` を実行して起動します（初回起動時に Windows Defender SmartScreen が表示された場合は「詳細情報」→「実行」を選択してください）。
+4. レジストリを使用しない完全ポータブル仕様のため、アンインストール時は展開したフォルダを削除するのみで完了します。
+
 ## 配布ファイル構成
-- p2f.exe: 実行ファイル本体（単体で動作可能）
-- README.txt: 本マニュアル
-- LICENSE: MIT ライセンス表記
-- config.ini: 設定ファイル（初回終了時や設定変更時に自動生成）
+`p2f-v0.8.0-win.zip`（`p2f/` フォルダ包有）には以下のファイルが含まれます。
+- `p2f/p2f.exe`: 実行ファイル本体（CRT 静的リンク・単体で動作可能）
+- `p2f/README.md`: 本マニュアル
+- `p2f/LICENSE`: MIT ライセンス表記
+- `config.ini`: 設定ファイル（初回終了時や設定変更時に `p2f.exe` と同一フォルダへ自動生成）
+
+## ソースからのビルド
+Rust（stable）および Microsoft Visual C++ Build Tools 導入済み環境で、リポジトリ直下にて以下を実行します。
+```powershell
+cargo build --release
+```
+- `.cargo/config.toml` の `-C target-feature=+crt-static` による CRT 静的リンク、および `build.rs` による `app.manifest` 埋め込みが自動適用されます（リポジトリ直下をカレントディレクトリとして実行してください）。
+
+## ライセンス
+[MIT License](./LICENSE)（Copyright (c) 2026 NRO / Antigravity）
