@@ -1,0 +1,349 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::super::dialogs::run_with_progress_dialog;
+use super::super::helpers::*;
+use super::super::state::{with_state, with_state_mut};
+use super::archive_transfer::{execute_local_to_archive_transfer, run_archive_extract_step};
+use super::refresh_both_if_same;
+use super::transfer::{execute_transfer_batch, guard_local_to_archive_add};
+use crate::fs;
+
+pub(crate) fn action_clipboard_copy(is_cut: bool) {
+    let copy_req = with_state(|state| {
+        let pane = state.active_pane();
+        let entries = pane.get_actionable_selected_entries();
+        if entries.is_empty() {
+            None
+        } else {
+            let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+            let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+            Some((state.hwnd_main, pane.archive_location(), paths, names))
+        }
+    })
+    .flatten();
+
+    let Some((hwnd_main, archive_loc, paths, names)) = copy_req else {
+        return;
+    };
+
+    if let Some(loc) = archive_loc {
+        static CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir =
+            std::env::temp_dir().join(format!("p2f_clip_{}_{}", std::process::id(), seq));
+        let inner_paths: Vec<String> = names.iter().map(|n| loc.join_inner(n)).collect();
+        let arc_path = loc.archive_path.clone();
+        let inner_clone = inner_paths.clone();
+        let stage_clone = stage_dir.clone();
+
+        let ext_res = run_with_progress_dialog(
+            hwnd_main,
+            "クリップボード用に抽出中",
+            "書庫から選択項目を一時フォルダへ抽出しています...",
+            move |reporter| {
+                run_archive_extract_step(
+                    &arc_path,
+                    &inner_clone,
+                    &stage_clone,
+                    &reporter,
+                    "クリップボード用抽出中...",
+                )
+            },
+        );
+        match ext_res {
+            Some(Ok(fs::ArchiveOutcome::Completed)) => {}
+            Some(Ok(fs::ArchiveOutcome::Cancelled)) | None => {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                with_state_mut(|state| {
+                    state.set_status_notice("クリップボード操作をキャンセルしました");
+                });
+                return;
+            }
+            Some(Err(e)) => {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                show_error_dialog("クリップボードエラー", &e);
+                return;
+            }
+        }
+
+        let temp_base = loc.temp_extract_base(&stage_dir);
+        let extracted_paths: Vec<PathBuf> = names
+            .iter()
+            .map(|n| temp_base.join(n))
+            .filter(|p| p.exists())
+            .collect();
+        if extracted_paths.is_empty() {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            show_error_dialog(
+                "クリップボードエラー",
+                "書庫から項目を抽出できませんでした。",
+            );
+            return;
+        }
+
+        match copy_files_to_clipboard(hwnd_main, &extracted_paths, is_cut) {
+            Ok(()) => {
+                with_state_mut(|state| {
+                    let count = extracted_paths.len();
+                    state.clipboard_paths = extracted_paths;
+                    state.is_cut_operation = is_cut;
+                    state.archive_cut_source = if is_cut {
+                        Some((loc.archive_path, inner_paths))
+                    } else {
+                        None
+                    };
+                    let op = if is_cut { "切り取り" } else { "コピー" };
+                    state.set_status_notice(format!(
+                        "{count} 件を書庫からクリップボードへ{op}しました"
+                    ));
+                });
+                beep();
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                show_error_dialog("クリップボードエラー", &e);
+            }
+        }
+        return;
+    }
+
+    match copy_files_to_clipboard(hwnd_main, &paths, is_cut) {
+        Ok(()) => {
+            with_state_mut(|state| {
+                let count = paths.len();
+                state.clipboard_paths = paths;
+                state.is_cut_operation = is_cut;
+                state.archive_cut_source = None;
+                let op = if is_cut { "切り取り" } else { "コピー" };
+                state.set_status_notice(format!("{count} 件をクリップボードへ{op}しました"));
+            });
+            beep();
+        }
+        Err(e) => show_error_dialog("クリップボードエラー", &e),
+    }
+}
+
+fn collect_transfer_items(src_paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
+    src_paths
+        .iter()
+        .filter_map(|p| {
+            p.file_name()
+                .map(|n| (p.clone(), n.to_string_lossy().into_owned()))
+        })
+        .collect()
+}
+
+pub(crate) fn action_select_all() {
+    with_state(|state| {
+        state.active_pane().select_all();
+        state.update_status();
+    });
+}
+
+pub(crate) fn action_paste() {
+    let target_info =
+        with_state(|state| (state.hwnd_main, state.active_pane().current_path.clone()));
+    let Some((hwnd_main, dst_dir)) = target_info else {
+        return;
+    };
+
+    let (src_paths, is_cut, from_os_clipboard) = match read_files_from_clipboard(hwnd_main) {
+        Some((paths, cut)) => (paths, cut, true),
+        None => match with_state(|state| {
+            if state.clipboard_paths.is_empty() {
+                None
+            } else {
+                Some((state.clipboard_paths.clone(), state.is_cut_operation))
+            }
+        })
+        .flatten()
+        {
+            Some((paths, cut)) => (paths, cut, false),
+            None => return,
+        },
+    };
+
+    let items = collect_transfer_items(&src_paths);
+    if items.is_empty() {
+        return;
+    }
+
+    let matching_archive_cut = if is_cut {
+        with_state(|state| {
+            if let Some(ref arc_src) = state.archive_cut_source
+                && state.clipboard_paths.len() == src_paths.len()
+                && state
+                    .clipboard_paths
+                    .iter()
+                    .zip(src_paths.iter())
+                    .all(|(a, b)| fs::paths_equal_ignore_case(a, b))
+            {
+                Some(arc_src.clone())
+            } else {
+                None
+            }
+        })
+        .flatten()
+    } else {
+        None
+    };
+
+    let report = if let Some(dst_loc) = fs::parse_archive_location(&dst_dir) {
+        if !guard_local_to_archive_add(&items, &dst_loc, "貼り付けエラー") {
+            return;
+        }
+        let local_move = is_cut && matching_archive_cut.is_none();
+        execute_local_to_archive_transfer(hwnd_main, &items, &dst_loc, local_move)
+    } else {
+        execute_transfer_batch(hwnd_main, &items, &dst_dir, is_cut)
+    };
+
+    if report.total_completed > 0 {
+        refresh_both_if_same(report.last_completed_name.as_deref());
+    }
+
+    if let Some(err) = report.first_error {
+        show_error_dialog("貼り付けエラー", &err);
+    } else if report.cancelled {
+        with_state_mut(|state| {
+            state.set_status_notice(format!(
+                "貼り付けをキャンセルしました（完了: {} 件）",
+                report.total_completed
+            ));
+        });
+    } else {
+        if let Some((src_arc_path, inner_paths)) = matching_archive_cut
+            && report.total_skipped == 0
+        {
+            let arc_name = src_arc_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "書庫".to_string());
+            let _ = run_with_progress_dialog(
+                hwnd_main,
+                "切り取り元書庫を更新中",
+                &format!("{arc_name} から移動済み項目を削除しています..."),
+                move |reporter| {
+                    fs::delete_from_archive(
+                        &src_arc_path,
+                        &inner_paths,
+                        reporter.cancel_flag(),
+                        &mut |_| {},
+                    )
+                },
+            );
+            refresh_both_if_same(report.last_completed_name.as_deref());
+        }
+
+        if report.total_completed > 0 {
+            beep();
+            with_state_mut(|state| {
+                state.set_status_notice(format!("貼り付け完了: {} 件", report.total_completed));
+            });
+        }
+        // 切り取りが全件完了（スキップ・キャンセルなし）の場合のみクリップボードをクリア
+        if is_cut && report.total_skipped == 0 {
+            with_state_mut(|state| {
+                state.clipboard_paths.clear();
+                state.is_cut_operation = false;
+                state.archive_cut_source = None;
+            });
+            if from_os_clipboard {
+                clear_clipboard(hwnd_main);
+            }
+        }
+    }
+}
+
+pub(crate) fn action_accept_dropped_files(src_paths: Vec<PathBuf>) {
+    let target_info =
+        with_state(|state| (state.hwnd_main, state.active_pane().current_path.clone()));
+    let Some((hwnd_main, dst_dir)) = target_info else {
+        return;
+    };
+
+    let items = collect_transfer_items(&src_paths);
+    if items.is_empty() {
+        return;
+    }
+
+    let report = if let Some(dst_loc) = fs::parse_archive_location(&dst_dir) {
+        if !guard_local_to_archive_add(&items, &dst_loc, "ドロップエラー") {
+            return;
+        }
+        execute_local_to_archive_transfer(hwnd_main, &items, &dst_loc, false)
+    } else {
+        for (src_path, _) in &items {
+            if src_path
+                .parent()
+                .is_some_and(|p| fs::paths_equal_ignore_case(p, &dst_dir))
+            {
+                show_error_dialog("ドロップ不可", "同一フォルダへのコピーはできません。");
+                return;
+            }
+        }
+        execute_transfer_batch(hwnd_main, &items, &dst_dir, false)
+    };
+
+    if report.total_completed > 0 {
+        refresh_both_if_same(report.last_completed_name.as_deref());
+    }
+
+    if let Some(err) = report.first_error {
+        show_error_dialog("ドロップエラー", &err);
+    } else if report.cancelled {
+        with_state_mut(|state| {
+            state.set_status_notice(format!(
+                "ドロップによるコピーをキャンセルしました（完了: {} 件）",
+                report.total_completed
+            ));
+        });
+    } else if report.total_completed > 0 {
+        beep();
+        with_state_mut(|state| {
+            state.set_status_notice(format!(
+                "ドロップ完了: {} 件をコピーしました",
+                report.total_completed
+            ));
+        });
+    } else if report.total_skipped > 0 {
+        with_state_mut(|state| {
+            state.set_status_notice(format!(
+                "ドロップコピーをスキップしました（{} 件）",
+                report.total_skipped
+            ));
+        });
+    }
+}
+
+pub(crate) fn action_copy_full_paths() {
+    let info = with_state(|state| {
+        let pane = state.active_pane();
+        let selected = pane.get_actionable_selected_entries();
+        let paths: Vec<&Path> = selected.iter().map(|e| e.path.as_path()).collect();
+        let (text, count) = format_paths_for_clipboard(&paths, &pane.current_path);
+        (state.hwnd_main, text, count, paths.is_empty())
+    });
+
+    let Some((hwnd_main, text, count, used_folder_fallback)) = info else {
+        return;
+    };
+
+    match copy_text_to_clipboard(hwnd_main, &text) {
+        Ok(()) => {
+            let notice = if used_folder_fallback {
+                "現在のフォルダパスをクリップボードにコピーしました".to_string()
+            } else {
+                format!("フルパスをクリップボードにコピーしました ({count} 件)")
+            };
+            with_state_mut(|state| {
+                state.set_status_notice(notice);
+            });
+            beep();
+        }
+        Err(e) => {
+            show_error_dialog("フルパスコピーエラー", &e);
+        }
+    }
+}

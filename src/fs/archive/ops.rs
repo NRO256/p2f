@@ -1,0 +1,434 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::super::{ArchiveOutcome, components_equal_ignore_case, paths_equal_ignore_case};
+use super::command::{
+    NON_INTERACTIVE_7Z_PASS_ARG, abs_path, escape_7z_local_arg, escape_tar_rel_arg, find_7z_exe,
+    find_tar_exe, push_7z_archive_item_args, run_command_with_cancel, run_output_command,
+    to_os_arg,
+};
+use super::parse::{list_archive_directory, list_archive_raw_entries};
+use super::temp::TempDirGuard;
+use super::{
+    ArchiveLocation, is_archive_self_or_ancestor, is_compound_tar_name, is_safe_archive_rel_path,
+    validate_archive_entry_name,
+};
+
+pub fn compress_to_archive(
+    src_base_dir: &Path,
+    item_names: &[String],
+    dst_archive: &Path,
+    cancel: &AtomicBool,
+    on_tick: &mut dyn FnMut(u64),
+) -> Result<ArchiveOutcome, String> {
+    if item_names.is_empty() {
+        return Err("圧縮する項目が選択されていません".to_string());
+    }
+
+    let abs_dst = abs_path(dst_archive);
+    if !is_compound_tar_name(&abs_dst.to_string_lossy())
+        && let Some(exe_7z) = find_7z_exe()
+    {
+        let mut cmd = Command::new(exe_7z);
+        cmd.current_dir(src_base_dir)
+            .args(["a", "-y", "--"])
+            .arg(&abs_dst);
+        for name in item_names {
+            cmd.arg(escape_7z_local_arg(name));
+        }
+        return run_command_with_cancel(&mut cmd, cancel, on_tick, Some(&abs_dst), "書庫圧縮失敗");
+    }
+
+    let mut cmd = Command::new(find_tar_exe());
+    cmd.arg("-a")
+        .arg("-c")
+        .arg("-f")
+        .arg(&abs_dst)
+        .arg("-C")
+        .arg(src_base_dir)
+        .arg("--");
+    for name in item_names {
+        cmd.arg(escape_tar_rel_arg(name));
+    }
+
+    run_command_with_cancel(&mut cmd, cancel, on_tick, Some(&abs_dst), "書庫圧縮失敗")
+}
+
+pub fn extract_archive(
+    archive_path: &Path,
+    dst_dir: &Path,
+    cancel: &AtomicBool,
+    on_tick: &mut dyn FnMut(u64),
+) -> Result<ArchiveOutcome, String> {
+    let abs_archive = abs_path(archive_path);
+    // 展開前にZip Slip検証および暗号化ヘッダ確認を実施
+    let _ = list_archive_raw_entries(&abs_archive)?;
+    fs::create_dir_all(dst_dir).map_err(|e| format!("展開先フォルダを作成できません: {e}"))?;
+
+    if !is_compound_tar_name(&abs_archive.to_string_lossy())
+        && let Some(exe_7z) = find_7z_exe()
+    {
+        let out_switch = format!("-o{}", dst_dir.to_string_lossy());
+        let mut cmd = Command::new(exe_7z);
+        cmd.args(["x", "-y", "-aoa", NON_INTERACTIVE_7Z_PASS_ARG])
+            .arg(out_switch)
+            .arg("--")
+            .arg(&abs_archive);
+        return run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫展開失敗");
+    }
+
+    let mut cmd = Command::new(find_tar_exe());
+    cmd.arg("-x")
+        .arg("-f")
+        .arg(&abs_archive)
+        .arg("-C")
+        .arg(dst_dir);
+    run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫展開失敗")
+}
+
+pub fn extract_archive_items_to_temp(
+    archive_path: &Path,
+    inner_paths: &[String],
+    temp_dir: &Path,
+    cancel: &AtomicBool,
+    on_tick: &mut dyn FnMut(u64),
+) -> Result<ArchiveOutcome, String> {
+    if inner_paths.is_empty() {
+        return Ok(ArchiveOutcome::Completed);
+    }
+    for rel in inner_paths {
+        if !is_safe_archive_rel_path(rel) {
+            return Err(format!("不正な書庫内パスです: {rel}"));
+        }
+    }
+    let abs_archive = abs_path(archive_path);
+    let _ = list_archive_raw_entries(&abs_archive)?;
+    fs::create_dir_all(temp_dir).map_err(|e| format!("一時展開フォルダを作成できません: {e}"))?;
+
+    if !is_compound_tar_name(&abs_archive.to_string_lossy())
+        && let Some(exe_7z) = find_7z_exe()
+    {
+        let out_switch = format!("-o{}", temp_dir.to_string_lossy());
+        let os_items: Vec<String> = inner_paths.iter().map(|r| to_os_arg(r)).collect();
+        let mut cmd = Command::new(exe_7z);
+        cmd.args(["x", "-y", "-aoa", NON_INTERACTIVE_7Z_PASS_ARG])
+            .arg(out_switch);
+        push_7z_archive_item_args(&mut cmd, &abs_archive, os_items.iter().map(String::as_str));
+        return run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫項目抽出失敗");
+    }
+
+    let mut cmd = Command::new(find_tar_exe());
+    cmd.arg("-x")
+        .arg("-f")
+        .arg(&abs_archive)
+        .arg("-C")
+        .arg(temp_dir)
+        .arg("--");
+    for rel in inner_paths {
+        cmd.arg(escape_tar_rel_arg(rel));
+    }
+    run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫項目抽出失敗")
+}
+
+fn copy_path_into_stage(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<bool, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    let meta = fs::symlink_metadata(src).map_err(|e| format!("追加元の参照失敗: {e}"))?;
+    if meta.is_dir() {
+        fs::create_dir_all(dst).map_err(|e| format!("一時フォルダ作成失敗: {e}"))?;
+        let entries = fs::read_dir(src).map_err(|e| format!("フォルダ読み込み失敗: {e}"))?;
+        for entry_res in entries {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            let entry = entry_res.map_err(|e| format!("項目読み込み失敗: {e}"))?;
+            if !copy_path_into_stage(&entry.path(), &dst.join(entry.file_name()), cancel)? {
+                return Ok(false);
+            }
+        }
+    } else {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("一時フォルダ作成失敗: {e}"))?;
+        }
+        fs::copy(src, dst).map_err(|e| format!("一時コピー失敗: {e}"))?;
+    }
+    Ok(true)
+}
+
+fn replace_file_safely(src_tmp: &Path, dst: &Path) -> Result<(), String> {
+    if dst.exists() {
+        fs::remove_file(dst).map_err(|e| format!("書庫の更新置換に失敗しました: {e}"))?;
+    }
+    fs::rename(src_tmp, dst).or_else(|_| {
+        fs::copy(src_tmp, dst).map_err(|e| format!("書庫の更新コピーに失敗しました: {e}"))?;
+        let _ = fs::remove_file(src_tmp);
+        Ok(())
+    })
+}
+
+fn repack_with_tar(
+    stage_dir: &Path,
+    archive_path: &Path,
+    cancel: &AtomicBool,
+    on_tick: &mut dyn FnMut(u64),
+    err_prefix: &str,
+) -> Result<ArchiveOutcome, String> {
+    let mut names = Vec::new();
+    let entries = fs::read_dir(stage_dir).map_err(|e| format!("{err_prefix}: {e}"))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("{err_prefix}: {e}"))?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+
+    let tmp_archive_guard = TempDirGuard::new("p2f_repack_arc")?;
+    let archive_name = archive_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repack.zip".to_string());
+    let tmp_archive = tmp_archive_guard.path().join(archive_name);
+
+    let mut cmd = Command::new(find_tar_exe());
+    cmd.arg("-a")
+        .arg("-c")
+        .arg("-f")
+        .arg(&tmp_archive)
+        .arg("-C")
+        .arg(stage_dir);
+    if !names.is_empty() {
+        cmd.arg("--");
+        for n in &names {
+            cmd.arg(escape_tar_rel_arg(n));
+        }
+    } else {
+        return Err(format!(
+            "{err_prefix}: tar.exe では空の書庫を作成できません（7-Zip が必要です）"
+        ));
+    }
+
+    let outcome =
+        run_command_with_cancel(&mut cmd, cancel, on_tick, Some(&tmp_archive), err_prefix)?;
+    if outcome == ArchiveOutcome::Completed {
+        replace_file_safely(&tmp_archive, archive_path)?;
+    }
+    Ok(outcome)
+}
+
+pub fn add_entries_to_archive(
+    loc: &ArchiveLocation,
+    src_paths: &[PathBuf],
+    cancel: &AtomicBool,
+    on_tick: &mut dyn FnMut(u64),
+) -> Result<ArchiveOutcome, String> {
+    if src_paths.is_empty() {
+        return Ok(ArchiveOutcome::Completed);
+    }
+    let abs_archive = abs_path(&loc.archive_path);
+    for src in src_paths {
+        if is_archive_self_or_ancestor(src, &abs_archive) {
+            return Err("書庫ファイル自身をその書庫内に追加することはできません".to_string());
+        }
+    }
+
+    if let Some(exe_7z) = find_7z_exe() {
+        if abs_archive.is_file() {
+            let _ = list_archive_raw_entries(&abs_archive)?;
+        }
+        let common_parent = src_paths[0].parent().filter(|p| {
+            loc.inner_dir.is_empty()
+                && src_paths
+                    .iter()
+                    .all(|s| s.parent().is_some_and(|sp| paths_equal_ignore_case(sp, p)))
+        });
+
+        if let Some(base_dir) = common_parent {
+            let mut cmd = Command::new(exe_7z);
+            cmd.current_dir(base_dir)
+                .args(["a", "-y", "--"])
+                .arg(&abs_archive);
+            for src in src_paths {
+                let Some(name) = src.file_name() else {
+                    return Err("追加対象のファイル名が不正です".to_string());
+                };
+                cmd.arg(escape_7z_local_arg(&name.to_string_lossy()));
+            }
+            return run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫への追加失敗");
+        }
+
+        let stage = TempDirGuard::new("p2f_add_stage")?;
+        let target_dir = loc.temp_extract_base(stage.path());
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("ステージングフォルダ作成失敗: {e}"))?;
+
+        let mut arg_rel_paths = Vec::with_capacity(src_paths.len());
+        for src in src_paths {
+            let Some(file_name) = src.file_name() else {
+                return Err("追加対象のファイル名が不正です".to_string());
+            };
+            let dst = target_dir.join(file_name);
+            if !copy_path_into_stage(src, &dst, cancel)? {
+                return Ok(ArchiveOutcome::Cancelled);
+            }
+            let name_str = file_name.to_string_lossy();
+            arg_rel_paths.push(to_os_arg(&loc.join_inner(&name_str)));
+        }
+
+        let mut cmd = Command::new(exe_7z);
+        cmd.current_dir(stage.path())
+            .args(["a", "-y", "--"])
+            .arg(&abs_archive);
+        for rel in &arg_rel_paths {
+            cmd.arg(escape_7z_local_arg(rel));
+        }
+        return run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫への追加失敗");
+    }
+
+    // tar.exe フォールバック: 一時展開後に追加分をコピーして再パック
+    let stage = TempDirGuard::new("p2f_tar_add_stage")?;
+    if extract_archive(&abs_archive, stage.path(), cancel, on_tick)? == ArchiveOutcome::Cancelled {
+        return Ok(ArchiveOutcome::Cancelled);
+    }
+    let target_dir = loc.temp_extract_base(stage.path());
+    fs::create_dir_all(&target_dir).map_err(|e| format!("追加先フォルダ作成失敗: {e}"))?;
+    for src in src_paths {
+        let Some(file_name) = src.file_name() else {
+            return Err("追加対象のファイル名が不正です".to_string());
+        };
+        if !copy_path_into_stage(src, &target_dir.join(file_name), cancel)? {
+            return Ok(ArchiveOutcome::Cancelled);
+        }
+    }
+    repack_with_tar(
+        stage.path(),
+        &abs_archive,
+        cancel,
+        on_tick,
+        "書庫への追加失敗",
+    )
+}
+
+pub fn delete_from_archive(
+    archive_path: &Path,
+    inner_paths: &[String],
+    cancel: &AtomicBool,
+    on_tick: &mut dyn FnMut(u64),
+) -> Result<ArchiveOutcome, String> {
+    if inner_paths.is_empty() {
+        return Ok(ArchiveOutcome::Completed);
+    }
+    for rel in inner_paths {
+        if !is_safe_archive_rel_path(rel) {
+            return Err(format!("不正な書庫内パスです: {rel}"));
+        }
+    }
+
+    let abs_archive = abs_path(archive_path);
+    if let Some(exe_7z) = find_7z_exe() {
+        let os_items: Vec<String> = inner_paths.iter().map(|r| to_os_arg(r)).collect();
+        let mut cmd = Command::new(exe_7z);
+        cmd.args(["d", "-y", NON_INTERACTIVE_7Z_PASS_ARG]);
+        push_7z_archive_item_args(&mut cmd, &abs_archive, os_items.iter().map(String::as_str));
+        return run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫内項目の削除失敗");
+    }
+
+    let stage = TempDirGuard::new("p2f_tar_del_stage")?;
+    if extract_archive(&abs_archive, stage.path(), cancel, on_tick)? == ArchiveOutcome::Cancelled {
+        return Ok(ArchiveOutcome::Cancelled);
+    }
+    for rel in inner_paths {
+        let target = stage.path().join(to_os_arg(rel));
+        if target.is_dir() {
+            fs::remove_dir_all(&target).map_err(|e| format!("書庫内項目の削除失敗: {e}"))?;
+        } else if target.exists() {
+            fs::remove_file(&target).map_err(|e| format!("書庫内項目の削除失敗: {e}"))?;
+        }
+    }
+    repack_with_tar(
+        stage.path(),
+        &abs_archive,
+        cancel,
+        on_tick,
+        "書庫内項目の削除失敗",
+    )
+}
+
+pub fn rename_in_archive(
+    loc: &ArchiveLocation,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), String> {
+    validate_archive_entry_name(new_name)?;
+    let existing = list_archive_directory(loc)?;
+    if existing
+        .iter()
+        .any(|e| e.name != ".." && components_equal_ignore_case(&e.name, new_name))
+    {
+        return Err("同名のファイルまたはフォルダが書庫内に既に存在します".to_string());
+    }
+
+    let old_rel = loc.join_inner(old_name);
+    let new_rel = loc.join_inner(new_name);
+    let abs_archive = abs_path(&loc.archive_path);
+
+    if let Some(exe_7z) = find_7z_exe() {
+        let mut cmd = Command::new(exe_7z);
+        cmd.args(["rn", "-y", NON_INTERACTIVE_7Z_PASS_ARG, "--"])
+            .arg(&abs_archive)
+            .arg(to_os_arg(&old_rel))
+            .arg(to_os_arg(&new_rel));
+        let _ = run_output_command(&mut cmd, "書庫内項目の名前変更に失敗しました")?;
+        return Ok(());
+    }
+
+    let cancel = AtomicBool::new(false);
+    let stage = TempDirGuard::new("p2f_tar_rn_stage")?;
+    extract_archive(&abs_archive, stage.path(), &cancel, &mut |_| {})?;
+    let old_p = stage.path().join(to_os_arg(&old_rel));
+    let new_p = stage.path().join(to_os_arg(&new_rel));
+    fs::rename(&old_p, &new_p).map_err(|e| format!("名前変更に失敗しました: {e}"))?;
+    repack_with_tar(
+        stage.path(),
+        &abs_archive,
+        &cancel,
+        &mut |_| {},
+        "書庫内項目の名前変更に失敗しました",
+    )?;
+    Ok(())
+}
+
+fn ensure_archive_child_absent(loc: &ArchiveLocation, name: &str) -> Result<(), String> {
+    validate_archive_entry_name(name)?;
+    let existing = list_archive_directory(loc)?;
+    if existing
+        .iter()
+        .any(|e| e.name != ".." && components_equal_ignore_case(&e.name, name))
+    {
+        return Err("同名のファイルまたはフォルダが既に存在します".to_string());
+    }
+    Ok(())
+}
+
+pub fn create_folder_in_archive(loc: &ArchiveLocation, name: &str) -> Result<PathBuf, String> {
+    ensure_archive_child_absent(loc, name)?;
+    let stage = TempDirGuard::new("p2f_arc_mkdir")?;
+    let folder_path = stage.path().join(name);
+    fs::create_dir(&folder_path).map_err(|e| format!("フォルダ作成失敗: {e}"))?;
+    let cancel = AtomicBool::new(false);
+    add_entries_to_archive(loc, &[folder_path], &cancel, &mut |_| {})?;
+    Ok(loc.virtual_child_path(name))
+}
+
+pub fn create_empty_file_in_archive(loc: &ArchiveLocation, name: &str) -> Result<PathBuf, String> {
+    ensure_archive_child_absent(loc, name)?;
+    let stage = TempDirGuard::new("p2f_arc_mkfile")?;
+    let file_path = stage.path().join(name);
+    let mut f = fs::File::create(&file_path).map_err(|e| format!("ファイル作成失敗: {e}"))?;
+    f.flush().map_err(|e| format!("ファイル作成失敗: {e}"))?;
+    drop(f);
+    let cancel = AtomicBool::new(false);
+    add_entries_to_archive(loc, &[file_path], &cancel, &mut |_| {})?;
+    Ok(loc.virtual_child_path(name))
+}

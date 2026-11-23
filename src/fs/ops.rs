@@ -1,0 +1,355 @@
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::archive;
+use super::entry::FileEntry;
+use super::time::{format_system_time, format_unix_secs};
+
+pub fn list_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
+    if let Some(loc) = archive::parse_archive_location(dir) {
+        return archive::list_archive_directory(&loc);
+    }
+
+    let read_dir = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => return Err(format!("フォルダを開けません: {e}")),
+    };
+
+    let mut entries: Vec<FileEntry> = Vec::new();
+
+    // 親ディレクトリ「..」を先頭に追加（ルートでなければ）
+    if let Some(parent) = dir.parent() {
+        entries.push(FileEntry::new_parent_dir(parent.to_path_buf()));
+    }
+
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+
+        let is_dir = metadata.is_dir();
+        let size = if is_dir { 0 } else { metadata.len() };
+
+        let (modified_str, modified_ms) = match metadata.modified() {
+            Ok(time) => match time.duration_since(std::time::UNIX_EPOCH) {
+                Ok(dur) => (format_unix_secs(dur.as_secs()), dur.as_millis() as u64),
+                Err(_) => (String::new(), 0),
+            },
+            Err(_) => (String::new(), 0),
+        };
+
+        let file_attributes = metadata.file_attributes();
+        let is_hidden = (file_attributes & 0x02) != 0;
+        let attr_str = format_attributes(is_dir, file_attributes);
+        let ext_lower = FileEntry::extract_ext_lower(&file_name, is_dir);
+
+        entries.push(FileEntry {
+            name: file_name,
+            path,
+            is_dir,
+            size,
+            modified_str,
+            modified_ms,
+            ext_lower,
+            is_hidden,
+            attr_str,
+        });
+    }
+
+    // 並び替えは呼び出し元の build_visible_entries で一括実施するためここではソートしない
+    Ok(entries)
+}
+
+pub(crate) fn format_file_brief(path: &Path) -> String {
+    if let Some(loc) = archive::parse_archive_location(path)
+        && let Some(brief) = archive::format_archive_entry_brief(&loc)
+    {
+        return brief;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return "詳細不明".to_string();
+    };
+    let size_str = if meta.is_dir() {
+        "フォルダ".to_string()
+    } else {
+        format_size(meta.len())
+    };
+    let modified = meta.modified().map(format_system_time).unwrap_or_default();
+    if modified.is_empty() {
+        size_str
+    } else {
+        format!("{size_str} ({modified})")
+    }
+}
+
+fn format_attributes(is_dir: bool, attrs: u32) -> String {
+    const ATTR_FLAGS: [(u32, char); 4] = [
+        (0x01, 'R'), // Readonly
+        (0x02, 'H'), // Hidden
+        (0x04, 'S'), // System
+        (0x20, 'A'), // Archive
+    ];
+
+    let mut s = String::with_capacity(5);
+    s.push(if is_dir { 'D' } else { '-' });
+    for (flag, ch) in ATTR_FLAGS {
+        s.push(if attrs & flag != 0 { ch } else { '-' });
+    }
+    s
+}
+
+pub(crate) fn format_size_into(bytes: u64, buf: &mut String) {
+    use std::fmt::Write;
+    buf.clear();
+    let _ = if bytes < 1024 {
+        write!(buf, "{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        write!(buf, "{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        write!(buf, "{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        write!(buf, "{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    };
+}
+
+pub fn format_size(bytes: u64) -> String {
+    let mut buf = String::with_capacity(16);
+    format_size_into(bytes, &mut buf);
+    buf
+}
+
+fn ensure_target_absent(target: &Path) -> Result<(), String> {
+    if target.exists() {
+        return Err("同名のファイルまたはフォルダが既に存在します".to_string());
+    }
+    Ok(())
+}
+
+pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let target = parent.join(name);
+    ensure_target_absent(&target)?;
+    fs::create_dir(&target).map_err(|e| format!("フォルダ作成失敗: {e}"))?;
+    Ok(target)
+}
+
+pub fn create_empty_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let target = parent.join(name);
+    ensure_target_absent(&target)?;
+    fs::File::create(&target).map_err(|e| format!("ファイル作成失敗: {e}"))?;
+    Ok(target)
+}
+
+pub fn rename_entry(old_path: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let Some(parent) = old_path.parent() else {
+        return Err("ルートフォルダの名前は変更できません".to_string());
+    };
+    let new_path = parent.join(new_name);
+    ensure_target_absent(&new_path)?;
+    fs::rename(old_path, &new_path).map_err(|e| format!("名前変更失敗: {e}"))?;
+    Ok(new_path)
+}
+
+fn format_recycle_bin_error(path_utf16_len: usize, code: i32) -> String {
+    if path_utf16_len >= 259 && (code == 124 || code == 206 || path_utf16_len >= 260) {
+        return format!(
+            "パスが長すぎる（260文字超過）ためごみ箱へ移動できませんでした。Shift+Delete による完全削除、または短いパス名へ変更してから操作してください (エラーコード: {code})"
+        );
+    }
+    format!("ごみ箱への移動に失敗しました (エラーコード: {code})")
+}
+
+pub(crate) fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    struct SHFILEOPSTRUCTW {
+        hwnd: isize,
+        w_func: u32,
+        p_from: *const u16,
+        p_to: *const u16,
+        f_flags: u16,
+        f_any_operations_aborted: i32,
+        h_name_mappings: isize,
+        lpsz_progress_title: *const u16,
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHFileOperationW(lpFileOp: *mut SHFILEOPSTRUCTW) -> i32;
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let path_utf16_len = wide.len().saturating_sub(2);
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: 0,
+        w_func: 0x0003, // FO_DELETE
+        p_from: wide.as_ptr(),
+        p_to: std::ptr::null(),
+        f_flags: 0x0040 | 0x0010 | 0x0400, // FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI
+        f_any_operations_aborted: 0,
+        h_name_mappings: 0,
+        lpsz_progress_title: std::ptr::null(),
+    };
+
+    let ret = unsafe { SHFileOperationW(&mut op) };
+    if ret != 0 {
+        return Err(format_recycle_bin_error(path_utf16_len, ret));
+    }
+    Ok(())
+}
+
+pub fn delete_permanently_with_progress<P>(
+    path: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut P,
+) -> Result<bool, String>
+where
+    P: FnMut(&str, u64, usize),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("削除対象の参照失敗: {e}"))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let ft = meta.file_type();
+
+    if ft.is_dir() && !ft.is_symlink() {
+        let entries = fs::read_dir(path).map_err(|e| format!("フォルダ読み込み失敗: {e}"))?;
+        for entry_res in entries {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            let entry = entry_res.map_err(|e| format!("項目読み込み失敗: {e}"))?;
+            if !delete_permanently_with_progress(&entry.path(), cancel, on_progress)? {
+                return Ok(false);
+            }
+        }
+        fs::remove_dir(path).map_err(|e| format!("フォルダ削除失敗: {e}"))?;
+        on_progress(&name, 0, 1);
+    } else if ft.is_dir() {
+        // ジャンクション・ディレクトリシンボリックリンクは中身へ潜らずリンクのみ削除
+        fs::remove_dir(path).map_err(|e| format!("リンク削除失敗: {e}"))?;
+        on_progress(&name, 0, 1);
+    } else {
+        let size = meta.len();
+        fs::remove_file(path).map_err(|e| format!("ファイル削除失敗: {e}"))?;
+        on_progress(&name, size, 1);
+    }
+
+    Ok(true)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SelectionStats {
+    pub selected_files: usize,
+    pub selected_dirs: usize,
+    pub direct_bytes: u64,
+    pub nested_files: usize,
+    pub nested_dirs: usize,
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
+
+pub fn calculate_selection_stats(
+    items: &[(PathBuf, bool, u64)],
+    max_items: usize,
+) -> SelectionStats {
+    let mut stats = SelectionStats::default();
+    let mut stack: Vec<PathBuf> = Vec::new();
+
+    for (path, is_dir, size) in items {
+        if *is_dir {
+            stats.selected_dirs += 1;
+            if let Ok(meta) = fs::symlink_metadata(path)
+                && !meta.file_type().is_symlink()
+            {
+                stack.push(path.clone());
+            }
+        } else {
+            stats.selected_files += 1;
+            stats.direct_bytes = stats.direct_bytes.saturating_add(*size);
+            stats.total_bytes = stats.total_bytes.saturating_add(*size);
+        }
+    }
+
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry_res in rd {
+            if visited >= max_items {
+                stats.truncated = true;
+                return stats;
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            visited += 1;
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                stats.nested_dirs += 1;
+                if !ft.is_symlink() {
+                    stack.push(entry.path());
+                }
+            } else if ft.is_file() {
+                stats.nested_files += 1;
+                stats.total_bytes = stats.total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+
+    stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_attributes() {
+        assert_eq!(format_attributes(false, 0), "-----");
+        assert_eq!(format_attributes(true, 0), "D----");
+        assert_eq!(format_attributes(false, 0x01 | 0x02 | 0x20), "-RH-A");
+        assert_eq!(format_attributes(true, 0x01 | 0x04), "DR-S-");
+    }
+
+    #[test]
+    fn test_format_size_into_reuses_buffer() {
+        let mut buf = String::with_capacity(24);
+        format_size_into(512, &mut buf);
+        assert_eq!(buf, "512 B");
+        format_size_into(1536, &mut buf);
+        assert_eq!(buf, "1.5 KB");
+    }
+
+    #[test]
+    fn test_format_recycle_bin_error_long_path() {
+        let short_msg = format_recycle_bin_error(40, 2);
+        assert!(short_msg.contains("ごみ箱への移動に失敗しました"));
+        assert!(!short_msg.contains("260文字超過"));
+
+        let long_msg = format_recycle_bin_error(265, 206);
+        assert!(long_msg.contains("260文字超過"));
+        assert!(long_msg.contains("Shift+Delete"));
+
+        let boundary_msg = format_recycle_bin_error(259, 124);
+        assert!(boundary_msg.contains("260文字超過"));
+    }
+}

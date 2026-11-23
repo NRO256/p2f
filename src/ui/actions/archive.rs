@@ -1,0 +1,376 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+use super::super::dialogs::{prompt_input, run_with_progress_dialog};
+use super::super::ffi::HWND;
+use super::super::helpers::{
+    ask_confirm_default_no_dialog, beep, show_error_dialog, show_info_dialog,
+};
+use super::super::state::{with_state, with_state_mut};
+use super::{refresh_both_if_same, selected_single_entry};
+use crate::fs;
+
+pub(crate) fn action_open_archive_file(loc: &fs::ArchiveLocation, entry_name: &str) {
+    let hwnd_main = with_state(|state| state.hwnd_main).unwrap_or(0);
+    let inner_rel = loc.join_inner(entry_name);
+
+    let mut hasher = DefaultHasher::new();
+    loc.archive_path
+        .to_string_lossy()
+        .to_lowercase()
+        .hash(&mut hasher);
+    inner_rel.to_lowercase().hash(&mut hasher);
+    let preview_root = fs::archive_preview_root().join(format!("{:016x}", hasher.finish()));
+
+    let arc_path = loc.archive_path.clone();
+    let rel_clone = inner_rel.clone();
+    let dir_clone = preview_root.clone();
+    let name_owned = entry_name.to_string();
+
+    let res = run_with_progress_dialog(
+        hwnd_main,
+        "書庫内のファイルを開いています",
+        &format!("抽出中: {entry_name}"),
+        move |reporter| {
+            let mut last_tick = 0u64;
+            fs::extract_archive_items_to_temp(
+                &arc_path,
+                &[rel_clone],
+                &dir_clone,
+                reporter.cancel_flag(),
+                &mut |elapsed_ms| {
+                    let secs = elapsed_ms / 100;
+                    if secs != last_tick || last_tick == 0 {
+                        last_tick = secs;
+                        let bar = ((elapsed_ms / 120) % 100) * 10;
+                        reporter.update(
+                            &format!("{name_owned} を一時フォルダへ抽出中..."),
+                            &format!("経過時間: {:.1} 秒", elapsed_ms as f64 / 1000.0),
+                            bar,
+                            1000,
+                        );
+                    }
+                },
+            )
+        },
+    );
+
+    match res {
+        Some(Ok(fs::ArchiveOutcome::Completed)) => {
+            let extracted = loc.temp_extract_base(&preview_root).join(entry_name);
+            if !extracted.exists() {
+                show_error_dialog(
+                    "書庫ファイルを開くエラー",
+                    "書庫から該当ファイルを抽出できませんでした。",
+                );
+                return;
+            }
+            if fs::is_archive_file_name(entry_name) && extracted.is_file() {
+                let nav_err = with_state_mut(|state| {
+                    state.status_notice = None;
+                    let pane = state.active_pane_mut();
+                    let r = pane.load_directory(&extracted);
+                    if r.is_ok() {
+                        pane.set_focus();
+                    }
+                    state.update_title_and_status();
+                    r.err()
+                })
+                .flatten();
+                if let Some(e) = nav_err {
+                    show_error_dialog("書庫を開くエラー", &e);
+                }
+            } else {
+                super::super::wndproc::open_file_with_default_app(&extracted);
+            }
+        }
+        Some(Ok(fs::ArchiveOutcome::Cancelled)) | None => {
+            with_state_mut(|state| {
+                state.set_status_notice("書庫ファイルの展開をキャンセルしました");
+            });
+        }
+        Some(Err(e)) => {
+            show_error_dialog("書庫ファイルを開くエラー", &e);
+        }
+    }
+}
+
+fn default_archive_name(names: &[String], current_dir: &Path) -> String {
+    if names.len() == 1 {
+        let single = &names[0];
+        let p = Path::new(single);
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| single.clone());
+        format!("{stem}.zip")
+    } else {
+        let folder = current_dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "archive".to_string());
+        format!("{folder}.zip")
+    }
+}
+
+pub(super) struct ArchiveTaskSpec<'a> {
+    pub dlg_title: &'a str,
+    pub initial_detail: &'a str,
+    pub progress_detail: String,
+    pub select_name: Option<&'a str>,
+    pub success_notice: &'a str,
+    pub cancel_notice: &'a str,
+    pub err_title: &'a str,
+}
+
+pub(super) fn run_archive_task<F>(hwnd_main: HWND, spec: ArchiveTaskSpec<'_>, work_fn: F)
+where
+    F: FnOnce(
+            &std::sync::atomic::AtomicBool,
+            &mut dyn FnMut(u64),
+        ) -> Result<fs::ArchiveOutcome, String>
+        + Send
+        + 'static,
+{
+    let progress_detail = spec.progress_detail;
+    let res = run_with_progress_dialog(
+        hwnd_main,
+        spec.dlg_title,
+        spec.initial_detail,
+        move |reporter| {
+            let mut last_tick_pulse = 0u64;
+            work_fn(reporter.cancel_flag(), &mut |elapsed_ms| {
+                let secs = elapsed_ms / 100;
+                if secs != last_tick_pulse || last_tick_pulse == 0 {
+                    last_tick_pulse = secs;
+                    let bar = ((elapsed_ms / 120) % 100) * 10;
+                    reporter.update(
+                        &progress_detail,
+                        &format!("経過時間: {:.1} 秒", elapsed_ms as f64 / 1000.0),
+                        bar,
+                        1000,
+                    );
+                }
+            })
+        },
+    );
+
+    match res {
+        Some(Ok(fs::ArchiveOutcome::Completed)) => {
+            refresh_both_if_same(spec.select_name);
+            with_state_mut(|state| {
+                state.set_status_notice(spec.success_notice);
+            });
+            beep();
+        }
+        Some(Ok(fs::ArchiveOutcome::Cancelled)) => {
+            refresh_both_if_same(None);
+            with_state_mut(|state| {
+                state.set_status_notice(spec.cancel_notice);
+            });
+        }
+        Some(Err(e)) => {
+            refresh_both_if_same(None);
+            show_error_dialog(spec.err_title, &e);
+        }
+        None => {}
+    }
+}
+
+pub(crate) fn action_zip_compress() {
+    let info = with_state(|state| {
+        let pane = state.active_pane();
+        if pane.is_in_archive() {
+            return None;
+        }
+        let names: Vec<String> = pane
+            .get_actionable_selected_entries()
+            .into_iter()
+            .map(|e| e.name.clone())
+            .collect();
+        if names.is_empty() {
+            None
+        } else {
+            Some((state.hwnd_main, pane.current_path.clone(), names))
+        }
+    })
+    .flatten();
+
+    let Some((hwnd_main, current_dir, item_names)) = info else {
+        return;
+    };
+
+    let initial_name = default_archive_name(&item_names, &current_dir);
+    let Some(input_name) = prompt_input(
+        hwnd_main,
+        "書庫の作成 (ZIP / 7z / TAR)",
+        "作成する書庫ファイル名を入力してください (.zip / .7z / .tar):",
+        &initial_name,
+        true,
+    ) else {
+        return;
+    };
+
+    let archive_name = fs::normalize_archive_filename(&input_name);
+    let dst_archive = current_dir.join(&archive_name);
+
+    if dst_archive.exists() {
+        if dst_archive.is_dir() {
+            show_error_dialog(
+                "書庫圧縮エラー",
+                "出力先と同じ名前のフォルダが既に存在します。",
+            );
+            return;
+        }
+        let msg = format!("「{archive_name}」は既に存在します。\n上書きしてもよろしいですか？");
+        if !ask_confirm_default_no_dialog(hwnd_main, "上書き確認", &msg, true) {
+            return;
+        }
+        if let Err(e) = std::fs::remove_file(&dst_archive) {
+            show_error_dialog(
+                "書庫圧縮エラー",
+                &format!("既存の書庫ファイルを削除できませんでした: {e}"),
+            );
+            return;
+        }
+    }
+
+    let item_count = item_names.len();
+    run_archive_task(
+        hwnd_main,
+        ArchiveTaskSpec {
+            dlg_title: "書庫圧縮を実行中",
+            initial_detail: &format!("圧縮先: {archive_name}"),
+            progress_detail: format!("{archive_name} に {item_count} 件を圧縮中..."),
+            select_name: Some(&archive_name),
+            success_notice: &format!("書庫圧縮完了: {archive_name}"),
+            cancel_notice: "書庫圧縮をキャンセルしました",
+            err_title: "書庫圧縮エラー",
+        },
+        move |cancel, on_tick| {
+            fs::compress_to_archive(&current_dir, &item_names, &dst_archive, cancel, on_tick)
+        },
+    );
+}
+
+pub(crate) fn action_zip_extract() {
+    let info = selected_single_entry(true)
+        .filter(|(_, _, name, _)| fs::is_extractable_archive_name(name))
+        .and_then(|(hwnd_main, archive_path, archive_name, _)| {
+            with_state(|state| {
+                let pane = state.active_pane();
+                if pane.is_in_archive() {
+                    return None;
+                }
+                Some((
+                    hwnd_main,
+                    pane.current_path.clone(),
+                    archive_path,
+                    archive_name,
+                ))
+            })
+            .flatten()
+        });
+
+    let Some((hwnd_main, current_dir, archive_path, archive_name)) = info else {
+        show_info_dialog(
+            "書庫ファイルの展開",
+            "展開したい書庫ファイル (.zip / .7z / .tar 等) を1つ選択してください。",
+        );
+        return;
+    };
+
+    let stripped = fs::strip_archive_extension(&archive_name);
+    let default_folder = if stripped.is_empty() {
+        "extracted".to_string()
+    } else {
+        stripped.to_string()
+    };
+
+    let Some(target_input) = prompt_input(
+        hwnd_main,
+        "書庫ファイルの展開",
+        "展開先フォルダ名またはパスを入力してください:",
+        &default_folder,
+        false,
+    ) else {
+        return;
+    };
+
+    let trimmed = target_input.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let raw_target = PathBuf::from(trimmed);
+    let dst_dir = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        current_dir.join(raw_target)
+    };
+
+    if dst_dir.is_file() {
+        show_error_dialog(
+            "書庫展開エラー",
+            "展開先に同名のファイルが存在するためフォルダを作成できません。",
+        );
+        return;
+    }
+
+    let focus_name = dst_dir
+        .parent()
+        .filter(|p| fs::paths_equal_ignore_case(p, &current_dir))
+        .and_then(|_| dst_dir.file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+
+    let dst_display = dst_dir.to_string_lossy().into_owned();
+    run_archive_task(
+        hwnd_main,
+        ArchiveTaskSpec {
+            dlg_title: "書庫展開を実行中",
+            initial_detail: &format!("展開中: {archive_name}"),
+            progress_detail: format!("{archive_name} を展開中..."),
+            select_name: focus_name.as_deref(),
+            success_notice: &format!("書庫展開完了: {dst_display}"),
+            cancel_notice: "書庫展開をキャンセルしました",
+            err_title: "書庫展開エラー",
+        },
+        move |cancel, on_tick| fs::extract_archive(&archive_path, &dst_dir, cancel, on_tick),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_archive_name;
+    use crate::fs::{is_archive_file_name, normalize_archive_filename};
+    use std::path::Path;
+
+    #[test]
+    fn test_archive_name_helpers() {
+        assert!(is_archive_file_name("archive.zip"));
+        assert!(is_archive_file_name("ARCHIVE.ZIP"));
+        assert!(is_archive_file_name("backup.7z"));
+        assert!(is_archive_file_name("bundle.tar"));
+        assert!(!is_archive_file_name("archive.txt"));
+        assert!(!is_archive_file_name("zip"));
+
+        assert_eq!(normalize_archive_filename("backup"), "backup.zip");
+        assert_eq!(normalize_archive_filename("backup.zip"), "backup.zip");
+        assert_eq!(normalize_archive_filename("Backup.7Z"), "Backup.7Z");
+
+        assert_eq!(
+            default_archive_name(&["report.txt".to_string()], Path::new("C:\\Work")),
+            "report.zip"
+        );
+        assert_eq!(
+            default_archive_name(
+                &["a.txt".to_string(), "b.txt".to_string()],
+                Path::new("C:\\Work")
+            ),
+            "Work.zip"
+        );
+    }
+}
