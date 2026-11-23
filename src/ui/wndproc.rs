@@ -390,27 +390,28 @@ fn on_dpi_changed(hwnd: HWND, lparam: LPARAM) {
         MoveWindow(hwnd, rect.left, rect.top, w, h, 1);
     }
 
-    // フォント再生成
+    // フォント再生成（PerMonitorV2対応: 先に新フォントを適用してから旧フォントを破棄）
     let new_font = create_default_font(hwnd);
-    with_state_mut(|state| {
-        if state.hfont != 0 {
-            unsafe {
-                DeleteObject(state.hfont);
+    if new_font != 0 {
+        with_state_mut(|state| {
+            apply_font_to_controls(
+                &[
+                    state.left_pane.hwnd_edit,
+                    state.left_pane.hwnd_list,
+                    state.right_pane.hwnd_edit,
+                    state.right_pane.hwnd_list,
+                    state.hwnd_status,
+                ],
+                new_font,
+            );
+            let old_font = std::mem::replace(&mut state.hfont, new_font);
+            if old_font != 0 {
+                unsafe {
+                    DeleteObject(old_font);
+                }
             }
-        }
-        state.hfont = new_font;
-
-        apply_font_to_controls(
-            &[
-                state.left_pane.hwnd_edit,
-                state.left_pane.hwnd_list,
-                state.right_pane.hwnd_edit,
-                state.right_pane.hwnd_list,
-                state.hwnd_status,
-            ],
-            new_font,
-        );
-    });
+        });
+    }
 
     on_size(hwnd);
 }

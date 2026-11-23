@@ -1,7 +1,18 @@
 use std::fs;
+use std::io::Write;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::fs::SortKey;
+
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn MoveFileExW(lpExistingFileName: *const u16, lpNewFileName: *const u16, dwFlags: u32) -> i32;
+}
 
 pub const DEFAULT_WINDOW_WIDTH: i32 = 1000;
 pub const DEFAULT_WINDOW_HEIGHT: i32 = 650;
@@ -213,9 +224,53 @@ impl AppConfig {
         out
     }
 
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "config.ini".to_string());
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(self.serialize().as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("設定一時ファイルの書込に失敗しました: {e}"));
+        }
+
+        let tmp_w: Vec<u16> = tmp_path.as_os_str().encode_wide().chain([0]).collect();
+        let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let moved = unsafe {
+            MoveFileExW(
+                tmp_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("設定ファイルの置換に失敗しました: {err}"));
+        }
+        Ok(())
+    }
+
     pub fn save(&self) {
         let path = Self::config_path();
-        let _ = fs::write(path, self.serialize());
+        let _ = self.save_to_path(&path);
     }
 }
 
@@ -295,5 +350,51 @@ window_maximized=yes
         assert_eq!(cfg.window_width, DEFAULT_WINDOW_WIDTH);
         assert_eq!(cfg.window_height, DEFAULT_WINDOW_HEIGHT);
         assert!(cfg.window_maximized);
+    }
+
+    #[test]
+    fn test_config_atomic_save_roundtrip_and_no_temp_leftover() {
+        let base = std::env::temp_dir().join("p2f_config_atomic_save_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cfg_path = base.join("config.ini");
+
+        let mut cfg = AppConfig {
+            left_path: PathBuf::from("C:\\Work"),
+            right_path: PathBuf::from("D:\\Backup"),
+            window_width: 1100,
+            window_height: 700,
+            ..AppConfig::default()
+        };
+        cfg.save_to_path(&cfg_path).unwrap();
+
+        cfg.show_hidden = false;
+        cfg.sort_key = SortKey::Size;
+        cfg.sort_asc = false;
+        cfg.window_maximized = true;
+        upsert_bookmark(
+            &mut cfg.bookmarks,
+            "作業".to_string(),
+            PathBuf::from("C:\\Work"),
+        );
+        cfg.save_to_path(&cfg_path).unwrap();
+
+        let loaded_str = fs::read_to_string(&cfg_path).unwrap();
+        let parsed = AppConfig::parse_from_str(&loaded_str, false);
+        assert!(!parsed.show_hidden);
+        assert_eq!(parsed.sort_key, SortKey::Size);
+        assert!(!parsed.sort_asc);
+        assert!(parsed.window_maximized);
+        assert_eq!(parsed.bookmarks.len(), 1);
+        assert_eq!(parsed.bookmarks[0].name, "作業");
+
+        let leftovers: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

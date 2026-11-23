@@ -24,7 +24,14 @@ pub fn run_app() -> Result<(), String> {
         if ole_res < 0 {
             return Err(format!("OleInitialize failed: {ole_res}"));
         }
-        InitCommonControls();
+        let icce = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as DWORD,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS,
+        };
+        if InitCommonControlsEx(&raw const icce) == 0 {
+            OleUninitialize();
+            return Err("InitCommonControlsEx に失敗しました".to_string());
+        }
     }
 
     let hinst = unsafe { GetModuleHandleW(null_mut()) };

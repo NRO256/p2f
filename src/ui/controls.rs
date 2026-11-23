@@ -23,7 +23,7 @@ pub(crate) fn create_default_font(hwnd: HWND) -> HFONT {
     let mut lf = LOGFONTW {
         lfHeight: font_height,
         lfWeight: 400,
-        lfCharSet: SHIFTJIS_CHARSET,
+        lfCharSet: DEFAULT_CHARSET,
         lfQuality: CLEARTYPE_QUALITY,
         ..Default::default()
     };

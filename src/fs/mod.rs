@@ -323,6 +323,15 @@ pub fn rename_entry(old_path: &Path, new_name: &str) -> Result<PathBuf, String> 
     Ok(new_path)
 }
 
+fn format_recycle_bin_error(path_utf16_len: usize, code: i32) -> String {
+    if path_utf16_len >= 259 && (code == 124 || code == 206 || path_utf16_len >= 260) {
+        return format!(
+            "パスが長すぎる（260文字超過）ためごみ箱へ移動できませんでした。Shift+Delete による完全削除、または短いパス名へ変更してから操作してください (エラーコード: {code})"
+        );
+    }
+    format!("ごみ箱への移動に失敗しました (エラーコード: {code})")
+}
+
 pub(crate) fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
     #[repr(C)]
     #[allow(clippy::upper_case_acronyms)]
@@ -343,13 +352,14 @@ pub(crate) fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
     }
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let path_utf16_len = wide.len().saturating_sub(2);
 
     let mut op = SHFILEOPSTRUCTW {
         hwnd: 0,
         w_func: 0x0003, // FO_DELETE
         p_from: wide.as_ptr(),
         p_to: std::ptr::null(),
-        f_flags: 0x0040 | 0x0010, // FOF_ALLOWUNDO | FOF_NOCONFIRMATION
+        f_flags: 0x0040 | 0x0010 | 0x0400, // FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI
         f_any_operations_aborted: 0,
         h_name_mappings: 0,
         lpsz_progress_title: std::ptr::null(),
@@ -357,9 +367,7 @@ pub(crate) fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
 
     let ret = unsafe { SHFileOperationW(&mut op) };
     if ret != 0 {
-        return Err(format!(
-            "ごみ箱への移動に失敗しました (エラーコード: {ret})"
-        ));
+        return Err(format_recycle_bin_error(path_utf16_len, ret));
     }
     Ok(())
 }
@@ -1433,5 +1441,19 @@ mod tests {
             assert!(total > 0);
             assert!(free <= total);
         }
+    }
+
+    #[test]
+    fn test_format_recycle_bin_error_long_path() {
+        let short_msg = format_recycle_bin_error(40, 2);
+        assert!(short_msg.contains("ごみ箱への移動に失敗しました"));
+        assert!(!short_msg.contains("260文字超過"));
+
+        let long_msg = format_recycle_bin_error(265, 206);
+        assert!(long_msg.contains("260文字超過"));
+        assert!(long_msg.contains("Shift+Delete"));
+
+        let boundary_msg = format_recycle_bin_error(259, 124);
+        assert!(boundary_msg.contains("260文字超過"));
     }
 }

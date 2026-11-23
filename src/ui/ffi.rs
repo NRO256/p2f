@@ -145,8 +145,18 @@ pub(crate) const SPI_GETHIGHCONTRAST: UINT = 0x0042;
 pub(crate) const HCF_HIGHCONTRASTON: DWORD = 0x0000_0001;
 pub(crate) const IDC_ARROW: usize = 32512;
 
-pub(crate) const SHIFTJIS_CHARSET: u8 = 128;
+pub(crate) const DEFAULT_CHARSET: u8 = 1;
 pub(crate) const CLEARTYPE_QUALITY: u8 = 5;
+
+pub(crate) const ICC_LISTVIEW_CLASSES: DWORD = 0x0000_0001;
+pub(crate) const ICC_BAR_CLASSES: DWORD = 0x0000_0004;
+pub(crate) const ICC_PROGRESS_CLASS: DWORD = 0x0000_0020;
+
+#[repr(C)]
+pub(crate) struct INITCOMMONCONTROLSEX {
+    pub dwSize: DWORD,
+    pub dwICC: DWORD,
+}
 
 // ListView Messages
 pub(crate) const LVM_FIRST: UINT = 0x1000;
@@ -802,7 +812,7 @@ unsafe extern "system" {
 
 #[link(name = "comctl32")]
 unsafe extern "system" {
-    pub(crate) fn InitCommonControls();
+    pub(crate) fn InitCommonControlsEx(picce: *const INITCOMMONCONTROLSEX) -> BOOL;
 }
 
 #[link(name = "ole32")]
