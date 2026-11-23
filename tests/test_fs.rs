@@ -899,23 +899,244 @@ mod tests {
 
         let base = temp_dir().join("p2f_cleanup_unit_test");
         let _ = std::fs::remove_dir_all(&base);
-        let preview_dir = base.join("p2f_archive_preview").join("sub");
+        let preview_own = base.join("p2f_archive_preview_4242").join("sub");
+        let preview_other = base.join("p2f_archive_preview_9999").join("sub");
         let clip_own = base.join("p2f_clip_4242_1");
         let clip_other = base.join("p2f_clip_9999_1");
         let keep_dir = base.join("unrelated_dir");
-        std::fs::create_dir_all(&preview_dir).unwrap();
+        std::fs::create_dir_all(&preview_own).unwrap();
+        std::fs::create_dir_all(&preview_other).unwrap();
         std::fs::create_dir_all(&clip_own).unwrap();
         std::fs::create_dir_all(&clip_other).unwrap();
         std::fs::create_dir_all(&keep_dir).unwrap();
-        std::fs::write(preview_dir.join("tmp.txt"), b"x").unwrap();
+        std::fs::write(preview_own.join("tmp.txt"), b"x").unwrap();
+        std::fs::write(preview_other.join("keep.txt"), b"z").unwrap();
         std::fs::write(clip_own.join("c.txt"), b"y").unwrap();
 
         cleanup_p2f_temp_dirs_in(&base, 4242);
 
-        assert!(!base.join("p2f_archive_preview").exists());
+        assert!(!base.join("p2f_archive_preview_4242").exists());
+        assert!(base.join("p2f_archive_preview_9999").exists());
         assert!(!clip_own.exists());
         assert!(clip_other.exists());
         assert!(keep_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_cleanup_stale_p2f_temp_dirs_in() {
+        use p2f_lib::fs::cleanup_stale_p2f_temp_dirs_in;
+        use std::env::temp_dir;
+
+        let base = temp_dir().join("p2f_cleanup_stale_test");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let stale_preview = base.join("p2f_archive_preview_1111").join("sub");
+        let stale_clip = base.join("p2f_clip_1111_1");
+        let stale_stage = base.join("p2f_add_stage_1111_2");
+        let legacy_preview = base.join("p2f_archive_preview");
+        let alive_preview = base.join("p2f_archive_preview_2222");
+        let alive_clip = base.join("p2f_clip_2222_3");
+        let unrelated = base.join("p2f_unrelated");
+
+        for p in [
+            &stale_preview,
+            &stale_clip,
+            &stale_stage,
+            &legacy_preview,
+            &alive_preview,
+            &alive_clip,
+            &unrelated,
+        ] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+
+        cleanup_stale_p2f_temp_dirs_in(&base, |pid| pid == 2222);
+
+        assert!(!base.join("p2f_archive_preview_1111").exists());
+        assert!(!stale_clip.exists());
+        assert!(!stale_stage.exists());
+        assert!(!legacy_preview.exists());
+        assert!(alive_preview.exists());
+        assert!(alive_clip.exists());
+        assert!(unrelated.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_archive_special_filenames_dash_and_at() {
+        use p2f_lib::fs::{
+            ArchiveLocation, ArchiveOutcome, compress_to_archive, compress_to_zip,
+            delete_from_archive, extract_archive, extract_archive_items_to_temp,
+            list_archive_raw_entries,
+        };
+        use std::env::temp_dir;
+        use std::sync::atomic::AtomicBool;
+
+        let base = temp_dir().join("p2f_special_filenames_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let out_zip = base.join("out_zip");
+        let out_partial = base.join("out_partial");
+        let out_tgz = base.join("out_tgz");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("-dash.txt"), b"dash-body").unwrap();
+        std::fs::write(src_dir.join("@at.txt"), b"at-body").unwrap();
+
+        let names = vec!["-dash.txt".to_string(), "@at.txt".to_string()];
+        let cancel = AtomicBool::new(false);
+
+        // ZIP 経路（7z 導入環境は 7z.exe、未導入環境は tar.exe）
+        let zip_path = base.join("special.zip");
+        assert_eq!(
+            compress_to_zip(&src_dir, &names, &zip_path, &cancel, &mut |_| {}).unwrap(),
+            ArchiveOutcome::Completed
+        );
+        let raw_entries = list_archive_raw_entries(&zip_path).unwrap();
+        assert!(raw_entries.iter().any(|e| e.path == "-dash.txt"));
+        assert!(raw_entries.iter().any(|e| e.path == "@at.txt"));
+
+        assert_eq!(
+            extract_archive(&zip_path, &out_zip, &cancel, &mut |_| {}).unwrap(),
+            ArchiveOutcome::Completed
+        );
+        assert_eq!(
+            std::fs::read(out_zip.join("-dash.txt")).unwrap(),
+            b"dash-body"
+        );
+        assert_eq!(std::fs::read(out_zip.join("@at.txt")).unwrap(), b"at-body");
+
+        assert_eq!(
+            extract_archive_items_to_temp(
+                &zip_path,
+                &["@at.txt".to_string(), "-dash.txt".to_string()],
+                &out_partial,
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap(),
+            ArchiveOutcome::Completed
+        );
+        assert_eq!(
+            std::fs::read(out_partial.join("-dash.txt")).unwrap(),
+            b"dash-body"
+        );
+        assert_eq!(
+            std::fs::read(out_partial.join("@at.txt")).unwrap(),
+            b"at-body"
+        );
+
+        let loc = ArchiveLocation {
+            archive_path: zip_path.clone(),
+            inner_dir: String::new(),
+        };
+        assert_eq!(
+            delete_from_archive(
+                &loc.archive_path,
+                &["@at.txt".to_string()],
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap(),
+            ArchiveOutcome::Completed
+        );
+        let after_del = list_archive_raw_entries(&zip_path).unwrap();
+        assert!(!after_del.iter().any(|e| e.path == "@at.txt"));
+        assert!(after_del.iter().any(|e| e.path == "-dash.txt"));
+
+        // .tar.gz 経路（tar.exe 強制経路）
+        let tgz_path = base.join("special.tar.gz");
+        assert_eq!(
+            compress_to_archive(&src_dir, &names, &tgz_path, &cancel, &mut |_| {}).unwrap(),
+            ArchiveOutcome::Completed
+        );
+        assert_eq!(
+            extract_archive(&tgz_path, &out_tgz, &cancel, &mut |_| {}).unwrap(),
+            ArchiveOutcome::Completed
+        );
+        assert_eq!(
+            std::fs::read(out_tgz.join("-dash.txt")).unwrap(),
+            b"dash-body"
+        );
+        assert_eq!(std::fs::read(out_tgz.join("@at.txt")).unwrap(), b"at-body");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_encrypted_archive_fails_without_hanging() {
+        use p2f_lib::fs::{
+            ArchiveLocation, add_entries_to_archive, extract_archive, list_archive_raw_entries,
+        };
+        use std::env::temp_dir;
+        use std::os::windows::process::CommandExt;
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::AtomicBool;
+
+        let Some(exe_7z) = [
+            PathBuf::from(r"C:\Program Files\7-Zip\7z.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\7-Zip\7z.exe"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file()) else {
+            return;
+        };
+
+        let base = temp_dir().join("p2f_encrypted_archive_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("secret.txt"), b"top-secret").unwrap();
+        std::fs::write(src_dir.join("extra.txt"), b"extra").unwrap();
+
+        let enc_zip = base.join("enc.zip");
+        let enc_7z = base.join("enc.7z");
+
+        let st_zip = Command::new(&exe_7z)
+            .current_dir(&src_dir)
+            .args(["a", "-y", "-psecret123", "--"])
+            .arg(&enc_zip)
+            .arg("secret.txt")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(st_zip.success());
+
+        let st_7z = Command::new(&exe_7z)
+            .current_dir(&src_dir)
+            .args(["a", "-y", "-psecret123", "-mhe=on", "--"])
+            .arg(&enc_7z)
+            .arg("secret.txt")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(st_7z.success());
+
+        let cancel = AtomicBool::new(false);
+        let err_zip = extract_archive(&enc_zip, &out_dir, &cancel, &mut |_| {}).unwrap_err();
+        assert!(err_zip.contains("パスワード保護"));
+
+        let err_7z_list = list_archive_raw_entries(&enc_7z).unwrap_err();
+        assert!(err_7z_list.contains("パスワード保護"));
+
+        let loc = ArchiveLocation {
+            archive_path: enc_7z.clone(),
+            inner_dir: String::new(),
+        };
+        let err_7z_add =
+            add_entries_to_archive(&loc, &[src_dir.join("extra.txt")], &cancel, &mut |_| {})
+                .unwrap_err();
+        assert!(err_7z_add.contains("パスワード保護"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

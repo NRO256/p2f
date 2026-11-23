@@ -499,9 +499,7 @@ pub(crate) fn action_open_archive_file(loc: &fs::ArchiveLocation, entry_name: &s
         .to_lowercase()
         .hash(&mut hasher);
     inner_rel.to_lowercase().hash(&mut hasher);
-    let preview_root = std::env::temp_dir()
-        .join("p2f_archive_preview")
-        .join(format!("{:016x}", hasher.finish()));
+    let preview_root = fs::archive_preview_root().join(format!("{:016x}", hasher.finish()));
 
     let arc_path = loc.archive_path.clone();
     let rel_clone = inner_rel.clone();
@@ -2201,11 +2199,19 @@ pub(crate) fn action_toggle_show_hidden() {
     });
 }
 
-fn launch_shell_in_current_dir(exe_name: &str, display_name: &str) {
+fn launch_shell_in_current_dir(exe_path: &Path, display_name: &str) {
     let info = with_state(|state| (state.hwnd_main, state.active_pane().current_path.clone()));
     let Some((hwnd_main, raw_dir)) = info else {
         return;
     };
+
+    if !exe_path.is_file() {
+        show_error_dialog(
+            &format!("{display_name} 起動エラー"),
+            &format!("{display_name} ({}) が見つかりません。", exe_path.display()),
+        );
+        return;
+    }
 
     let current_dir = if let Some(loc) = fs::parse_archive_location(&raw_dir) {
         loc.archive_path
@@ -2225,7 +2231,8 @@ fn launch_shell_in_current_dir(exe_name: &str, display_name: &str) {
     }
 
     let op_w = to_pcwstr("open");
-    let exe_w = to_pcwstr(exe_name);
+    let exe_str = exe_path.to_string_lossy();
+    let exe_w = to_pcwstr(&exe_str);
     let dir_str = current_dir.to_string_lossy();
     let dir_w = to_pcwstr(&dir_str);
 
@@ -2242,7 +2249,7 @@ fn launch_shell_in_current_dir(exe_name: &str, display_name: &str) {
     if ret <= 32 {
         show_error_dialog(
             &format!("{display_name} 起動エラー"),
-            &format!("{display_name} ({exe_name}) を起動できませんでした (コード: {ret})。"),
+            &format!("{display_name} ({exe_str}) を起動できませんでした (コード: {ret})。"),
         );
     } else {
         with_state_mut(|state| {
@@ -2252,11 +2259,17 @@ fn launch_shell_in_current_dir(exe_name: &str, display_name: &str) {
 }
 
 pub(crate) fn action_open_powershell() {
-    launch_shell_in_current_dir("powershell.exe", "PowerShell");
+    let ps_path = fs::system_root_dir()
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    launch_shell_in_current_dir(&ps_path, "PowerShell");
 }
 
 pub(crate) fn action_open_cmd() {
-    launch_shell_in_current_dir("cmd.exe", "コマンドプロンプト");
+    let cmd_path = fs::system_root_dir().join("System32").join("cmd.exe");
+    launch_shell_in_current_dir(&cmd_path, "コマンドプロンプト");
 }
 
 fn default_archive_name(names: &[String], current_dir: &Path) -> String {

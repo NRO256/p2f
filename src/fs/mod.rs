@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 pub use archive::{
-    ArchiveLocation, RawArchiveEntry, TempDirGuard, add_entries_to_archive,
-    archive_rel_is_same_or_descendant, calculate_archive_selection_stats, cleanup_p2f_temp_dirs_in,
+    ArchiveLocation, RawArchiveEntry, TempDirGuard, add_entries_to_archive, archive_preview_root,
+    archive_preview_root_in, archive_rel_is_same_or_descendant, calculate_archive_selection_stats,
+    cleanup_p2f_temp_dirs_in, cleanup_stale_p2f_temp_dirs, cleanup_stale_p2f_temp_dirs_in,
     compress_to_archive, create_empty_file_in_archive, create_folder_in_archive,
     delete_from_archive, extract_archive, extract_archive_items_to_temp, is_archive_file_name,
     is_archive_self_or_ancestor, is_extractable_archive_name, is_navigable_path,
@@ -114,16 +115,116 @@ pub fn list_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
     Ok(entries)
 }
 
-fn format_unix_secs(secs: u64) -> String {
-    // 簡易JST変換（+9時間 = 32400秒）
-    let jst_secs = secs + 9 * 3600;
-    let days = jst_secs / 86400;
-    let rem_secs = jst_secs % 86400;
-    let hours = rem_secs / 3600;
-    let minutes = (rem_secs % 3600) / 60;
+const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
+const TICKS_PER_SEC: u64 = 10_000_000;
+const TICKS_PER_MS: u64 = 10_000;
 
-    let (year, month, day) = days_to_ymd(days);
-    format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}")
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+#[allow(clippy::upper_case_acronyms)]
+struct FILETIME {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+#[allow(clippy::upper_case_acronyms)]
+struct SYSTEMTIME {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FileTimeToSystemTime(lpFileTime: *const FILETIME, lpSystemTime: *mut SYSTEMTIME) -> i32;
+    fn SystemTimeToFileTime(lpSystemTime: *const SYSTEMTIME, lpFileTime: *mut FILETIME) -> i32;
+    fn SystemTimeToTzSpecificLocalTime(
+        lpTimeZoneInformation: *const std::ffi::c_void,
+        lpUniversalTime: *const SYSTEMTIME,
+        lpLocalTime: *mut SYSTEMTIME,
+    ) -> i32;
+    fn TzSpecificLocalTimeToSystemTime(
+        lpTimeZoneInformation: *const std::ffi::c_void,
+        lpLocalTime: *const SYSTEMTIME,
+        lpUniversalTime: *mut SYSTEMTIME,
+    ) -> i32;
+}
+
+pub(crate) fn system_root_dir() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+pub(crate) fn format_unix_secs(secs: u64) -> String {
+    let Some(ticks) = secs
+        .checked_add(WINDOWS_TO_UNIX_EPOCH_SECS)
+        .and_then(|s| s.checked_mul(TICKS_PER_SEC))
+    else {
+        return String::new();
+    };
+    let ft = FILETIME {
+        dw_low_date_time: (ticks & 0xFFFF_FFFF) as u32,
+        dw_high_date_time: (ticks >> 32) as u32,
+    };
+    let mut utc_st = SYSTEMTIME::default();
+    let mut local_st = SYSTEMTIME::default();
+    let ok = unsafe {
+        FileTimeToSystemTime(&raw const ft, &raw mut utc_st) != 0
+            && SystemTimeToTzSpecificLocalTime(
+                std::ptr::null(),
+                &raw const utc_st,
+                &raw mut local_st,
+            ) != 0
+    };
+    if !ok {
+        return String::new();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        local_st.w_year, local_st.w_month, local_st.w_day, local_st.w_hour, local_st.w_minute
+    )
+}
+
+pub(crate) fn local_ymdhms_to_unix_ms(
+    year: u16,
+    month: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+) -> u64 {
+    let local_st = SYSTEMTIME {
+        w_year: year,
+        w_month: month,
+        w_day_of_week: 0,
+        w_day: day,
+        w_hour: hour,
+        w_minute: minute,
+        w_second: second,
+        w_milliseconds: 0,
+    };
+    let mut utc_st = SYSTEMTIME::default();
+    let mut ft = FILETIME::default();
+    let ok = unsafe {
+        TzSpecificLocalTimeToSystemTime(std::ptr::null(), &raw const local_st, &raw mut utc_st) != 0
+            && SystemTimeToFileTime(&raw const utc_st, &raw mut ft) != 0
+    };
+    if !ok {
+        return 0;
+    }
+    let ticks = ((ft.dw_high_date_time as u64) << 32) | (ft.dw_low_date_time as u64);
+    let epoch_ticks = WINDOWS_TO_UNIX_EPOCH_SECS * TICKS_PER_SEC;
+    ticks.saturating_sub(epoch_ticks) / TICKS_PER_MS
 }
 
 fn format_system_time(st: SystemTime) -> String {
@@ -153,21 +254,6 @@ pub(crate) fn format_file_brief(path: &Path) -> String {
     } else {
         format!("{size_str} ({modified})")
     }
-}
-
-fn days_to_ymd(days: u64) -> (i32, u32, u32) {
-    // Howard Hinnant の定数時間グレゴリオ暦変換（1970-01-01 起点）
-    let z = days as i64 + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u32;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year as i32, m, d)
 }
 
 fn format_attributes(is_dir: bool, attrs: u32) -> String {
@@ -1267,15 +1353,25 @@ mod tests {
     }
 
     #[test]
-    fn test_days_to_ymd_and_paths_equal() {
-        // 1970-01-01 (days = 0)
-        assert_eq!(days_to_ymd(0), (1970, 1, 1));
-        // 2000-02-29 (400年周期うるう年: 11016日)
-        assert_eq!(days_to_ymd(11_016), (2000, 2, 29));
-        // 2024-02-29 (うるう年: 19782日)
-        assert_eq!(days_to_ymd(19_782), (2024, 2, 29));
-        // 2026-11-18 (20775日)
-        assert_eq!(days_to_ymd(20_775), (2026, 11, 18));
+    fn test_local_timezone_roundtrip_and_paths_equal() {
+        // うるう日や任意日時を含めて Win32 ローカルTZ変換の往復整合を検証
+        for &unix_secs in &[
+            86_400u64,        // 1970-01-02 UTC
+            951_825_600u64,   // 2000-02-29 12:00 UTC
+            1_709_208_000u64, // 2024-02-29 12:00 UTC
+            1_795_003_200u64, // 2026-11-18 12:00 UTC
+        ] {
+            let formatted = format_unix_secs(unix_secs);
+            assert_eq!(formatted.len(), 16);
+            let y: u16 = formatted[0..4].parse().unwrap();
+            let m: u16 = formatted[5..7].parse().unwrap();
+            let d: u16 = formatted[8..10].parse().unwrap();
+            let hh: u16 = formatted[11..13].parse().unwrap();
+            let mm: u16 = formatted[14..16].parse().unwrap();
+            let roundtrip_ms = local_ymdhms_to_unix_ms(y, m, d, hh, mm, 0);
+            let expected_minute_ms = (unix_secs - (unix_secs % 60)) * 1000;
+            assert_eq!(roundtrip_ms, expected_minute_ms);
+        }
 
         assert!(paths_equal_ignore_case(
             Path::new("C:\\Work\\Docs"),

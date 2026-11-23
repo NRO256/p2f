@@ -15,6 +15,19 @@ use super::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const NON_INTERACTIVE_7Z_PASS_ARG: &str = "-p__P2F_NO_PASSWORD__";
+const MAX_STDERR_BYTES: usize = 256 * 1024;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const STILL_ACTIVE: u32 = 259;
+const ERROR_ACCESS_DENIED: u32 = 5;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
+    fn GetExitCodeProcess(hProcess: isize, lpExitCode: *mut u32) -> i32;
+    fn CloseHandle(hObject: isize) -> i32;
+    fn GetLastError() -> u32;
+}
 
 const COMPOUND_TAR_EXTS: &[&str] = &[".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"];
 const SHORT_COMPOUND_TAR_EXTS: &[&str] = &[".tgz", ".tbz2", ".txz", ".tzst"];
@@ -226,17 +239,37 @@ pub fn archive_rel_is_same_or_descendant(src_rel: &str, dst_dir_rel: &str) -> bo
     }
 }
 
+fn find_tar_exe() -> &'static Path {
+    static CACHE: OnceLock<PathBuf> = OnceLock::new();
+    CACHE
+        .get_or_init(|| super::system_root_dir().join("System32").join("tar.exe"))
+        .as_path()
+}
+
 fn find_7z_exe() -> Option<&'static Path> {
     static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
-            let candidates = [
+            let mut candidates = vec![
                 PathBuf::from(r"C:\Program Files\7-Zip\7z.exe"),
                 PathBuf::from(r"C:\Program Files (x86)\7-Zip\7z.exe"),
-                PathBuf::from("7z.exe"),
             ];
+            if let Some(path_env) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_env) {
+                    if !dir.is_absolute() {
+                        continue;
+                    }
+                    let cand = dir.join("7z.exe");
+                    if !candidates
+                        .iter()
+                        .any(|existing| paths_equal_ignore_case(existing, &cand))
+                    {
+                        candidates.push(cand);
+                    }
+                }
+            }
             for cand in candidates {
-                if cand.is_absolute() && !cand.is_file() {
+                if !cand.is_absolute() || !cand.is_file() {
                     continue;
                 }
                 let ok = Command::new(&cand)
@@ -281,6 +314,49 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn is_encrypted_archive_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("wrong password")
+        || lower.contains("headers error")
+        || lower.contains("can not open encrypted archive")
+        || lower.contains("enter password")
+}
+
+fn format_archive_error(err_prefix: &str, detail: &str) -> String {
+    let trimmed = detail.trim();
+    if trimmed.is_empty() {
+        return err_prefix.to_string();
+    }
+    if is_encrypted_archive_error(trimmed) {
+        return format!("{err_prefix}: パスワード保護された書庫には対応していません ({trimmed})");
+    }
+    format!("{err_prefix}: {trimmed}")
+}
+
+fn spawn_stderr_drain(
+    stderr: Option<std::process::ChildStderr>,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let Some(mut pipe) = stderr else {
+            return String::new();
+        };
+        let mut collected = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if collected.len() < MAX_STDERR_BYTES {
+                        let remain = MAX_STDERR_BYTES - collected.len();
+                        collected.extend_from_slice(&chunk[..n.min(remain)]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&collected).trim().to_string()
+    })
+}
+
 pub(crate) fn run_command_with_cancel(
     cmd: &mut Command,
     cancel: &AtomicBool,
@@ -296,11 +372,13 @@ pub(crate) fn run_command_with_cancel(
         .spawn()
         .map_err(|e| format!("{err_prefix}: 実行コマンドを起動できませんでした: {e}"))?;
 
+    let stderr_handle = spawn_stderr_drain(child.stderr.take());
     let started = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stderr_handle.join();
             if let Some(p) = cleanup_on_cancel {
                 let _ = fs::remove_file(p);
             }
@@ -309,18 +387,10 @@ pub(crate) fn run_command_with_cancel(
 
         match child.try_wait() {
             Ok(Some(status)) => {
+                let stderr_msg = stderr_handle.join().unwrap_or_default();
                 if status.success() {
                     return Ok(ArchiveOutcome::Completed);
                 }
-                let stderr_msg = child
-                    .stderr
-                    .take()
-                    .and_then(|mut s| {
-                        let mut buf = Vec::new();
-                        s.read_to_end(&mut buf).ok()?;
-                        Some(String::from_utf8_lossy(&buf).trim().to_string())
-                    })
-                    .unwrap_or_default();
                 let code_desc = status
                     .code()
                     .map(|c| c.to_string())
@@ -328,13 +398,18 @@ pub(crate) fn run_command_with_cancel(
                 if stderr_msg.is_empty() {
                     return Err(format!("{err_prefix} (終了コード: {code_desc})"));
                 }
-                return Err(format!("{err_prefix}: {stderr_msg}"));
+                return Err(format_archive_error(err_prefix, &stderr_msg));
             }
             Ok(None) => {
                 on_tick(started.elapsed().as_millis() as u64);
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return Err(format!("{err_prefix}: 待機に失敗しました: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_handle.join();
+                return Err(format!("{err_prefix}: 待機に失敗しました: {e}"));
+            }
         }
     }
 }
@@ -365,7 +440,7 @@ fn run_output_command(cmd: &mut Command, err_prefix: &str) -> Result<Vec<u8>, St
                 .map_or_else(|| "不明".to_string(), |c| c.to_string())
         )
     };
-    Err(format!("{err_prefix}: {detail}"))
+    Err(format_archive_error(err_prefix, &detail))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,16 +452,6 @@ pub struct RawArchiveEntry {
     pub modified_ms: u64,
     pub is_hidden: bool,
     pub attr_str: String,
-}
-
-fn ymd_to_unix_days(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m_adj = if month > 2 { month - 3 } else { month + 9 } as u64;
-    let doy = (153 * m_adj + 2) / 5 + u64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
 }
 
 fn parse_7z_datetime(raw: &str) -> (String, u64) {
@@ -403,29 +468,27 @@ fn parse_7z_datetime(raw: &str) -> (String, u64) {
         return (String::new(), 0);
     }
     let display = s[..16].to_string();
-    let Ok(year) = s[0..4].parse::<i64>() else {
+    let Ok(year) = s[0..4].parse::<u16>() else {
         return (display, 0);
     };
-    let Ok(month) = s[5..7].parse::<u32>() else {
+    let Ok(month) = s[5..7].parse::<u16>() else {
         return (display, 0);
     };
-    let Ok(day) = s[8..10].parse::<u32>() else {
+    let Ok(day) = s[8..10].parse::<u16>() else {
         return (display, 0);
     };
-    let Ok(hour) = s[11..13].parse::<i64>() else {
+    let Ok(hour) = s[11..13].parse::<u16>() else {
         return (display, 0);
     };
-    let Ok(minute) = s[14..16].parse::<i64>() else {
+    let Ok(minute) = s[14..16].parse::<u16>() else {
         return (display, 0);
     };
     let second = if s.len() >= 19 && bytes.get(16) == Some(&b':') {
-        s[17..19].parse::<i64>().unwrap_or(0)
+        s[17..19].parse::<u16>().unwrap_or(0)
     } else {
         0
     };
-    let days = ymd_to_unix_days(year, month, day);
-    let local_secs = days * 86_400 + hour * 3_600 + minute * 60 + second - 9 * 3_600;
-    let ms = local_secs.max(0) as u64 * 1000;
+    let ms = super::local_ymdhms_to_unix_ms(year, month, day, hour, minute, second);
     (display, ms)
 }
 
@@ -592,18 +655,20 @@ pub fn parse_tar_list_output(text: &str) -> Result<Vec<RawArchiveEntry>, String>
 }
 
 pub fn list_archive_raw_entries(archive_path: &Path) -> Result<Vec<RawArchiveEntry>, String> {
-    if !is_compound_tar_name(&archive_path.to_string_lossy())
+    let abs_archive = abs_path(archive_path);
+    if !is_compound_tar_name(&abs_archive.to_string_lossy())
         && let Some(exe_7z) = find_7z_exe()
     {
         let mut cmd = Command::new(exe_7z);
-        cmd.args(["l", "-slt", "-sccUTF-8", "--"]).arg(archive_path);
+        cmd.args(["l", "-slt", "-sccUTF-8", NON_INTERACTIVE_7Z_PASS_ARG, "--"])
+            .arg(&abs_archive);
         let stdout = run_output_command(&mut cmd, "書庫一覧の取得に失敗しました")?;
         let text = String::from_utf8_lossy(&stdout);
         return parse_7z_slt_output(&text);
     }
 
-    let mut cmd = Command::new("tar.exe");
-    cmd.arg("-tf").arg(archive_path);
+    let mut cmd = Command::new(find_tar_exe());
+    cmd.arg("-tf").arg(&abs_archive);
     let stdout = run_output_command(&mut cmd, "書庫一覧の取得に失敗しました")?;
     let text = String::from_utf8_lossy(&stdout);
     parse_tar_list_output(&text)
@@ -795,6 +860,42 @@ fn to_os_arg(rel: &str) -> String {
     rel.replace('/', "\\")
 }
 
+fn escape_7z_local_arg(rel: &str) -> String {
+    if rel.starts_with('-') || rel.starts_with('@') {
+        format!(".\\{rel}")
+    } else {
+        rel.to_string()
+    }
+}
+
+fn escape_tar_rel_arg(rel: &str) -> String {
+    let norm = rel.replace('\\', "/");
+    let stripped = norm.strip_prefix("./").unwrap_or(&norm);
+    if stripped.starts_with('-') || stripped.starts_with('@') {
+        format!("./{stripped}")
+    } else {
+        norm
+    }
+}
+
+fn push_7z_archive_item_args<'a, I>(cmd: &mut Command, abs_archive: &Path, inner_args: I)
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut after_sep = Vec::new();
+    for item in inner_args {
+        if item.starts_with('@') {
+            cmd.arg(format!("-i!{item}"));
+        } else {
+            after_sep.push(item);
+        }
+    }
+    cmd.arg("--").arg(abs_archive);
+    for item in after_sep {
+        cmd.arg(item);
+    }
+}
+
 fn abs_path(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -819,12 +920,12 @@ pub fn compress_to_archive(
             .args(["a", "-y", "--"])
             .arg(&abs_dst);
         for name in item_names {
-            cmd.arg(name);
+            cmd.arg(escape_7z_local_arg(name));
         }
         return run_command_with_cancel(&mut cmd, cancel, on_tick, Some(&abs_dst), "書庫圧縮失敗");
     }
 
-    let mut cmd = Command::new("tar.exe");
+    let mut cmd = Command::new(find_tar_exe());
     cmd.arg("-a")
         .arg("-c")
         .arg("-f")
@@ -833,7 +934,7 @@ pub fn compress_to_archive(
         .arg(src_base_dir)
         .arg("--");
     for name in item_names {
-        cmd.arg(name);
+        cmd.arg(escape_tar_rel_arg(name));
     }
 
     run_command_with_cancel(&mut cmd, cancel, on_tick, Some(&abs_dst), "書庫圧縮失敗")
@@ -845,26 +946,27 @@ pub fn extract_archive(
     cancel: &AtomicBool,
     on_tick: &mut dyn FnMut(u64),
 ) -> Result<ArchiveOutcome, String> {
-    // 展開前にZip Slip検証を実施
-    let _ = list_archive_raw_entries(archive_path)?;
+    let abs_archive = abs_path(archive_path);
+    // 展開前にZip Slip検証および暗号化ヘッダ確認を実施
+    let _ = list_archive_raw_entries(&abs_archive)?;
     fs::create_dir_all(dst_dir).map_err(|e| format!("展開先フォルダを作成できません: {e}"))?;
 
-    if !is_compound_tar_name(&archive_path.to_string_lossy())
+    if !is_compound_tar_name(&abs_archive.to_string_lossy())
         && let Some(exe_7z) = find_7z_exe()
     {
         let out_switch = format!("-o{}", dst_dir.to_string_lossy());
         let mut cmd = Command::new(exe_7z);
-        cmd.args(["x", "-y", "-aoa"])
+        cmd.args(["x", "-y", "-aoa", NON_INTERACTIVE_7Z_PASS_ARG])
             .arg(out_switch)
             .arg("--")
-            .arg(archive_path);
+            .arg(&abs_archive);
         return run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫展開失敗");
     }
 
-    let mut cmd = Command::new("tar.exe");
+    let mut cmd = Command::new(find_tar_exe());
     cmd.arg("-x")
         .arg("-f")
-        .arg(archive_path)
+        .arg(&abs_archive)
         .arg("-C")
         .arg(dst_dir);
     run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫展開失敗")
@@ -885,33 +987,31 @@ pub fn extract_archive_items_to_temp(
             return Err(format!("不正な書庫内パスです: {rel}"));
         }
     }
-    let _ = list_archive_raw_entries(archive_path)?;
+    let abs_archive = abs_path(archive_path);
+    let _ = list_archive_raw_entries(&abs_archive)?;
     fs::create_dir_all(temp_dir).map_err(|e| format!("一時展開フォルダを作成できません: {e}"))?;
 
-    if !is_compound_tar_name(&archive_path.to_string_lossy())
+    if !is_compound_tar_name(&abs_archive.to_string_lossy())
         && let Some(exe_7z) = find_7z_exe()
     {
         let out_switch = format!("-o{}", temp_dir.to_string_lossy());
+        let os_items: Vec<String> = inner_paths.iter().map(|r| to_os_arg(r)).collect();
         let mut cmd = Command::new(exe_7z);
-        cmd.args(["x", "-y", "-aoa"])
-            .arg(out_switch)
-            .arg("--")
-            .arg(archive_path);
-        for rel in inner_paths {
-            cmd.arg(to_os_arg(rel));
-        }
+        cmd.args(["x", "-y", "-aoa", NON_INTERACTIVE_7Z_PASS_ARG])
+            .arg(out_switch);
+        push_7z_archive_item_args(&mut cmd, &abs_archive, os_items.iter().map(String::as_str));
         return run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫項目抽出失敗");
     }
 
-    let mut cmd = Command::new("tar.exe");
+    let mut cmd = Command::new(find_tar_exe());
     cmd.arg("-x")
         .arg("-f")
-        .arg(archive_path)
+        .arg(&abs_archive)
         .arg("-C")
         .arg(temp_dir)
         .arg("--");
     for rel in inner_paths {
-        cmd.arg(rel.replace('\\', "/"));
+        cmd.arg(escape_tar_rel_arg(rel));
     }
     run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫項目抽出失敗")
 }
@@ -974,7 +1074,7 @@ fn repack_with_tar(
         .unwrap_or_else(|| "repack.zip".to_string());
     let tmp_archive = tmp_archive_guard.path().join(archive_name);
 
-    let mut cmd = Command::new("tar.exe");
+    let mut cmd = Command::new(find_tar_exe());
     cmd.arg("-a")
         .arg("-c")
         .arg("-f")
@@ -984,7 +1084,7 @@ fn repack_with_tar(
     if !names.is_empty() {
         cmd.arg("--");
         for n in &names {
-            cmd.arg(n);
+            cmd.arg(escape_tar_rel_arg(n));
         }
     } else {
         return Err(format!(
@@ -1017,6 +1117,9 @@ pub fn add_entries_to_archive(
     }
 
     if let Some(exe_7z) = find_7z_exe() {
+        if abs_archive.is_file() {
+            let _ = list_archive_raw_entries(&abs_archive)?;
+        }
         let common_parent = src_paths[0].parent().filter(|p| {
             loc.inner_dir.is_empty()
                 && src_paths
@@ -1033,7 +1136,7 @@ pub fn add_entries_to_archive(
                 let Some(name) = src.file_name() else {
                     return Err("追加対象のファイル名が不正です".to_string());
                 };
-                cmd.arg(name);
+                cmd.arg(escape_7z_local_arg(&name.to_string_lossy()));
             }
             return run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫への追加失敗");
         }
@@ -1061,7 +1164,7 @@ pub fn add_entries_to_archive(
             .args(["a", "-y", "--"])
             .arg(&abs_archive);
         for rel in &arg_rel_paths {
-            cmd.arg(rel);
+            cmd.arg(escape_7z_local_arg(rel));
         }
         return run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫への追加失敗");
     }
@@ -1107,11 +1210,10 @@ pub fn delete_from_archive(
 
     let abs_archive = abs_path(archive_path);
     if let Some(exe_7z) = find_7z_exe() {
+        let os_items: Vec<String> = inner_paths.iter().map(|r| to_os_arg(r)).collect();
         let mut cmd = Command::new(exe_7z);
-        cmd.args(["d", "-y", "--"]).arg(&abs_archive);
-        for rel in inner_paths {
-            cmd.arg(to_os_arg(rel));
-        }
+        cmd.args(["d", "-y", NON_INTERACTIVE_7Z_PASS_ARG]);
+        push_7z_archive_item_args(&mut cmd, &abs_archive, os_items.iter().map(String::as_str));
         return run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫内項目の削除失敗");
     }
 
@@ -1156,7 +1258,7 @@ pub fn rename_in_archive(
 
     if let Some(exe_7z) = find_7z_exe() {
         let mut cmd = Command::new(exe_7z);
-        cmd.args(["rn", "-y", "--"])
+        cmd.args(["rn", "-y", NON_INTERACTIVE_7Z_PASS_ARG, "--"])
             .arg(&abs_archive)
             .arg(to_os_arg(&old_rel))
             .arg(to_os_arg(&new_rel));
@@ -1214,8 +1316,62 @@ pub fn create_empty_file_in_archive(loc: &ArchiveLocation, name: &str) -> Result
     Ok(loc.virtual_child_path(name))
 }
 
+const STALE_TEMP_PREFIXES_WITH_SEQ: &[&str] = &[
+    "p2f_clip_",
+    "p2f_repack_arc_",
+    "p2f_add_stage_",
+    "p2f_tar_add_stage_",
+    "p2f_tar_del_stage_",
+    "p2f_tar_rn_stage_",
+    "p2f_arc_mkdir_",
+    "p2f_arc_mkfile_",
+    "p2f_arc_stage_",
+    "p2f_arc_to_local_",
+    "p2f_arc_to_arc_",
+];
+
+pub fn archive_preview_root_in(base_temp_dir: &Path, pid: u32) -> PathBuf {
+    base_temp_dir.join(format!("p2f_archive_preview_{pid}"))
+}
+
+pub fn archive_preview_root() -> PathBuf {
+    archive_preview_root_in(&std::env::temp_dir(), std::process::id())
+}
+
+fn extract_pid_from_temp_dir_name(name: &str) -> Option<u32> {
+    if let Some(rest) = name.strip_prefix("p2f_archive_preview_") {
+        return rest.parse::<u32>().ok();
+    }
+    for prefix in STALE_TEMP_PREFIXES_WITH_SEQ {
+        if let Some(rest) = name.strip_prefix(prefix)
+            && let Some((pid_str, seq_str)) = rest.split_once('_')
+            && let Ok(pid) = pid_str.parse::<u32>()
+            && seq_str.parse::<u64>().is_ok()
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return true;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle == 0 {
+        return unsafe { GetLastError() == ERROR_ACCESS_DENIED };
+    }
+    let mut exit_code: u32 = 0;
+    let ok = unsafe { GetExitCodeProcess(handle, &raw mut exit_code) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    ok != 0 && exit_code == STILL_ACTIVE
+}
+
 pub fn cleanup_p2f_temp_dirs_in(base_temp_dir: &Path, pid: u32) {
-    let preview_dir = base_temp_dir.join("p2f_archive_preview");
+    let preview_dir = archive_preview_root_in(base_temp_dir, pid);
     if preview_dir.exists() {
         let _ = fs::remove_dir_all(&preview_dir);
     }
@@ -1232,6 +1388,37 @@ pub fn cleanup_p2f_temp_dirs_in(base_temp_dir: &Path, pid: u32) {
             }
         }
     }
+}
+
+pub fn cleanup_stale_p2f_temp_dirs_in<F>(base_temp_dir: &Path, mut is_pid_alive: F)
+where
+    F: FnMut(u32) -> bool,
+{
+    let legacy_preview = base_temp_dir.join("p2f_archive_preview");
+    if legacy_preview.is_dir() {
+        let _ = fs::remove_dir_all(&legacy_preview);
+    }
+
+    let Ok(entries) = fs::read_dir(base_temp_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let Some(pid) = extract_pid_from_temp_dir_name(&name_str) else {
+            continue;
+        };
+        if !is_pid_alive(pid) {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            }
+        }
+    }
+}
+
+pub fn cleanup_stale_p2f_temp_dirs() {
+    cleanup_stale_p2f_temp_dirs_in(&std::env::temp_dir(), is_process_alive);
 }
 
 #[cfg(test)]
@@ -1306,5 +1493,43 @@ Attributes = HA
         assert!(parsed[1].is_hidden);
         assert_eq!(parsed[1].attr_str, "--H-A");
         assert_eq!(parsed[1].modified_str, "2026-11-18 13:45");
+    }
+
+    #[test]
+    fn test_archive_argument_escaping_and_error_formatting() {
+        assert_eq!(escape_7z_local_arg("-dash.txt"), ".\\-dash.txt");
+        assert_eq!(escape_7z_local_arg("@list.txt"), ".\\@list.txt");
+        assert_eq!(escape_7z_local_arg("normal.txt"), "normal.txt");
+
+        assert_eq!(escape_tar_rel_arg("-dash.txt"), "./-dash.txt");
+        assert_eq!(escape_tar_rel_arg("@list.txt"), "./@list.txt");
+        assert_eq!(escape_tar_rel_arg("sub\\file.txt"), "sub/file.txt");
+
+        assert_eq!(
+            extract_pid_from_temp_dir_name("p2f_archive_preview_4242"),
+            Some(4242)
+        );
+        assert_eq!(
+            extract_pid_from_temp_dir_name("p2f_clip_4242_7"),
+            Some(4242)
+        );
+        assert_eq!(
+            extract_pid_from_temp_dir_name("p2f_add_stage_100_2"),
+            Some(100)
+        );
+        assert_eq!(extract_pid_from_temp_dir_name("p2f_archive_preview"), None);
+        assert_eq!(extract_pid_from_temp_dir_name("p2f_unrelated_dir"), None);
+
+        let enc_msg = format_archive_error("書庫展開失敗", "ERROR: Wrong password : secret.txt");
+        assert!(enc_msg.contains("パスワード保護された書庫には対応していません"));
+        let normal_msg = format_archive_error("書庫展開失敗", "CRC Failed");
+        assert_eq!(normal_msg, "書庫展開失敗: CRC Failed");
+
+        let tar_exe = find_tar_exe();
+        assert!(tar_exe.is_absolute());
+        assert_eq!(
+            tar_exe.file_name().and_then(|n| n.to_str()),
+            Some("tar.exe")
+        );
     }
 }

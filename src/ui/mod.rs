@@ -44,6 +44,9 @@ pub fn run_app() -> Result<(), String> {
         return Err("RegisterClassExW に失敗しました".to_string());
     }
 
+    // 前回異常終了時などに残留した終了済みPIDの一時作業フォルダを清掃
+    crate::fs::cleanup_stale_p2f_temp_dirs();
+
     // 設定読み込み（前回の左右パスを復元）
     let config = crate::config::AppConfig::load();
 
