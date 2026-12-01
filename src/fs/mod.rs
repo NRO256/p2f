@@ -7,6 +7,7 @@ mod ops;
 mod time;
 mod transfer;
 
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -61,6 +62,34 @@ where
     }
     stack_buf[len] = 0;
     f(stack_buf.as_ptr())
+}
+
+pub(crate) fn move_file_replace_existing(src: &Path, dst: &Path) -> Result<(), String> {
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
+    }
+
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain([0]).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain([0]).collect();
+    let moved = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
 }
 
 pub(crate) fn system_root_dir() -> PathBuf {

@@ -4,9 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::super::{
-    ArchiveOutcome, components_equal_ignore_case, paths_equal_ignore_case, with_wide_z,
-};
+use super::super::{ArchiveOutcome, components_equal_ignore_case, paths_equal_ignore_case};
 use super::command::{
     NON_INTERACTIVE_7Z_PASS_ARG, abs_path, escape_7z_local_arg, escape_tar_rel_arg, find_7z_exe,
     find_tar_exe, push_7z_archive_item_args, run_command_with_cancel, run_output_command,
@@ -180,33 +178,9 @@ fn copy_path_into_stage(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<b
     Ok(true)
 }
 
-fn move_file_replace_existing(src: &Path, dst: &Path) -> Result<(), String> {
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(
-            lpExistingFileName: *const u16,
-            lpNewFileName: *const u16,
-            dwFlags: u32,
-        ) -> i32;
-    }
-
-    let ok = with_wide_z(&src.to_string_lossy(), |src_w| {
-        with_wide_z(&dst.to_string_lossy(), |dst_w| unsafe {
-            MoveFileExW(
-                src_w,
-                dst_w,
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        })
-    });
-    if ok == 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(format!("書庫の更新置換に失敗しました: {err}"));
-    }
-    Ok(())
+fn replace_archive_file(src: &Path, dst: &Path) -> Result<(), String> {
+    super::super::move_file_replace_existing(src, dst)
+        .map_err(|e| format!("書庫の更新置換に失敗しました: {e}"))
 }
 
 pub fn replace_file_safely(src_tmp: &Path, dst: &Path) -> Result<(), String> {
@@ -222,7 +196,7 @@ pub fn replace_file_safely(src_tmp: &Path, dst: &Path) -> Result<(), String> {
         .is_some_and(|sp| paths_equal_ignore_case(sp, parent));
 
     if same_dir {
-        return move_file_replace_existing(src_tmp, dst);
+        return replace_archive_file(src_tmp, dst);
     }
 
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -236,7 +210,7 @@ pub fn replace_file_safely(src_tmp: &Path, dst: &Path) -> Result<(), String> {
         return Err(format!("書庫の更新コピーに失敗しました: {e}"));
     }
 
-    if let Err(e) = move_file_replace_existing(&staged, dst) {
+    if let Err(e) = replace_archive_file(&staged, dst) {
         let _ = fs::remove_file(&staged);
         return Err(e);
     }

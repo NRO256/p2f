@@ -95,66 +95,102 @@ fn normalize_archive_rel_path(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(trimmed.to_string()))
 }
 
-pub fn parse_7z_slt_output(text: &str) -> Result<Vec<RawArchiveEntry>, String> {
-    let mut entries = Vec::new();
-    let mut in_entries = false;
+#[derive(Default)]
+struct SevenZipBlockState {
+    path: Option<String>,
+    folder: Option<bool>,
+    size: u64,
+    modified: String,
+    modified_ms: u64,
+    attrs: String,
+    mode: String,
+    symlink: Option<String>,
+    hardlink: Option<String>,
+}
 
-    let mut cur_path: Option<String> = None;
-    let mut cur_folder: Option<bool> = None;
-    let mut cur_size: u64 = 0;
-    let mut cur_modified = String::new();
-    let mut cur_modified_ms: u64 = 0;
-    let mut cur_attrs = String::new();
-    let mut cur_mode = String::new();
-    let mut cur_symlink: Option<String> = None;
-    let mut cur_hardlink: Option<String> = None;
+impl SevenZipBlockState {
+    fn reset(&mut self) {
+        self.folder = None;
+        self.size = 0;
+        self.modified.clear();
+        self.modified_ms = 0;
+        self.attrs.clear();
+        self.mode.clear();
+        self.symlink = None;
+        self.hardlink = None;
+    }
 
-    #[allow(clippy::too_many_arguments)]
-    let flush_block = |entries: &mut Vec<RawArchiveEntry>,
-                       cur_path: &mut Option<String>,
-                       cur_folder: &mut Option<bool>,
-                       cur_size: &mut u64,
-                       cur_modified: &mut String,
-                       cur_modified_ms: &mut u64,
-                       cur_attrs: &mut String,
-                       cur_mode: &mut String,
-                       cur_symlink: &mut Option<String>,
-                       cur_hardlink: &mut Option<String>|
-     -> Result<(), String> {
-        if let Some(raw_p) = cur_path.take() {
-            if cur_symlink.is_some() || cur_hardlink.is_some() || cur_mode.starts_with(['l', 'L']) {
+    fn clear_empty_field(&mut self, key: &str) {
+        match key {
+            "Attributes" => self.attrs.clear(),
+            "Mode" => self.mode.clear(),
+            "Symbolic Link" => self.symlink = None,
+            "Hard Link" => self.hardlink = None,
+            _ => {}
+        }
+    }
+
+    fn apply_field(&mut self, key: &str, val: &str) {
+        match key {
+            "Path" => self.path = Some(val.to_string()),
+            "Folder" => self.folder = Some(val == "+"),
+            "Size" => self.size = val.trim().parse::<u64>().unwrap_or(0),
+            "Modified" => {
+                let (disp, ms) = parse_7z_datetime(val);
+                self.modified = disp;
+                self.modified_ms = ms;
+            }
+            "Attributes" => self.attrs = val.trim().to_string(),
+            "Mode" => self.mode = val.trim().to_string(),
+            "Symbolic Link" => {
+                let v = val.trim();
+                self.symlink = (!v.is_empty()).then(|| v.to_string());
+            }
+            "Hard Link" => {
+                let v = val.trim();
+                self.hardlink = (!v.is_empty()).then(|| v.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn flush_into(&mut self, entries: &mut Vec<RawArchiveEntry>) -> Result<(), String> {
+        if let Some(raw_p) = self.path.take() {
+            if self.symlink.is_some()
+                || self.hardlink.is_some()
+                || self.mode.starts_with(['l', 'L'])
+            {
                 return Err(format!(
                     "書庫内にシンボリックリンクまたはハードリンクが含まれているため処理できません: {raw_p}"
                 ));
             }
             let had_trailing_slash = raw_p.ends_with('/') || raw_p.ends_with('\\');
             if let Some(norm_path) = normalize_archive_rel_path(&raw_p)? {
-                let is_dir = cur_folder.unwrap_or(false)
+                let is_dir = self.folder.unwrap_or(false)
                     || had_trailing_slash
-                    || cur_attrs.contains('D')
-                    || cur_mode.starts_with('d');
-                let (is_hidden, attr_str) = format_7z_attributes(is_dir, cur_attrs);
+                    || self.attrs.contains('D')
+                    || self.mode.starts_with('d');
+                let (is_hidden, attr_str) = format_7z_attributes(is_dir, &self.attrs);
                 entries.push(RawArchiveEntry {
                     path: norm_path,
                     is_dir,
-                    size: if is_dir { 0 } else { *cur_size },
-                    modified_str: std::mem::take(cur_modified),
-                    modified_ms: *cur_modified_ms,
+                    size: if is_dir { 0 } else { self.size },
+                    modified_str: std::mem::take(&mut self.modified),
+                    modified_ms: self.modified_ms,
                     is_hidden,
                     attr_str,
                 });
             }
         }
-        *cur_folder = None;
-        *cur_size = 0;
-        cur_modified.clear();
-        *cur_modified_ms = 0;
-        cur_attrs.clear();
-        cur_mode.clear();
-        *cur_symlink = None;
-        *cur_hardlink = None;
+        self.reset();
         Ok(())
-    };
+    }
+}
+
+pub fn parse_7z_slt_output(text: &str) -> Result<Vec<RawArchiveEntry>, String> {
+    let mut entries = Vec::new();
+    let mut in_entries = false;
+    let mut block = SevenZipBlockState::default();
 
     for raw_line in text.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -165,68 +201,17 @@ pub fn parse_7z_slt_output(text: &str) -> Result<Vec<RawArchiveEntry>, String> {
             continue;
         }
         if line.is_empty() {
-            flush_block(
-                &mut entries,
-                &mut cur_path,
-                &mut cur_folder,
-                &mut cur_size,
-                &mut cur_modified,
-                &mut cur_modified_ms,
-                &mut cur_attrs,
-                &mut cur_mode,
-                &mut cur_symlink,
-                &mut cur_hardlink,
-            )?;
+            block.flush_into(&mut entries)?;
             continue;
         }
-        let Some((key, val)) = line.split_once(" = ") else {
-            if let Some(key_only) = line.strip_suffix(" =") {
-                match key_only {
-                    "Attributes" => cur_attrs.clear(),
-                    "Mode" => cur_mode.clear(),
-                    "Symbolic Link" => cur_symlink = None,
-                    "Hard Link" => cur_hardlink = None,
-                    _ => {}
-                }
-            }
-            continue;
-        };
-        match key {
-            "Path" => cur_path = Some(val.to_string()),
-            "Folder" => cur_folder = Some(val == "+"),
-            "Size" => cur_size = val.trim().parse::<u64>().unwrap_or(0),
-            "Modified" => {
-                let (disp, ms) = parse_7z_datetime(val);
-                cur_modified = disp;
-                cur_modified_ms = ms;
-            }
-            "Attributes" => cur_attrs = val.trim().to_string(),
-            "Mode" => cur_mode = val.trim().to_string(),
-            "Symbolic Link" => {
-                let v = val.trim();
-                cur_symlink = (!v.is_empty()).then(|| v.to_string());
-            }
-            "Hard Link" => {
-                let v = val.trim();
-                cur_hardlink = (!v.is_empty()).then(|| v.to_string());
-            }
-            _ => {}
+        if let Some((key, val)) = line.split_once(" = ") {
+            block.apply_field(key, val);
+        } else if let Some(key_only) = line.strip_suffix(" =") {
+            block.clear_empty_field(key_only);
         }
     }
 
-    flush_block(
-        &mut entries,
-        &mut cur_path,
-        &mut cur_folder,
-        &mut cur_size,
-        &mut cur_modified,
-        &mut cur_modified_ms,
-        &mut cur_attrs,
-        &mut cur_mode,
-        &mut cur_symlink,
-        &mut cur_hardlink,
-    )?;
-
+    block.flush_into(&mut entries)?;
     Ok(entries)
 }
 
@@ -557,5 +542,33 @@ Attributes = HA
         assert!(parsed[1].is_hidden);
         assert_eq!(parsed[1].attr_str, "--H-A");
         assert_eq!(parsed[1].modified_str, "2026-11-18 13:45");
+    }
+
+    #[test]
+    fn test_parse_7z_slt_rejects_links_and_clears_empty_fields() {
+        let symlink_slt = "\
+Listing archive: link.7z
+----------
+Path = link.txt
+Folder = -
+Symbolic Link = target.txt
+";
+        assert!(parse_7z_slt_output(symlink_slt).is_err());
+
+        let cleared_slt = "\
+Listing archive: ok.7z
+----------
+Path = plain.txt
+Folder = -
+Size = 10
+Attributes = H
+Attributes =
+Symbolic Link =
+";
+        let parsed = parse_7z_slt_output(cleared_slt).expect("cleared fields should succeed");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].path, "plain.txt");
+        assert!(!parsed[0].is_hidden);
+        assert_eq!(parsed[0].attr_str, "-----");
     }
 }

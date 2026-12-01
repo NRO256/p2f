@@ -1,18 +1,9 @@
 use std::fs;
 use std::io::Write;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::fs::SortKey;
-
-const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
-const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn MoveFileExW(lpExistingFileName: *const u16, lpNewFileName: *const u16, dwFlags: u32) -> i32;
-}
 
 pub const DEFAULT_WINDOW_WIDTH: i32 = 1000;
 pub const DEFAULT_WINDOW_HEIGHT: i32 = 650;
@@ -125,6 +116,110 @@ pub fn remove_bookmark_by_path(bookmarks: &mut Vec<Bookmark>, path: &Path) -> bo
     bookmarks.len() != before
 }
 
+#[derive(Default)]
+struct PendingSortSettings {
+    legacy_sort_key: Option<SortKey>,
+    legacy_sort_asc: Option<bool>,
+    left_sort_key: Option<SortKey>,
+    left_sort_asc: Option<bool>,
+    right_sort_key: Option<SortKey>,
+    right_sort_asc: Option<bool>,
+}
+
+impl PendingSortSettings {
+    fn try_apply(&mut self, key: &str, val: &str) -> bool {
+        match key {
+            "sort_key" => self.legacy_sort_key = Some(parse_sort_key(val)),
+            "sort_asc" => self.legacy_sort_asc = Some(parse_bool(val, true)),
+            "left_sort_key" => self.left_sort_key = Some(parse_sort_key(val)),
+            "left_sort_asc" => self.left_sort_asc = Some(parse_bool(val, true)),
+            "right_sort_key" => self.right_sort_key = Some(parse_sort_key(val)),
+            "right_sort_asc" => self.right_sort_asc = Some(parse_bool(val, true)),
+            _ => return false,
+        }
+        true
+    }
+
+    fn apply_to(self, config: &mut AppConfig) {
+        if let Some(k) = self.left_sort_key.or(self.legacy_sort_key) {
+            config.left_sort_key = k;
+        }
+        if let Some(a) = self.left_sort_asc.or(self.legacy_sort_asc) {
+            config.left_sort_asc = a;
+        }
+        if let Some(k) = self.right_sort_key.or(self.legacy_sort_key) {
+            config.right_sort_key = k;
+        }
+        if let Some(a) = self.right_sort_asc.or(self.legacy_sort_asc) {
+            config.right_sort_asc = a;
+        }
+    }
+}
+
+fn parse_window_dim(val: &str, min_val: i32) -> Option<i32> {
+    val.parse::<i32>()
+        .ok()
+        .filter(|&dim| (min_val..=MAX_WINDOW_DIM).contains(&dim))
+}
+
+fn apply_pane_path(target: &mut PathBuf, val: &str, verify_panes_exist: bool) {
+    let target_dir = PathBuf::from(val);
+    if !verify_panes_exist || crate::fs::is_navigable_path(&target_dir) {
+        *target = target_dir;
+    }
+}
+
+fn apply_bookmark_entry(bookmarks: &mut Vec<Bookmark>, val: &str) {
+    if val.is_empty() {
+        return;
+    }
+    let (name, path_str) = match val.split_once('|') {
+        Some((n, p)) => (n.trim(), p.trim()),
+        None => ("", val),
+    };
+    if path_str.is_empty() {
+        return;
+    }
+    let path = PathBuf::from(path_str);
+    let final_name = if name.is_empty() {
+        default_bookmark_name(&path)
+    } else {
+        name.to_string()
+    };
+    let _ = upsert_bookmark(bookmarks, final_name, path);
+}
+
+fn apply_config_entry(
+    config: &mut AppConfig,
+    sort: &mut PendingSortSettings,
+    key: &str,
+    val: &str,
+    verify_panes_exist: bool,
+) {
+    if sort.try_apply(key, val) {
+        return;
+    }
+    match key {
+        "left_path" => apply_pane_path(&mut config.left_path, val, verify_panes_exist),
+        "right_path" => apply_pane_path(&mut config.right_path, val, verify_panes_exist),
+        "show_hidden" => config.show_hidden = parse_bool(val, config.show_hidden),
+        "confirm_transfer" => config.confirm_transfer = parse_bool(val, config.confirm_transfer),
+        "window_width" => {
+            if let Some(w) = parse_window_dim(val, MIN_WINDOW_WIDTH) {
+                config.window_width = w;
+            }
+        }
+        "window_height" => {
+            if let Some(h) = parse_window_dim(val, MIN_WINDOW_HEIGHT) {
+                config.window_height = h;
+            }
+        }
+        "window_maximized" => config.window_maximized = parse_bool(val, config.window_maximized),
+        "bookmark" => apply_bookmark_entry(&mut config.bookmarks, val),
+        _ => {}
+    }
+}
+
 impl AppConfig {
     pub fn config_path() -> PathBuf {
         if let Ok(mut exe_path) = std::env::current_exe() {
@@ -137,12 +232,7 @@ impl AppConfig {
 
     pub fn parse_from_str(content: &str, verify_panes_exist: bool) -> Self {
         let mut config = Self::default();
-        let mut legacy_sort_key: Option<SortKey> = None;
-        let mut legacy_sort_asc: Option<bool> = None;
-        let mut left_sort_key: Option<SortKey> = None;
-        let mut left_sort_asc: Option<bool> = None;
-        let mut right_sort_key: Option<SortKey> = None;
-        let mut right_sort_asc: Option<bool> = None;
+        let mut sort = PendingSortSettings::default();
 
         for line in content.lines() {
             let trimmed = line.trim();
@@ -152,99 +242,16 @@ impl AppConfig {
             let Some((key, val)) = trimmed.split_once('=') else {
                 continue;
             };
-            let k = key.trim();
-            let v = val.trim();
-
-            match k {
-                "left_path" => {
-                    let target_dir = PathBuf::from(v);
-                    if !verify_panes_exist || crate::fs::is_navigable_path(&target_dir) {
-                        config.left_path = target_dir;
-                    }
-                }
-                "right_path" => {
-                    let target_dir = PathBuf::from(v);
-                    if !verify_panes_exist || crate::fs::is_navigable_path(&target_dir) {
-                        config.right_path = target_dir;
-                    }
-                }
-                "show_hidden" => {
-                    config.show_hidden = parse_bool(v, config.show_hidden);
-                }
-                "sort_key" => {
-                    legacy_sort_key = Some(parse_sort_key(v));
-                }
-                "sort_asc" => {
-                    legacy_sort_asc = Some(parse_bool(v, true));
-                }
-                "left_sort_key" => {
-                    left_sort_key = Some(parse_sort_key(v));
-                }
-                "left_sort_asc" => {
-                    left_sort_asc = Some(parse_bool(v, true));
-                }
-                "right_sort_key" => {
-                    right_sort_key = Some(parse_sort_key(v));
-                }
-                "right_sort_asc" => {
-                    right_sort_asc = Some(parse_bool(v, true));
-                }
-                "confirm_transfer" => {
-                    config.confirm_transfer = parse_bool(v, config.confirm_transfer);
-                }
-                "window_width" => {
-                    if let Ok(w) = v.parse::<i32>()
-                        && (MIN_WINDOW_WIDTH..=MAX_WINDOW_DIM).contains(&w)
-                    {
-                        config.window_width = w;
-                    }
-                }
-                "window_height" => {
-                    if let Ok(h) = v.parse::<i32>()
-                        && (MIN_WINDOW_HEIGHT..=MAX_WINDOW_DIM).contains(&h)
-                    {
-                        config.window_height = h;
-                    }
-                }
-                "window_maximized" => {
-                    config.window_maximized = parse_bool(v, config.window_maximized);
-                }
-                "bookmark" => {
-                    if v.is_empty() {
-                        continue;
-                    }
-                    let (name, path_str) = match v.split_once('|') {
-                        Some((n, p)) => (n.trim(), p.trim()),
-                        None => ("", v),
-                    };
-                    if path_str.is_empty() {
-                        continue;
-                    }
-                    let path = PathBuf::from(path_str);
-                    let final_name = if name.is_empty() {
-                        default_bookmark_name(&path)
-                    } else {
-                        name.to_string()
-                    };
-                    let _ = upsert_bookmark(&mut config.bookmarks, final_name, path);
-                }
-                _ => {}
-            }
+            apply_config_entry(
+                &mut config,
+                &mut sort,
+                key.trim(),
+                val.trim(),
+                verify_panes_exist,
+            );
         }
 
-        if let Some(k) = left_sort_key.or(legacy_sort_key) {
-            config.left_sort_key = k;
-        }
-        if let Some(a) = left_sort_asc.or(legacy_sort_asc) {
-            config.left_sort_asc = a;
-        }
-        if let Some(k) = right_sort_key.or(legacy_sort_key) {
-            config.right_sort_key = k;
-        }
-        if let Some(a) = right_sort_asc.or(legacy_sort_asc) {
-            config.right_sort_asc = a;
-        }
-
+        sort.apply_to(&mut config);
         config
     }
 
@@ -310,17 +317,7 @@ impl AppConfig {
             return Err(format!("設定一時ファイルの書込に失敗しました: {e}"));
         }
 
-        let tmp_w: Vec<u16> = tmp_path.as_os_str().encode_wide().chain([0]).collect();
-        let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        let moved = unsafe {
-            MoveFileExW(
-                tmp_w.as_ptr(),
-                dst_w.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if moved == 0 {
-            let err = std::io::Error::last_os_error();
+        if let Err(err) = crate::fs::move_file_replace_existing(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("設定ファイルの置換に失敗しました: {err}"));
         }
