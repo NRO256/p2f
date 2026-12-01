@@ -17,8 +17,9 @@ pub use archive::{
     compress_to_archive, create_empty_file_in_archive, create_folder_in_archive,
     delete_from_archive, extract_archive, extract_archive_items_to_temp, is_archive_file_name,
     is_archive_self_or_ancestor, is_extractable_archive_name, is_navigable_path,
-    is_safe_archive_rel_path, list_archive_raw_entries, normalize_archive_filename,
-    parse_archive_location, rename_in_archive, strip_archive_extension,
+    is_safe_archive_rel_path, is_under_archive_preview_root, list_archive_raw_entries,
+    normalize_archive_filename, parse_archive_location, rename_in_archive, replace_file_safely,
+    strip_archive_extension, validate_archive_entry_name,
 };
 pub(crate) use drive::list_drives;
 pub use drive::query_disk_space;
@@ -29,8 +30,11 @@ pub use filter_sort::{
 pub use ops::{
     SelectionStats, calculate_selection_stats, create_empty_file, create_folder,
     delete_permanently_with_progress, format_size, list_directory, rename_entry,
+    validate_local_entry_name,
 };
-pub(crate) use ops::{delete_to_recycle_bin, format_file_brief, format_size_into};
+pub(crate) use ops::{
+    delete_to_recycle_bin, format_file_brief, format_size_into, validate_entry_name_common,
+};
 pub(crate) use time::local_ymdhms_to_unix_ms;
 pub use transfer::{
     ConflictAction, TransferSession, TransferStats, copy_entry_with_progress,

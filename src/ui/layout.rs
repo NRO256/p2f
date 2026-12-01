@@ -28,6 +28,15 @@ fn update_listview_columns(hwnd_list: HWND, dpi: u32) {
     }
 }
 
+pub(crate) fn compute_statusbar_parts(total_w: i32, dpi: u32) -> [i32; 3] {
+    let scale = |px: i32| ((px as i64 * dpi as i64 + 48) / 96) as i32;
+    let max_side = (total_w / 3).max(40);
+    let min_side = scale(120).min(max_side);
+    let cap_side = scale(180).min(max_side);
+    let side_w = (total_w / 4).clamp(min_side, cap_side);
+    [side_w, side_w * 2, -1]
+}
+
 pub(crate) fn relayout(
     hwnd_main: HWND,
     hwnd_left_edit: HWND,
@@ -96,8 +105,8 @@ pub(crate) fn relayout(
         // ステータスバー
         if hwnd_status != 0 {
             MoveWindow(hwnd_status, 0, status_y, total_w, status_h, 1);
-            // ステータスバーのパーツ設定（左右ペインと全体）
-            let part_widths = [half_w, half_w * 2, -1];
+            // ステータスバーのパーツ設定（左ペイン・右ペイン・詳細通知）
+            let part_widths = compute_statusbar_parts(total_w, dpi);
             SendMessageW(
                 hwnd_status,
                 SB_SETPARTS,
@@ -110,7 +119,7 @@ pub(crate) fn relayout(
 
 #[cfg(test)]
 mod tests {
-    use super::compute_listview_column_widths;
+    use super::{compute_listview_column_widths, compute_statusbar_parts};
 
     #[test]
     fn test_compute_listview_column_widths_scaling_and_clamp() {
@@ -129,5 +138,20 @@ mod tests {
         // 狭い幅でも名前列の最小幅を保証する
         let w_narrow = compute_listview_column_widths(200, 96);
         assert_eq!(w_narrow[0], 140);
+    }
+
+    #[test]
+    fn test_compute_statusbar_parts_leaves_room_for_third_pane() {
+        let p900 = compute_statusbar_parts(900, 96);
+        assert_eq!(p900, [180, 360, -1]);
+        assert!(900 - p900[1] >= 500);
+
+        let p500 = compute_statusbar_parts(500, 96);
+        assert_eq!(p500[0], 125);
+        assert_eq!(p500[1], 250);
+        assert_eq!(p500[2], -1);
+
+        let p300 = compute_statusbar_parts(300, 96);
+        assert!(300 - p300[1] >= 100);
     }
 }

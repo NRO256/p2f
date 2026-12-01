@@ -10,7 +10,7 @@ use super::{components_equal_ignore_case, is_same_or_descendant, paths_equal_ign
 pub use ops::{
     add_entries_to_archive, compress_to_archive, create_empty_file_in_archive,
     create_folder_in_archive, delete_from_archive, extract_archive, extract_archive_items_to_temp,
-    rename_in_archive,
+    rename_in_archive, replace_file_safely,
 };
 pub use parse::{
     RawArchiveEntry, calculate_archive_selection_stats, format_archive_entry_brief,
@@ -196,16 +196,12 @@ pub fn is_safe_archive_rel_path(rel: &str) -> bool {
     true
 }
 
-pub fn validate_archive_entry_name(name: &str) -> Result<(), String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed.contains(['/', '\\', ':', '\0'])
-    {
-        return Err("ファイルまたはフォルダ名に使用できない文字が含まれています".to_string());
-    }
-    Ok(())
+pub fn validate_archive_entry_name(name: &str) -> Result<&str, String> {
+    super::validate_entry_name_common(name)
+}
+
+pub fn is_under_archive_preview_root(path: &Path) -> bool {
+    is_same_or_descendant(&archive_preview_root(), path)
 }
 
 pub fn is_archive_self_or_ancestor(src: &Path, archive_path: &Path) -> bool {

@@ -1140,4 +1140,270 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_archive_symlink_hardlink_and_non_ascii_datetime_rejected() {
+        use p2f_lib::fs::archive::{parse_7z_slt_output, parse_tar_list_output};
+
+        let symlink_slt = "\
+Listing archive: sym.7z
+----------
+Path = evil_link
+Folder = -
+Size = 0
+Mode = lrwxrwxrwx
+Symbolic Link = C:\\Windows\\System32\\cmd.exe
+";
+        assert!(parse_7z_slt_output(symlink_slt).is_err());
+
+        let hardlink_slt = "\
+Listing archive: hard.7z
+----------
+Path = evil_hard
+Folder = -
+Size = 0
+Hard Link = ..\\secret.txt
+";
+        assert!(parse_7z_slt_output(hardlink_slt).is_err());
+
+        let tar_symlink =
+            "lrwxrwxrwx  0 0      0           0 11 28 11:20 evil -> ../../etc/passwd\n";
+        assert!(parse_tar_list_output(tar_symlink).is_err());
+
+        let tar_hardlink =
+            "hrw-rw-rw-  0 0      0           0 11 28 11:20 hlink link to target.txt\n";
+        assert!(parse_tar_list_output(tar_hardlink).is_err());
+
+        let tar_normal = "\
+-rw-rw-rw-  0 0      0          12 11 28 11:20 a b.txt
+drwxrwxrwx  0 0      0           0 11 28 11:20 sub dir/
+";
+        let tar_entries = parse_tar_list_output(tar_normal).expect("normal tar");
+        assert_eq!(tar_entries.len(), 2);
+        assert_eq!(tar_entries[0].path, "a b.txt");
+        assert_eq!(tar_entries[0].size, 12);
+        assert!(!tar_entries[0].is_dir);
+        assert_eq!(tar_entries[1].path, "sub dir");
+        assert!(tar_entries[1].is_dir);
+
+        // 非ASCIIが16バイト境界を跨ぐModifiedでもパニックしない
+        let non_ascii_dt_slt = "\
+Listing archive: dt.7z
+----------
+Path = note.txt
+Folder = -
+Size = 4
+Modified = 2026-11-28 11:あ
+";
+        let dt_entries = parse_7z_slt_output(non_ascii_dt_slt).expect("non-ascii dt");
+        assert_eq!(dt_entries.len(), 1);
+        assert_eq!(dt_entries[0].modified_str, "");
+    }
+
+    #[test]
+    fn test_junction_copy_non_recursive_and_verbatim_same_file_guard() {
+        use p2f_lib::fs::{ConflictAction, TransferSession};
+        use std::env::temp_dir;
+        use std::os::windows::process::CommandExt;
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+
+        let base = temp_dir().join("p2f_sec02_bug01_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        let target_dir = base.join("target");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join("keep.txt"), b"keep_data").unwrap();
+
+        // \\?\ プレフィックス付き同一ファイルへの上書きコピー拒否（0バイト破壊防止）
+        let file_a = src_dir.join("same.txt");
+        std::fs::write(&file_a, b"important_content").unwrap();
+        let verbatim_file = PathBuf::from(format!(r"\\?\{}", file_a.display()));
+        let mut session = TransferSession::new();
+        let same_res = copy_entry_for_test(&verbatim_file, &src_dir, &mut session, &mut |_, _| {
+            ConflictAction::Overwrite
+        });
+        assert!(same_res.is_err());
+        assert_eq!(std::fs::read(&file_a).unwrap(), b"important_content");
+
+        // 循環・外部ジャンクションのコピー非再帰ガード
+        let junction = src_dir.join("junc");
+        let status = Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &target_dir.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let junc_res = copy_entry_for_test(&junction, &dst_dir, &mut session, &mut |_, _| {
+            ConflictAction::Overwrite
+        });
+        assert!(junc_res.is_err());
+        assert!(!dst_dir.join("junc").exists());
+        assert_eq!(
+            std::fs::read(target_dir.join("keep.txt")).unwrap(),
+            b"keep_data"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_replace_file_safely_preserves_original_on_failure_and_invalid_names() {
+        use p2f_lib::fs::{
+            create_empty_file, create_folder, rename_entry, replace_file_safely,
+            validate_archive_entry_name, validate_local_entry_name,
+        };
+        use std::env::temp_dir;
+
+        let base = temp_dir().join("p2f_bug02_sec03_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // replace_file_safely 失敗時に既存ターゲットが無傷で残る（dst がディレクトリ等で失敗するケース）
+        let tmp_src = base.join("new.zip");
+        std::fs::write(&tmp_src, b"new_zip").unwrap();
+        let existing_file = base.join("orig.zip");
+        std::fs::write(&existing_file, b"orig_zip").unwrap();
+        let missing_src = base.join("missing.zip");
+        assert!(replace_file_safely(&missing_src, &existing_file).is_err());
+        assert_eq!(std::fs::read(&existing_file).unwrap(), b"orig_zip");
+
+        // 正常置換も確認
+        replace_file_safely(&tmp_src, &existing_file).unwrap();
+        assert_eq!(std::fs::read(&existing_file).unwrap(), b"new_zip");
+
+        // 不正ファイル名拒否
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "..\\evil",
+            "sub/evil",
+            "C:\\evil",
+            "CON",
+            "con.txt",
+            "LPT1",
+            "foo.",
+            "a*b",
+            "a?b",
+            "bad\x01name",
+        ] {
+            assert!(
+                validate_local_entry_name(bad).is_err(),
+                "local should reject {bad:?}"
+            );
+            assert!(
+                validate_archive_entry_name(bad).is_err(),
+                "archive should reject {bad:?}"
+            );
+            assert!(create_folder(&base, bad).is_err());
+            assert!(create_empty_file(&base, bad).is_err());
+            assert!(rename_entry(&existing_file, bad).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_case_only_rename_empty_dir_transfer_and_preview_root_guard() {
+        use p2f_lib::fs::archive::list_archive_directory;
+        use p2f_lib::fs::{
+            ArchiveLocation, ArchiveOutcome, ConflictAction, TransferSession, archive_preview_root,
+            compress_to_archive, is_under_archive_preview_root, move_entry_with_progress,
+            rename_entry, rename_in_archive,
+        };
+        use std::env::temp_dir;
+        use std::sync::atomic::AtomicBool;
+
+        let base = temp_dir().join("p2f_phase3_bug_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // ローカル 大文字・小文字のみのリネーム
+        let f_lower = dir.join("readme.txt");
+        std::fs::write(&f_lower, b"hello").unwrap();
+        let f_upper = rename_entry(&f_lower, "README.txt").unwrap();
+        assert_eq!(f_upper.file_name().unwrap().to_string_lossy(), "README.txt");
+
+        // 書庫内 大文字・小文字のみのリネーム
+        let zip_path = base.join("case.zip");
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            compress_to_archive(
+                &dir,
+                &["README.txt".to_string()],
+                &zip_path,
+                &cancel,
+                &mut |_| {}
+            )
+            .unwrap(),
+            ArchiveOutcome::Completed
+        );
+        let loc = ArchiveLocation {
+            archive_path: zip_path.clone(),
+            inner_dir: String::new(),
+        };
+        rename_in_archive(&loc, "README.txt", "readme.txt").unwrap();
+        let arc_entries = list_archive_directory(&loc).unwrap();
+        assert!(arc_entries.iter().any(|e| e.name == "readme.txt"));
+
+        // 空フォルダを既存空フォルダへ転送したときの完了カウント
+        let empty_src = base.join("empty_src").join("sub");
+        let empty_dst_root = base.join("empty_dst");
+        std::fs::create_dir_all(&empty_src).unwrap();
+        std::fs::create_dir_all(empty_dst_root.join("sub")).unwrap();
+        let mut session = TransferSession::new();
+        let stats = copy_entry_for_test(&empty_src, &empty_dst_root, &mut session, &mut |_, _| {
+            ConflictAction::Overwrite
+        })
+        .unwrap();
+        assert_eq!(stats.completed_items, 1);
+
+        // 同ドライブフォルダ移動で配下ファイル数・バイト数が進捗へ反映される
+        let move_src = base.join("move_src").join("pack");
+        let move_dst = base.join("move_dst");
+        std::fs::create_dir_all(&move_src).unwrap();
+        std::fs::create_dir_all(&move_dst).unwrap();
+        std::fs::write(move_src.join("a.bin"), vec![1u8; 100]).unwrap();
+        std::fs::write(move_src.join("b.bin"), vec![2u8; 200]).unwrap();
+        let mut reported_bytes = 0u64;
+        let mut reported_items = 0usize;
+        let move_stats = move_entry_with_progress(
+            &move_src,
+            &move_dst,
+            &mut session,
+            &cancel,
+            &mut |_, _| ConflictAction::Overwrite,
+            &mut |_, db, di| {
+                reported_bytes += db;
+                reported_items += di;
+            },
+        )
+        .unwrap();
+        assert_eq!(move_stats.completed_items, 3);
+        assert_eq!(reported_items, 3);
+        assert_eq!(reported_bytes, 300);
+
+        // 入れ子書庫一時展開ルート判定
+        let nested = archive_preview_root().join("abc123").join("inner.zip");
+        assert!(is_under_archive_preview_root(&nested));
+        assert!(!is_under_archive_preview_root(&zip_path));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

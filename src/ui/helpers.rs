@@ -88,11 +88,27 @@ pub(crate) fn focus_and_select_all(hwnd_edit: HWND) {
     }
 }
 
+fn resolve_dialog_owner() -> HWND {
+    let active = unsafe { GetActiveWindow() };
+    if active != 0 && unsafe { IsWindow(active) != 0 } {
+        return active;
+    }
+    super::state::APP_STATE
+        .try_with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.hwnd_main))
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
 fn show_message_dialog(title: &str, msg: &str, flags: UINT) {
+    let owner = resolve_dialog_owner();
     let t = to_pcwstr(title);
     let m = to_pcwstr(msg);
     unsafe {
-        MessageBoxW(0, m.as_ptr(), t.as_ptr(), flags);
+        MessageBoxW(owner, m.as_ptr(), t.as_ptr(), flags);
     }
 }
 
@@ -355,7 +371,7 @@ pub(crate) fn read_files_from_clipboard(hwnd: HWND) -> Option<(Vec<PathBuf>, boo
     let fmt = preferred_drop_effect_format();
     if fmt != 0 {
         let h_eff = unsafe { GetClipboardData(fmt) };
-        if h_eff != 0 {
+        if h_eff != 0 && unsafe { GlobalSize(h_eff) } >= std::mem::size_of::<DWORD>() {
             let locked = unsafe { GlobalLock(h_eff) };
             if !locked.is_null() {
                 let effect = unsafe { std::ptr::read_unaligned(locked.cast::<DWORD>()) };

@@ -24,7 +24,7 @@ pub struct RawArchiveEntry {
 
 fn parse_7z_datetime(raw: &str) -> (String, u64) {
     let s = raw.trim();
-    if s.len() < 16 {
+    if s.len() < 16 || !s.is_char_boundary(16) || !s.as_bytes()[..16].is_ascii() {
         return (String::new(), 0);
     }
     let bytes = s.as_bytes();
@@ -35,7 +35,10 @@ fn parse_7z_datetime(raw: &str) -> (String, u64) {
     {
         return (String::new(), 0);
     }
-    let display = s[..16].to_string();
+    let Some(display_slice) = s.get(..16) else {
+        return (String::new(), 0);
+    };
+    let display = display_slice.to_string();
     let Ok(year) = s[0..4].parse::<u16>() else {
         return (display, 0);
     };
@@ -51,8 +54,11 @@ fn parse_7z_datetime(raw: &str) -> (String, u64) {
     let Ok(minute) = s[14..16].parse::<u16>() else {
         return (display, 0);
     };
-    let second = if s.len() >= 19 && bytes.get(16) == Some(&b':') {
-        s[17..19].parse::<u16>().unwrap_or(0)
+    let second = if let Some(sec_str) = s.get(17..19)
+        && bytes.get(16) == Some(&b':')
+        && sec_str.is_ascii()
+    {
+        sec_str.parse::<u16>().unwrap_or(0)
     } else {
         0
     };
@@ -100,7 +106,10 @@ pub fn parse_7z_slt_output(text: &str) -> Result<Vec<RawArchiveEntry>, String> {
     let mut cur_modified_ms: u64 = 0;
     let mut cur_attrs = String::new();
     let mut cur_mode = String::new();
+    let mut cur_symlink: Option<String> = None;
+    let mut cur_hardlink: Option<String> = None;
 
+    #[allow(clippy::too_many_arguments)]
     let flush_block = |entries: &mut Vec<RawArchiveEntry>,
                        cur_path: &mut Option<String>,
                        cur_folder: &mut Option<bool>,
@@ -108,9 +117,16 @@ pub fn parse_7z_slt_output(text: &str) -> Result<Vec<RawArchiveEntry>, String> {
                        cur_modified: &mut String,
                        cur_modified_ms: &mut u64,
                        cur_attrs: &mut String,
-                       cur_mode: &mut String|
+                       cur_mode: &mut String,
+                       cur_symlink: &mut Option<String>,
+                       cur_hardlink: &mut Option<String>|
      -> Result<(), String> {
         if let Some(raw_p) = cur_path.take() {
+            if cur_symlink.is_some() || cur_hardlink.is_some() || cur_mode.starts_with(['l', 'L']) {
+                return Err(format!(
+                    "書庫内にシンボリックリンクまたはハードリンクが含まれているため処理できません: {raw_p}"
+                ));
+            }
             let had_trailing_slash = raw_p.ends_with('/') || raw_p.ends_with('\\');
             if let Some(norm_path) = normalize_archive_rel_path(&raw_p)? {
                 let is_dir = cur_folder.unwrap_or(false)
@@ -135,6 +151,8 @@ pub fn parse_7z_slt_output(text: &str) -> Result<Vec<RawArchiveEntry>, String> {
         *cur_modified_ms = 0;
         cur_attrs.clear();
         cur_mode.clear();
+        *cur_symlink = None;
+        *cur_hardlink = None;
         Ok(())
     };
 
@@ -156,6 +174,8 @@ pub fn parse_7z_slt_output(text: &str) -> Result<Vec<RawArchiveEntry>, String> {
                 &mut cur_modified_ms,
                 &mut cur_attrs,
                 &mut cur_mode,
+                &mut cur_symlink,
+                &mut cur_hardlink,
             )?;
             continue;
         }
@@ -164,6 +184,8 @@ pub fn parse_7z_slt_output(text: &str) -> Result<Vec<RawArchiveEntry>, String> {
                 match key_only {
                     "Attributes" => cur_attrs.clear(),
                     "Mode" => cur_mode.clear(),
+                    "Symbolic Link" => cur_symlink = None,
+                    "Hard Link" => cur_hardlink = None,
                     _ => {}
                 }
             }
@@ -180,6 +202,14 @@ pub fn parse_7z_slt_output(text: &str) -> Result<Vec<RawArchiveEntry>, String> {
             }
             "Attributes" => cur_attrs = val.trim().to_string(),
             "Mode" => cur_mode = val.trim().to_string(),
+            "Symbolic Link" => {
+                let v = val.trim();
+                cur_symlink = (!v.is_empty()).then(|| v.to_string());
+            }
+            "Hard Link" => {
+                let v = val.trim();
+                cur_hardlink = (!v.is_empty()).then(|| v.to_string());
+            }
             _ => {}
         }
     }
@@ -193,9 +223,50 @@ pub fn parse_7z_slt_output(text: &str) -> Result<Vec<RawArchiveEntry>, String> {
         &mut cur_modified_ms,
         &mut cur_attrs,
         &mut cur_mode,
+        &mut cur_symlink,
+        &mut cur_hardlink,
     )?;
 
     Ok(entries)
+}
+
+fn split_tar_verbose_line(line: &str) -> Option<(&str, u64, &str)> {
+    let mut tokens = [("", 0usize, 0usize); 8];
+    let mut count = 0usize;
+    let mut in_tok = false;
+    let mut start = 0usize;
+
+    for (idx, ch) in line.char_indices() {
+        if ch.is_ascii_whitespace() {
+            if in_tok {
+                tokens[count] = (&line[start..idx], start, idx);
+                count += 1;
+                in_tok = false;
+                if count == 8 {
+                    let after_8 = idx + ch.len_utf8();
+                    let name = line.get(after_8..)?;
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let mode = tokens[0].0;
+                    if mode.len() < 4
+                        || !matches!(
+                            mode.as_bytes()[0],
+                            b'-' | b'd' | b'l' | b'L' | b'h' | b'H' | b'c' | b'b' | b'p'
+                        )
+                    {
+                        return None;
+                    }
+                    let size = tokens[4].0.parse::<u64>().ok()?;
+                    return Some((mode, size, name));
+                }
+            }
+        } else if !in_tok {
+            start = idx;
+            in_tok = true;
+        }
+    }
+    None
 }
 
 pub fn parse_tar_list_output(text: &str) -> Result<Vec<RawArchiveEntry>, String> {
@@ -205,13 +276,25 @@ pub fn parse_tar_list_output(text: &str) -> Result<Vec<RawArchiveEntry>, String>
         if line.is_empty() {
             continue;
         }
-        let is_dir = line.ends_with('/') || line.ends_with('\\');
-        if let Some(norm_path) = normalize_archive_rel_path(line)? {
+        let (is_dir, size, raw_path) = if let Some((mode, sz, name)) = split_tar_verbose_line(line)
+        {
+            if mode.starts_with(['l', 'L', 'h', 'H']) {
+                return Err(format!(
+                    "書庫内にシンボリックリンクまたはハードリンクが含まれているため処理できません: {name}"
+                ));
+            }
+            let dir = mode.starts_with('d') || name.ends_with('/') || name.ends_with('\\');
+            (dir, if dir { 0 } else { sz }, name)
+        } else {
+            let dir = line.ends_with('/') || line.ends_with('\\');
+            (dir, 0, line)
+        };
+        if let Some(norm_path) = normalize_archive_rel_path(raw_path)? {
             let (_, attr_str) = format_7z_attributes(is_dir, "");
             entries.push(RawArchiveEntry {
                 path: norm_path,
                 is_dir,
-                size: 0,
+                size,
                 modified_str: String::new(),
                 modified_ms: 0,
                 is_hidden: false,
@@ -236,7 +319,7 @@ pub fn list_archive_raw_entries(archive_path: &Path) -> Result<Vec<RawArchiveEnt
     }
 
     let mut cmd = Command::new(find_tar_exe());
-    cmd.arg("-tf").arg(&abs_archive);
+    cmd.arg("-tvf").arg(&abs_archive);
     let stdout = run_output_command(&mut cmd, "書庫一覧の取得に失敗しました")?;
     let text = String::from_utf8_lossy(&stdout);
     parse_tar_list_output(&text)

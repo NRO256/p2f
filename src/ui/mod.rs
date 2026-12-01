@@ -18,6 +18,16 @@ use helpers::{focus_and_select_all, get_window_text, show_error_dialog, to_pcwst
 use pane::PaneSide;
 use state::{APP_STATE, AppState, with_state, with_state_mut};
 
+struct OleGuard;
+
+impl Drop for OleGuard {
+    fn drop(&mut self) {
+        unsafe {
+            OleUninitialize();
+        }
+    }
+}
+
 pub fn run_app() -> Result<(), String> {
     unsafe {
         // COM/OLE STA初期化
@@ -25,12 +35,15 @@ pub fn run_app() -> Result<(), String> {
         if ole_res < 0 {
             return Err(format!("OleInitialize failed: {ole_res}"));
         }
+    }
+    let _ole_guard = OleGuard;
+
+    unsafe {
         let icce = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as DWORD,
             dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS,
         };
         if InitCommonControlsEx(&raw const icce) == 0 {
-            OleUninitialize();
             return Err("InitCommonControlsEx に失敗しました".to_string());
         }
     }
@@ -124,10 +137,6 @@ pub fn run_app() -> Result<(), String> {
         }
     }
 
-    unsafe {
-        OleUninitialize();
-    }
-
     Ok(())
 }
 
@@ -144,11 +153,11 @@ fn handle_pre_translate_key(msg: &MSG) -> bool {
     let is_shift = unsafe { GetKeyState(VK_SHIFT) < 0 };
 
     // グローバルショートカット
-    if is_alt && vkey == VK_1 {
+    if is_alt && !is_ctrl && !is_shift && vkey == VK_1 {
         with_state_mut(|state| state.switch_to_side(PaneSide::Left));
         return true;
     }
-    if is_alt && vkey == VK_2 {
+    if is_alt && !is_ctrl && !is_shift && vkey == VK_2 {
         with_state_mut(|state| state.switch_to_side(PaneSide::Right));
         return true;
     }
@@ -286,6 +295,26 @@ fn handle_listview_shortcut(vkey: usize, is_ctrl: bool, is_alt: bool, is_shift: 
     true
 }
 
+fn normalize_lexical_path(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_)) | None
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn parse_user_path(input: &str) -> PathBuf {
     let trimmed = input.trim();
     // "c:" または "d:" の場合はルート "C:\" に正規化
@@ -293,7 +322,8 @@ fn parse_user_path(input: &str) -> PathBuf {
         let drive = (trimmed.as_bytes()[0] as char).to_ascii_uppercase();
         return PathBuf::from(format!("{drive}:\\"));
     }
-    PathBuf::from(trimmed)
+    let raw = PathBuf::from(trimmed);
+    normalize_lexical_path(&raw)
 }
 
 #[cfg(test)]
@@ -306,5 +336,13 @@ mod tests {
         assert_eq!(parse_user_path("c:"), PathBuf::from("C:\\"));
         assert_eq!(parse_user_path("  d: "), PathBuf::from("D:\\"));
         assert_eq!(parse_user_path("C:\\Windows"), PathBuf::from("C:\\Windows"));
+        assert_eq!(
+            parse_user_path("C:\\Windows\\System32\\..\\System"),
+            PathBuf::from("C:\\Windows\\System")
+        );
+        assert_eq!(
+            parse_user_path("C:\\Windows\\.\\Fonts"),
+            PathBuf::from("C:\\Windows\\Fonts")
+        );
     }
 }

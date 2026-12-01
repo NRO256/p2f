@@ -215,30 +215,36 @@ pub(crate) fn action_zip_compress() {
     };
 
     let archive_name = fs::normalize_archive_filename(&input_name);
+    if let Err(e) = fs::validate_archive_entry_name(&archive_name) {
+        show_error_dialog("書庫圧縮エラー", &e);
+        return;
+    }
     let dst_archive = current_dir.join(&archive_name);
 
-    if dst_archive.exists() {
-        if dst_archive.is_dir() {
-            show_error_dialog(
-                "書庫圧縮エラー",
-                "出力先と同じ名前のフォルダが既に存在します。",
-            );
-            return;
+    let overwrite_existing = match std::fs::symlink_metadata(&dst_archive) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                show_error_dialog(
+                    "書庫圧縮エラー",
+                    "出力先と同じ名前のフォルダが既に存在します。",
+                );
+                return;
+            }
+            let msg = format!("「{archive_name}」は既に存在します。\n上書きしてもよろしいですか？");
+            if !ask_confirm_default_no_dialog(hwnd_main, "上書き確認", &msg, true) {
+                return;
+            }
+            true
         }
-        let msg = format!("「{archive_name}」は既に存在します。\n上書きしてもよろしいですか？");
-        if !ask_confirm_default_no_dialog(hwnd_main, "上書き確認", &msg, true) {
-            return;
-        }
-        if let Err(e) = std::fs::remove_file(&dst_archive) {
-            show_error_dialog(
-                "書庫圧縮エラー",
-                &format!("既存の書庫ファイルを削除できませんでした: {e}"),
-            );
-            return;
-        }
-    }
+        Err(_) => false,
+    };
 
     let item_count = item_names.len();
+    let tmp_archive = current_dir.join(format!(
+        ".p2f_compress_{}_{}",
+        std::process::id(),
+        archive_name
+    ));
     run_archive_task(
         hwnd_main,
         ArchiveTaskSpec {
@@ -251,7 +257,31 @@ pub(crate) fn action_zip_compress() {
             err_title: "書庫圧縮エラー",
         },
         move |cancel, on_tick| {
-            fs::compress_to_archive(&current_dir, &item_names, &dst_archive, cancel, on_tick)
+            if !overwrite_existing {
+                return fs::compress_to_archive(
+                    &current_dir,
+                    &item_names,
+                    &dst_archive,
+                    cancel,
+                    on_tick,
+                );
+            }
+            let _ = std::fs::remove_file(&tmp_archive);
+            let res =
+                fs::compress_to_archive(&current_dir, &item_names, &tmp_archive, cancel, on_tick);
+            match res {
+                Ok(fs::ArchiveOutcome::Completed) => {
+                    if let Err(e) = fs::replace_file_safely(&tmp_archive, &dst_archive) {
+                        let _ = std::fs::remove_file(&tmp_archive);
+                        return Err(e);
+                    }
+                    Ok(fs::ArchiveOutcome::Completed)
+                }
+                other => {
+                    let _ = std::fs::remove_file(&tmp_archive);
+                    other
+                }
+            }
         },
     );
 }

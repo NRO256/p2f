@@ -8,10 +8,24 @@ use super::archive::{ArchiveTaskSpec, run_archive_task};
 use super::{ProgressTotals, refresh_both_if_same, selected_single_entry};
 use crate::fs;
 
+fn ensure_writable_target(path: &std::path::Path, err_title: &str) -> bool {
+    if fs::is_under_archive_preview_root(path) {
+        show_error_dialog(
+            err_title,
+            "入れ子書庫（一時展開先）は読み取り専用のため変更できません。",
+        );
+        return false;
+    }
+    true
+}
+
 pub(crate) fn action_rename() {
     let Some((hwnd_main, old_path, old_name, is_dir)) = selected_single_entry(false) else {
         return;
     };
+    if !ensure_writable_target(&old_path, "名前の変更に失敗しました") {
+        return;
+    }
     let archive_loc = with_state(|state| state.active_pane().archive_location()).flatten();
 
     let title = if is_dir {
@@ -56,12 +70,15 @@ fn create_new_entry(
     err_title: &str,
     is_folder: bool,
 ) {
-    let hwnd_main = with_state(|state| state.hwnd_main).unwrap_or(0);
-    let Some(name) = prompt_input(hwnd_main, title, label, default_name, select_name_only) else {
+    let Some((hwnd_main, cur_dir)) =
+        with_state(|state| (state.hwnd_main, state.active_pane().current_path.clone()))
+    else {
         return;
     };
-
-    let Some(cur_dir) = with_state(|state| state.active_pane().current_path.clone()) else {
+    if !ensure_writable_target(&cur_dir, err_title) {
+        return;
+    }
+    let Some(name) = prompt_input(hwnd_main, title, label, default_name, select_name_only) else {
         return;
     };
 
@@ -133,6 +150,9 @@ pub(crate) fn action_delete(permanently: bool) {
     .unwrap_or((0, None, Vec::new()));
 
     if targets.is_empty() {
+        return;
+    }
+    if !ensure_writable_target(&targets[0].0, "削除に失敗しました") {
         return;
     }
 

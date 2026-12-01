@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::super::{ArchiveOutcome, components_equal_ignore_case, paths_equal_ignore_case};
+use super::super::{
+    ArchiveOutcome, components_equal_ignore_case, paths_equal_ignore_case, with_wide_z,
+};
 use super::command::{
     NON_INTERACTIVE_7Z_PASS_ARG, abs_path, escape_7z_local_arg, escape_tar_rel_arg, find_7z_exe,
     find_tar_exe, push_7z_archive_item_args, run_command_with_cancel, run_output_command,
@@ -89,6 +91,15 @@ pub fn extract_archive(
     run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫展開失敗")
 }
 
+fn reject_7z_wildcards(rel: &str) -> Result<(), String> {
+    if rel.contains(['*', '?']) {
+        return Err(format!(
+            "ワイルドカード文字 (*, ?) を含む書庫内項目は安全のため操作できません: {rel}"
+        ));
+    }
+    Ok(())
+}
+
 pub fn extract_archive_items_to_temp(
     archive_path: &Path,
     inner_paths: &[String],
@@ -111,6 +122,9 @@ pub fn extract_archive_items_to_temp(
     if !is_compound_tar_name(&abs_archive.to_string_lossy())
         && let Some(exe_7z) = find_7z_exe()
     {
+        for rel in inner_paths {
+            reject_7z_wildcards(rel)?;
+        }
         let out_switch = format!("-o{}", temp_dir.to_string_lossy());
         let os_items: Vec<String> = inner_paths.iter().map(|r| to_os_arg(r)).collect();
         let mut cmd = Command::new(exe_7z);
@@ -138,7 +152,14 @@ fn copy_path_into_stage(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<b
         return Ok(false);
     }
     let meta = fs::symlink_metadata(src).map_err(|e| format!("追加元の参照失敗: {e}"))?;
-    if meta.is_dir() {
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return Err(format!(
+            "シンボリックリンクまたはジャンクションは書庫へ追加できません: {}",
+            src.display()
+        ));
+    }
+    if ft.is_dir() {
         fs::create_dir_all(dst).map_err(|e| format!("一時フォルダ作成失敗: {e}"))?;
         let entries = fs::read_dir(src).map_err(|e| format!("フォルダ読み込み失敗: {e}"))?;
         for entry_res in entries {
@@ -159,15 +180,70 @@ fn copy_path_into_stage(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<b
     Ok(true)
 }
 
-fn replace_file_safely(src_tmp: &Path, dst: &Path) -> Result<(), String> {
-    if dst.exists() {
-        fs::remove_file(dst).map_err(|e| format!("書庫の更新置換に失敗しました: {e}"))?;
+fn move_file_replace_existing(src: &Path, dst: &Path) -> Result<(), String> {
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
     }
-    fs::rename(src_tmp, dst).or_else(|_| {
-        fs::copy(src_tmp, dst).map_err(|e| format!("書庫の更新コピーに失敗しました: {e}"))?;
+
+    let ok = with_wide_z(&src.to_string_lossy(), |src_w| {
+        with_wide_z(&dst.to_string_lossy(), |dst_w| unsafe {
+            MoveFileExW(
+                src_w,
+                dst_w,
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        })
+    });
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("書庫の更新置換に失敗しました: {err}"));
+    }
+    Ok(())
+}
+
+pub fn replace_file_safely(src_tmp: &Path, dst: &Path) -> Result<(), String> {
+    use std::sync::atomic::AtomicU64;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let same_dir = src_tmp
+        .parent()
+        .is_some_and(|sp| paths_equal_ignore_case(sp, parent));
+
+    if same_dir {
+        return move_file_replace_existing(src_tmp, dst);
+    }
+
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".p2f_replace_{}_{}.tmp", std::process::id(), seq);
+    let staged = parent.join(tmp_name);
+
+    if fs::rename(src_tmp, &staged).is_err()
+        && let Err(e) = fs::copy(src_tmp, &staged)
+    {
+        let _ = fs::remove_file(&staged);
+        return Err(format!("書庫の更新コピーに失敗しました: {e}"));
+    }
+
+    if let Err(e) = move_file_replace_existing(&staged, dst) {
+        let _ = fs::remove_file(&staged);
+        return Err(e);
+    }
+    if src_tmp.exists() {
         let _ = fs::remove_file(src_tmp);
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 fn repack_with_tar(
@@ -217,6 +293,25 @@ fn repack_with_tar(
     Ok(outcome)
 }
 
+fn ensure_no_symlinks_recursive(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("追加元の参照失敗: {e}"))?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return Err(format!(
+            "シンボリックリンクまたはジャンクションは書庫へ追加できません: {}",
+            path.display()
+        ));
+    }
+    if ft.is_dir() {
+        let entries = fs::read_dir(path).map_err(|e| format!("フォルダ読み込み失敗: {e}"))?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| format!("項目読み込み失敗: {e}"))?;
+            ensure_no_symlinks_recursive(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 pub fn add_entries_to_archive(
     loc: &ArchiveLocation,
     src_paths: &[PathBuf],
@@ -231,6 +326,7 @@ pub fn add_entries_to_archive(
         if is_archive_self_or_ancestor(src, &abs_archive) {
             return Err("書庫ファイル自身をその書庫内に追加することはできません".to_string());
         }
+        ensure_no_symlinks_recursive(src)?;
     }
 
     if let Some(exe_7z) = find_7z_exe() {
@@ -327,6 +423,9 @@ pub fn delete_from_archive(
 
     let abs_archive = abs_path(archive_path);
     if let Some(exe_7z) = find_7z_exe() {
+        for rel in inner_paths {
+            reject_7z_wildcards(rel)?;
+        }
         let os_items: Vec<String> = inner_paths.iter().map(|r| to_os_arg(r)).collect();
         let mut cmd = Command::new(exe_7z);
         cmd.args(["d", "-y", NON_INTERACTIVE_7Z_PASS_ARG]);
@@ -360,20 +459,23 @@ pub fn rename_in_archive(
     old_name: &str,
     new_name: &str,
 ) -> Result<(), String> {
-    validate_archive_entry_name(new_name)?;
+    let valid_new = validate_archive_entry_name(new_name)?;
     let existing = list_archive_directory(loc)?;
-    if existing
-        .iter()
-        .any(|e| e.name != ".." && components_equal_ignore_case(&e.name, new_name))
-    {
+    if existing.iter().any(|e| {
+        e.name != ".."
+            && components_equal_ignore_case(&e.name, valid_new)
+            && !components_equal_ignore_case(&e.name, old_name)
+    }) {
         return Err("同名のファイルまたはフォルダが書庫内に既に存在します".to_string());
     }
 
     let old_rel = loc.join_inner(old_name);
-    let new_rel = loc.join_inner(new_name);
+    let new_rel = loc.join_inner(valid_new);
     let abs_archive = abs_path(&loc.archive_path);
 
     if let Some(exe_7z) = find_7z_exe() {
+        reject_7z_wildcards(&old_rel)?;
+        reject_7z_wildcards(&new_rel)?;
         let mut cmd = Command::new(exe_7z);
         cmd.args(["rn", "-y", NON_INTERACTIVE_7Z_PASS_ARG, "--"])
             .arg(&abs_archive)
@@ -399,36 +501,39 @@ pub fn rename_in_archive(
     Ok(())
 }
 
-fn ensure_archive_child_absent(loc: &ArchiveLocation, name: &str) -> Result<(), String> {
-    validate_archive_entry_name(name)?;
+fn ensure_archive_child_absent<'a>(
+    loc: &ArchiveLocation,
+    name: &'a str,
+) -> Result<&'a str, String> {
+    let valid = validate_archive_entry_name(name)?;
     let existing = list_archive_directory(loc)?;
     if existing
         .iter()
-        .any(|e| e.name != ".." && components_equal_ignore_case(&e.name, name))
+        .any(|e| e.name != ".." && components_equal_ignore_case(&e.name, valid))
     {
         return Err("同名のファイルまたはフォルダが既に存在します".to_string());
     }
-    Ok(())
+    Ok(valid)
 }
 
 pub fn create_folder_in_archive(loc: &ArchiveLocation, name: &str) -> Result<PathBuf, String> {
-    ensure_archive_child_absent(loc, name)?;
+    let valid_name = ensure_archive_child_absent(loc, name)?;
     let stage = TempDirGuard::new("p2f_arc_mkdir")?;
-    let folder_path = stage.path().join(name);
+    let folder_path = stage.path().join(valid_name);
     fs::create_dir(&folder_path).map_err(|e| format!("フォルダ作成失敗: {e}"))?;
     let cancel = AtomicBool::new(false);
     add_entries_to_archive(loc, &[folder_path], &cancel, &mut |_| {})?;
-    Ok(loc.virtual_child_path(name))
+    Ok(loc.virtual_child_path(valid_name))
 }
 
 pub fn create_empty_file_in_archive(loc: &ArchiveLocation, name: &str) -> Result<PathBuf, String> {
-    ensure_archive_child_absent(loc, name)?;
+    let valid_name = ensure_archive_child_absent(loc, name)?;
     let stage = TempDirGuard::new("p2f_arc_mkfile")?;
-    let file_path = stage.path().join(name);
+    let file_path = stage.path().join(valid_name);
     let mut f = fs::File::create(&file_path).map_err(|e| format!("ファイル作成失敗: {e}"))?;
     f.flush().map_err(|e| format!("ファイル作成失敗: {e}"))?;
     drop(f);
     let cancel = AtomicBool::new(false);
     add_entries_to_archive(loc, &[file_path], &cancel, &mut |_| {})?;
-    Ok(loc.virtual_child_path(name))
+    Ok(loc.virtual_child_path(valid_name))
 }

@@ -660,6 +660,7 @@ unsafe extern "system" {
     ) -> BOOL;
     pub(crate) fn SetFocus(hWnd: HWND) -> HWND;
     pub(crate) fn GetFocus() -> HWND;
+    pub(crate) fn GetActiveWindow() -> HWND;
     pub(crate) fn SetForegroundWindow(hWnd: HWND) -> BOOL;
     pub(crate) fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
     pub(crate) fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
@@ -765,6 +766,7 @@ unsafe extern "system" {
     pub(crate) fn CloseHandle(hObject: HANDLE) -> BOOL;
     pub(crate) fn GetLastError() -> DWORD;
     pub(crate) fn GlobalAlloc(uFlags: UINT, dwBytes: usize) -> HANDLE;
+    pub(crate) fn GlobalSize(hMem: HANDLE) -> usize;
     pub(crate) fn GlobalLock(hMem: HANDLE) -> *mut std::ffi::c_void;
     pub(crate) fn GlobalUnlock(hMem: HANDLE) -> BOOL;
     pub(crate) fn GlobalFree(hMem: HANDLE) -> HANDLE;

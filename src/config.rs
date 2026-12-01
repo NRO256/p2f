@@ -95,15 +95,27 @@ pub fn default_bookmark_name(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-pub fn upsert_bookmark(bookmarks: &mut Vec<Bookmark>, name: String, path: PathBuf) {
+pub const MAX_BOOKMARKS: usize = 30;
+
+pub fn upsert_bookmark(
+    bookmarks: &mut Vec<Bookmark>,
+    name: String,
+    path: PathBuf,
+) -> Result<bool, String> {
     if let Some(existing) = bookmarks
         .iter_mut()
         .find(|b| crate::fs::paths_equal_ignore_case(&b.path, &path))
     {
         existing.name = name;
         existing.path = path;
+        Ok(false)
+    } else if bookmarks.len() >= MAX_BOOKMARKS {
+        Err(format!(
+            "ブックマークは最大 {MAX_BOOKMARKS} 件まで登録できます。"
+        ))
     } else {
         bookmarks.push(Bookmark { name, path });
+        Ok(true)
     }
 }
 
@@ -214,7 +226,7 @@ impl AppConfig {
                     } else {
                         name.to_string()
                     };
-                    upsert_bookmark(&mut config.bookmarks, final_name, path);
+                    let _ = upsert_bookmark(&mut config.bookmarks, final_name, path);
                 }
                 _ => {}
             }
@@ -359,12 +371,12 @@ mod tests {
             window_height: 800,
             window_maximized: true,
         };
-        upsert_bookmark(
+        let _ = upsert_bookmark(
             &mut cfg.bookmarks,
             "作業".to_string(),
             PathBuf::from("C:\\Work"),
         );
-        upsert_bookmark(
+        let _ = upsert_bookmark(
             &mut cfg.bookmarks,
             "Downloads".to_string(),
             PathBuf::from("C:\\Users\\nori\\Downloads"),
@@ -431,7 +443,7 @@ window_maximized=yes
         cfg.right_sort_asc = true;
         cfg.confirm_transfer = false;
         cfg.window_maximized = true;
-        upsert_bookmark(
+        let _ = upsert_bookmark(
             &mut cfg.bookmarks,
             "作業".to_string(),
             PathBuf::from("C:\\Work"),
@@ -476,5 +488,49 @@ window_maximized=yes
         assert!(!mixed_cfg.left_sort_asc);
         assert_eq!(mixed_cfg.right_sort_key, SortKey::Size);
         assert!(mixed_cfg.right_sort_asc);
+    }
+
+    #[test]
+    fn test_bookmark_limit_enforced_and_update_allowed() {
+        let mut bookmarks = Vec::new();
+        for i in 0..MAX_BOOKMARKS {
+            assert_eq!(
+                upsert_bookmark(
+                    &mut bookmarks,
+                    format!("bm_{i}"),
+                    PathBuf::from(format!("C:\\Dir{i}"))
+                ),
+                Ok(true)
+            );
+        }
+        // 31件目の新規追加は拒否される
+        assert!(
+            upsert_bookmark(
+                &mut bookmarks,
+                "over".to_string(),
+                PathBuf::from("C:\\Over")
+            )
+            .is_err()
+        );
+        assert_eq!(bookmarks.len(), MAX_BOOKMARKS);
+
+        // 既存パスの上書き更新は上限到達後でも許可される
+        assert_eq!(
+            upsert_bookmark(
+                &mut bookmarks,
+                "renamed".to_string(),
+                PathBuf::from("c:\\dir0")
+            ),
+            Ok(false)
+        );
+        assert_eq!(bookmarks[0].name, "renamed");
+
+        // 設定パース時も MAX_BOOKMARKS で打ち切られる
+        let mut ini = String::new();
+        for i in 0..(MAX_BOOKMARKS + 5) {
+            ini.push_str(&format!("bookmark=N{i}|C:\\P{i}\n"));
+        }
+        let cfg = AppConfig::parse_from_str(&ini, false);
+        assert_eq!(cfg.bookmarks.len(), MAX_BOOKMARKS);
     }
 }

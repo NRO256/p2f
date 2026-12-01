@@ -157,6 +157,10 @@ impl Pane {
             .count()
     }
 
+    pub(crate) fn visible_actionable_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.name != "..").count()
+    }
+
     pub(crate) fn apply_filter(&mut self, query: Option<String>) {
         self.filter_query = query.and_then(|q| {
             let t = q.trim().to_string();
@@ -198,7 +202,10 @@ impl Pane {
             .current_path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned());
-        self.load_directory(&parent)?;
+        if let Err(e) = self.load_directory(&parent) {
+            self.last_entered_dir_name = None;
+            return Err(e);
+        }
         self.set_focus();
         Ok(())
     }
@@ -532,5 +539,33 @@ mod tests {
             stack.last(),
             Some(&PathBuf::from(format!("C:\\Dir{}", MAX_NAV_HISTORY + 9)))
         );
+    }
+
+    #[test]
+    fn test_visible_actionable_count_excludes_parent_entry() {
+        use super::Pane;
+        use crate::fs::FileEntry;
+
+        let mut pane = Pane::new(PathBuf::from("C:\\Work"));
+        pane.all_entries = vec![
+            FileEntry::new_parent_dir(PathBuf::from("C:\\")),
+            FileEntry {
+                name: "alpha.txt".to_string(),
+                path: PathBuf::from("C:\\Work\\alpha.txt"),
+                ..Default::default()
+            },
+            FileEntry {
+                name: "beta.txt".to_string(),
+                path: PathBuf::from("C:\\Work\\beta.txt"),
+                ..Default::default()
+            },
+        ];
+        pane.rebuild_visible_entries();
+        assert_eq!(pane.entries.len(), 3);
+        assert_eq!(pane.total_actionable_count(), 2);
+        assert_eq!(pane.visible_actionable_count(), 2);
+
+        pane.apply_filter(Some("alpha".to_string()));
+        assert_eq!(pane.visible_actionable_count(), 1);
     }
 }

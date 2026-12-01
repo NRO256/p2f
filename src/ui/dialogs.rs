@@ -1,4 +1,5 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +33,8 @@ thread_local! {
     static FILTER_RESULT: RefCell<Option<String>> = const { RefCell::new(None) };
     static FILTER_STATE: RefCell<Option<FilterDialogState>> = const { RefCell::new(None) };
     static PROGRESS_UI_STATE: RefCell<Option<ProgressUiState>> = const { RefCell::new(None) };
+    static PROGRESS_IN_WAKEUP: Cell<bool> = const { Cell::new(false) };
+    static PROGRESS_DEFERRED_CANCEL: Cell<bool> = const { Cell::new(false) };
 }
 
 enum ProgressWorkerEvent {
@@ -55,6 +58,7 @@ struct ProgressUiState {
     hwnd_progress: HWND,
     hwnd_cancel: HWND,
     cancel_flag: Arc<AtomicBool>,
+    wakeup_queued: Arc<AtomicBool>,
     rx: mpsc::Receiver<ProgressWorkerEvent>,
     finished: bool,
     last_text_update: Instant,
@@ -64,8 +68,29 @@ struct ProgressUiState {
 #[derive(Clone)]
 pub(crate) struct ProgressReporter {
     cancel: Arc<AtomicBool>,
+    wakeup_queued: Arc<AtomicBool>,
     tx: mpsc::Sender<ProgressWorkerEvent>,
     hwnd_dlg: HWND,
+}
+
+fn coalesce_wakeup_with<F>(wakeup_queued: &AtomicBool, mut post_fn: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    if wakeup_queued.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    if !post_fn() {
+        wakeup_queued.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+fn post_worker_wakeup(hwnd_dlg: HWND, wakeup_queued: &AtomicBool) {
+    coalesce_wakeup_with(wakeup_queued, || unsafe {
+        PostMessageW(hwnd_dlg, WM_APP_WORKER_WAKEUP, 0, 0) != 0
+    });
 }
 
 impl ProgressReporter {
@@ -88,9 +113,7 @@ impl ProgressReporter {
             summary: summary.to_string(),
             percent_x10,
         });
-        unsafe {
-            PostMessageW(self.hwnd_dlg, WM_APP_WORKER_WAKEUP, 0, 0);
-        }
+        post_worker_wakeup(self.hwnd_dlg, &self.wakeup_queued);
     }
 
     pub(crate) fn ask_overwrite(
@@ -112,23 +135,29 @@ impl ProgressReporter {
         {
             return ConflictAction::Cancel;
         }
-        unsafe {
-            PostMessageW(self.hwnd_dlg, WM_APP_WORKER_WAKEUP, 0, 0);
-        }
+        post_worker_wakeup(self.hwnd_dlg, &self.wakeup_queued);
         reply_rx.recv().unwrap_or(ConflictAction::Cancel)
     }
 }
 
 struct WorkerFinishGuard {
     tx: mpsc::Sender<ProgressWorkerEvent>,
+    wakeup_queued: Arc<AtomicBool>,
     hwnd_dlg: HWND,
 }
 
 impl Drop for WorkerFinishGuard {
     fn drop(&mut self) {
         let _ = self.tx.send(ProgressWorkerEvent::Finished);
-        unsafe {
-            PostMessageW(self.hwnd_dlg, WM_APP_WORKER_WAKEUP, 0, 0);
+        self.wakeup_queued.store(false, Ordering::Release);
+        for _ in 0..5 {
+            if unsafe { IsWindow(self.hwnd_dlg) == 0 } {
+                break;
+            }
+            if unsafe { PostMessageW(self.hwnd_dlg, WM_APP_WORKER_WAKEUP, 0, 0) != 0 } {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -672,32 +701,44 @@ fn confirm_dialog(h_edit: HWND, hwnd_dlg: HWND) {
     close_dialog(hwnd_dlg);
 }
 
+fn guard_wnd_proc<F>(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM, f: F) -> LRESULT
+where
+    F: FnOnce() -> LRESULT,
+{
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(_) => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
 unsafe extern "system" fn prompt_wnd_proc(
     hwnd: HWND,
     msg: UINT,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam) {
-        return res;
-    }
-
-    match msg {
-        WM_COMMAND => {
-            let id = wparam & 0xFFFF;
-            if id == IDOK {
-                let h_edit = DIALOG_EDIT_HWND.with(|e| *e.borrow());
-                confirm_dialog(h_edit, hwnd);
-                0
-            } else if id == IDCANCEL {
-                close_dialog(hwnd);
-                0
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
+    guard_wnd_proc(hwnd, msg, wparam, lparam, || {
+        if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam) {
+            return res;
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
+
+        match msg {
+            WM_COMMAND => {
+                let id = wparam & 0xFFFF;
+                if id == IDOK {
+                    let h_edit = DIALOG_EDIT_HWND.with(|e| *e.borrow());
+                    confirm_dialog(h_edit, hwnd);
+                    0
+                } else if id == IDCANCEL {
+                    close_dialog(hwnd);
+                    0
+                } else {
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    })
 }
 
 unsafe extern "system" fn overwrite_wnd_proc(
@@ -706,30 +747,32 @@ unsafe extern "system" fn overwrite_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam) {
-        return res;
-    }
-
-    match msg {
-        WM_COMMAND => {
-            let id = wparam & 0xFFFF;
-            let action = match id {
-                ID_OVERWRITE => Some(ConflictAction::Overwrite),
-                ID_OVERWRITE_ALL => Some(ConflictAction::OverwriteAll),
-                ID_SKIP => Some(ConflictAction::Skip),
-                IDCANCEL => Some(ConflictAction::Cancel),
-                _ => None,
-            };
-            if let Some(act) = action {
-                OVERWRITE_RESULT.with(|r| *r.borrow_mut() = act);
-                close_dialog(hwnd);
-                0
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
+    guard_wnd_proc(hwnd, msg, wparam, lparam, || {
+        if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam) {
+            return res;
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
+
+        match msg {
+            WM_COMMAND => {
+                let id = wparam & 0xFFFF;
+                let action = match id {
+                    ID_OVERWRITE => Some(ConflictAction::Overwrite),
+                    ID_OVERWRITE_ALL => Some(ConflictAction::OverwriteAll),
+                    ID_SKIP => Some(ConflictAction::Skip),
+                    IDCANCEL => Some(ConflictAction::Cancel),
+                    _ => None,
+                };
+                if let Some(act) = action {
+                    OVERWRITE_RESULT.with(|r| *r.borrow_mut() = act);
+                    close_dialog(hwnd);
+                    0
+                } else {
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    })
 }
 
 unsafe extern "system" fn filter_wnd_proc(
@@ -738,48 +781,50 @@ unsafe extern "system" fn filter_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam) {
-        return res;
-    }
-
-    match msg {
-        WM_COMMAND => {
-            let id = wparam & 0xFFFF;
-            let code = (wparam >> 16) & 0xFFFF;
-            if id == IDC_FILTER_EDIT && code == EN_CHANGE {
-                if let Some(mut state) = FILTER_STATE.with(|s| s.borrow_mut().take()) {
-                    let query = get_window_text(state.hwnd_edit);
-                    let matched = (state.on_change)(&query);
-                    let label = format_filter_label(matched, state.total_count);
-                    set_window_text(state.hwnd_label, &label);
-                    FILTER_STATE.with(|s| *s.borrow_mut() = Some(state));
-                }
-                return 0;
-            }
-            if id == IDOK {
-                let query = FILTER_STATE
-                    .with(|s| {
-                        s.borrow()
-                            .as_ref()
-                            .map(|st| get_window_text(st.hwnd_edit).trim().to_string())
-                    })
-                    .unwrap_or_default();
-                FILTER_RESULT.with(|r| *r.borrow_mut() = Some(query));
-                close_dialog(hwnd);
-                0
-            } else if id == ID_CLEAR_FILTER {
-                FILTER_RESULT.with(|r| *r.borrow_mut() = Some(String::new()));
-                close_dialog(hwnd);
-                0
-            } else if id == IDCANCEL {
-                close_dialog(hwnd);
-                0
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
+    guard_wnd_proc(hwnd, msg, wparam, lparam, || {
+        if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam) {
+            return res;
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
+
+        match msg {
+            WM_COMMAND => {
+                let id = wparam & 0xFFFF;
+                let code = (wparam >> 16) & 0xFFFF;
+                if id == IDC_FILTER_EDIT && code == EN_CHANGE {
+                    if let Some(mut state) = FILTER_STATE.with(|s| s.borrow_mut().take()) {
+                        let query = get_window_text(state.hwnd_edit);
+                        let matched = (state.on_change)(&query);
+                        let label = format_filter_label(matched, state.total_count);
+                        set_window_text(state.hwnd_label, &label);
+                        FILTER_STATE.with(|s| *s.borrow_mut() = Some(state));
+                    }
+                    return 0;
+                }
+                if id == IDOK {
+                    let query = FILTER_STATE
+                        .with(|s| {
+                            s.borrow()
+                                .as_ref()
+                                .map(|st| get_window_text(st.hwnd_edit).trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    FILTER_RESULT.with(|r| *r.borrow_mut() = Some(query));
+                    close_dialog(hwnd);
+                    0
+                } else if id == ID_CLEAR_FILTER {
+                    FILTER_RESULT.with(|r| *r.borrow_mut() = Some(String::new()));
+                    close_dialog(hwnd);
+                    0
+                } else if id == IDCANCEL {
+                    close_dialog(hwnd);
+                    0
+                } else {
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    })
 }
 
 pub(crate) fn run_with_progress_dialog<T, F>(
@@ -863,9 +908,12 @@ where
     }
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    let wakeup_queued = Arc::new(AtomicBool::new(false));
     let (ev_tx, ev_rx) = mpsc::channel();
     let (res_tx, res_rx) = mpsc::channel();
 
+    PROGRESS_IN_WAKEUP.with(|w| w.set(false));
+    PROGRESS_DEFERRED_CANCEL.with(|c| c.set(false));
     PROGRESS_UI_STATE.with(|s| {
         *s.borrow_mut() = Some(ProgressUiState {
             hwnd_detail: h_detail,
@@ -873,6 +921,7 @@ where
             hwnd_progress: h_progress,
             hwnd_cancel: h_cancel,
             cancel_flag: Arc::clone(&cancel_flag),
+            wakeup_queued: Arc::clone(&wakeup_queued),
             rx: ev_rx,
             finished: false,
             last_text_update: Instant::now(),
@@ -882,6 +931,7 @@ where
 
     let reporter = ProgressReporter {
         cancel: Arc::clone(&cancel_flag),
+        wakeup_queued: Arc::clone(&wakeup_queued),
         tx: ev_tx.clone(),
         hwnd_dlg,
     };
@@ -889,6 +939,7 @@ where
     let join_handle = std::thread::spawn(move || {
         let _finish_guard = WorkerFinishGuard {
             tx: ev_tx,
+            wakeup_queued,
             hwnd_dlg,
         };
         let value = worker_fn(reporter);
@@ -918,21 +969,58 @@ fn request_progress_cancel(hwnd_dlg: HWND, ui: &ProgressUiState) {
     set_window_text(ui.hwnd_summary, "キャンセルしています...");
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgressCloseAction {
+    CloseNow,
+    RequestCancel,
+    DeferCancel,
+}
+
+fn decide_progress_close_action(ui_finished: Option<bool>, in_wakeup: bool) -> ProgressCloseAction {
+    match (ui_finished, in_wakeup) {
+        (Some(true), _) | (None, false) => ProgressCloseAction::CloseNow,
+        (Some(false), _) => ProgressCloseAction::RequestCancel,
+        (None, true) => ProgressCloseAction::DeferCancel,
+    }
+}
+
+struct WakeupScopeGuard;
+
+impl WakeupScopeGuard {
+    fn enter() -> Self {
+        PROGRESS_IN_WAKEUP.with(|w| w.set(true));
+        Self
+    }
+}
+
+impl Drop for WakeupScopeGuard {
+    fn drop(&mut self) {
+        PROGRESS_IN_WAKEUP.with(|w| w.set(false));
+    }
+}
+
 fn handle_progress_cancel_or_close(hwnd: HWND) {
-    let can_close_now = PROGRESS_UI_STATE.with(|s| {
-        if let Ok(guard) = s.try_borrow()
+    let in_wakeup = PROGRESS_IN_WAKEUP.with(Cell::get);
+    let action = PROGRESS_UI_STATE.with(|s| {
+        let ui_finished = s
+            .try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|u| u.finished));
+        let act = decide_progress_close_action(ui_finished, in_wakeup);
+        if act == ProgressCloseAction::RequestCancel
+            && let Ok(guard) = s.try_borrow()
             && let Some(ui) = guard.as_ref()
         {
-            if ui.finished {
-                return true;
-            }
             request_progress_cancel(hwnd, ui);
-            return false;
         }
-        true
+        act
     });
-    if can_close_now {
-        close_dialog(hwnd);
+    match action {
+        ProgressCloseAction::CloseNow => close_dialog(hwnd),
+        ProgressCloseAction::RequestCancel => {}
+        ProgressCloseAction::DeferCancel => {
+            PROGRESS_DEFERRED_CANCEL.with(|c| c.set(true));
+        }
     }
 }
 
@@ -942,7 +1030,7 @@ unsafe extern "system" fn progress_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
+    guard_wnd_proc(hwnd, msg, wparam, lparam, || match msg {
         DM_GETDEFID => (((DC_HASDEFID << 16) | (IDCANCEL & 0xFFFF)) as isize) as LRESULT,
         WM_CLOSE => {
             handle_progress_cancel_or_close(hwnd);
@@ -959,6 +1047,8 @@ unsafe extern "system" fn progress_wnd_proc(
             let Some(mut ui) = PROGRESS_UI_STATE.with(|s| s.borrow_mut().take()) else {
                 return 0;
             };
+            let _wakeup_guard = WakeupScopeGuard::enter();
+            ui.wakeup_queued.store(false, Ordering::Release);
 
             let mut pending_update: Option<(String, String, u32)> = None;
             loop {
@@ -998,6 +1088,10 @@ unsafe extern "system" fn progress_wnd_proc(
                 }
             }
 
+            if PROGRESS_DEFERRED_CANCEL.with(|c| c.replace(false)) && !ui.finished {
+                request_progress_cancel(hwnd, &ui);
+            }
+
             if let Some((detail, summary, percent_x10)) = pending_update {
                 unsafe {
                     SendMessageW(ui.hwnd_progress, PBM_SETPOS, percent_x10 as WPARAM, 0);
@@ -1021,7 +1115,7 @@ unsafe extern "system" fn progress_wnd_proc(
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1047,5 +1141,46 @@ mod tests {
         assert!(h96 > 128);
         assert!(w144 > w96);
         assert!(h144 > h96);
+    }
+
+    #[test]
+    fn test_wakeup_coalescing_and_progress_close_decision() {
+        use super::{ProgressCloseAction, coalesce_wakeup_with, decide_progress_close_action};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let queued = AtomicBool::new(false);
+        let mut post_count = 0usize;
+        assert!(coalesce_wakeup_with(&queued, || {
+            post_count += 1;
+            true
+        }));
+        // 既にキュー済みならPostMessage相当を抑制する
+        assert!(!coalesce_wakeup_with(&queued, || {
+            post_count += 1;
+            true
+        }));
+        assert_eq!(post_count, 1);
+
+        // クリア後は再送信でき、送信失敗時はフラグを戻す
+        queued.store(false, Ordering::Release);
+        assert!(!coalesce_wakeup_with(&queued, || false));
+        assert!(!queued.load(Ordering::Acquire));
+
+        assert_eq!(
+            decide_progress_close_action(Some(true), false),
+            ProgressCloseAction::CloseNow
+        );
+        assert_eq!(
+            decide_progress_close_action(Some(false), false),
+            ProgressCloseAction::RequestCancel
+        );
+        assert_eq!(
+            decide_progress_close_action(None, true),
+            ProgressCloseAction::DeferCancel
+        );
+        assert_eq!(
+            decide_progress_close_action(None, false),
+            ProgressCloseAction::CloseNow
+        );
     }
 }

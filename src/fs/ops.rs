@@ -127,33 +127,95 @@ pub fn format_size(bytes: u64) -> String {
     buf
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub(crate) fn validate_entry_name_common(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err("ファイルまたはフォルダ名を入力してください".to_string());
+    }
+    if trimmed.ends_with('.') {
+        return Err("ファイルまたはフォルダ名の末尾にドットは使用できません".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '/' | '\\' | ':' | '\0' | '<' | '>' | '"' | '|' | '?' | '*'
+            )
+    }) {
+        return Err("ファイルまたはフォルダ名に使用できない文字が含まれています".to_string());
+    }
+    if is_windows_reserved_name(trimmed) {
+        return Err("Windows の予約デバイス名は使用できません".to_string());
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_local_entry_name(name: &str) -> Result<&str, String> {
+    validate_entry_name_common(name)
+}
+
 fn ensure_target_absent(target: &Path) -> Result<(), String> {
-    if target.exists() {
+    if fs::symlink_metadata(target).is_ok() {
         return Err("同名のファイルまたはフォルダが既に存在します".to_string());
     }
     Ok(())
 }
 
 pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
-    let target = parent.join(name);
+    let valid_name = validate_local_entry_name(name)?;
+    let target = parent.join(valid_name);
     ensure_target_absent(&target)?;
     fs::create_dir(&target).map_err(|e| format!("フォルダ作成失敗: {e}"))?;
     Ok(target)
 }
 
 pub fn create_empty_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
-    let target = parent.join(name);
+    let valid_name = validate_local_entry_name(name)?;
+    let target = parent.join(valid_name);
     ensure_target_absent(&target)?;
     fs::File::create(&target).map_err(|e| format!("ファイル作成失敗: {e}"))?;
     Ok(target)
 }
 
 pub fn rename_entry(old_path: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let valid_name = validate_local_entry_name(new_name)?;
     let Some(parent) = old_path.parent() else {
         return Err("ルートフォルダの名前は変更できません".to_string());
     };
-    let new_path = parent.join(new_name);
-    ensure_target_absent(&new_path)?;
+    let new_path = parent.join(valid_name);
+    if !super::paths_equal_ignore_case(old_path, &new_path) {
+        ensure_target_absent(&new_path)?;
+    }
     fs::rename(old_path, &new_path).map_err(|e| format!("名前変更失敗: {e}"))?;
     Ok(new_path)
 }
@@ -186,6 +248,38 @@ pub(crate) fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
         fn SHFileOperationW(lpFileOp: *mut SHFILEOPSTRUCTW) -> i32;
     }
 
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pvReserved: *mut std::ffi::c_void, dwCoInit: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    struct ComAptGuard {
+        should_uninit: bool,
+    }
+
+    impl ComAptGuard {
+        fn init() -> Self {
+            const COINIT_APARTMENTTHREADED: u32 = 0x2;
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+            Self {
+                should_uninit: hr == 0 || hr == 1,
+            }
+        }
+    }
+
+    impl Drop for ComAptGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    let _com_guard = ComAptGuard::init();
+
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
     let path_utf16_len = wide.len().saturating_sub(2);
 
@@ -203,6 +297,9 @@ pub(crate) fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
     let ret = unsafe { SHFileOperationW(&mut op) };
     if ret != 0 {
         return Err(format_recycle_bin_error(path_utf16_len, ret));
+    }
+    if op.f_any_operations_aborted != 0 {
+        return Err("ごみ箱への移動がキャンセルまたは中断されました".to_string());
     }
     Ok(())
 }

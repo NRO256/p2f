@@ -47,13 +47,20 @@ impl ArchiveStageCollector<'_> {
         }
 
         let meta = std::fs::symlink_metadata(src).map_err(|e| format!("操作元の参照失敗: {e}"))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(format!(
+                "シンボリックリンクまたはジャンクションは書庫へ追加できません: {}",
+                src.display()
+            ));
+        }
         let name = src
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let rel_lower = archive_rel.to_lowercase();
 
-        if meta.is_dir() {
+        if ft.is_dir() {
             if self.existing_map.get(&rel_lower) == Some(&false) {
                 return Err(format!(
                     "書庫内に同名のファイルが存在するためフォルダを統合できません: {archive_rel}"

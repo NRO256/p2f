@@ -556,7 +556,11 @@ fn rebuild_bookmark_menu(h_popup: HMENU) {
         return;
     }
 
-    for (idx, bm) in bookmarks.iter().take(30).enumerate() {
+    for (idx, bm) in bookmarks
+        .iter()
+        .take(crate::config::MAX_BOOKMARKS)
+        .enumerate()
+    {
         let label = if idx < 9 {
             format!(
                 "&{}: {} ({})\tCtrl+{}",
@@ -583,7 +587,11 @@ fn rebuild_bookmark_menu(h_popup: HMENU) {
         AppendMenuW(h_popup, MF_SEPARATOR, 0, null_mut());
         let h_del_menu = CreatePopupMenu();
         if h_del_menu != 0 {
-            for (idx, bm) in bookmarks.iter().take(30).enumerate() {
+            for (idx, bm) in bookmarks
+                .iter()
+                .take(crate::config::MAX_BOOKMARKS)
+                .enumerate()
+            {
                 let label = format!("{} ({})", bm.name, bm.path.to_string_lossy());
                 let label_w = to_pcwstr(&label);
                 AppendMenuW(

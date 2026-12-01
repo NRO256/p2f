@@ -137,9 +137,68 @@ pub(crate) fn components_equal_ignore_case(a: &str, b: &str) -> bool {
     }
 }
 
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let stripped = strip_verbatim_prefix(&abs);
+    let mut out = PathBuf::new();
+    for comp in stripped.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return strip_verbatim_prefix(&canon);
+    }
+    let lex = lexical_normalize(path);
+    let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = lex.as_path();
+    while let Some(name) = cur.file_name() {
+        suffix_parts.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut res = strip_verbatim_prefix(&canon_parent);
+            for part in suffix_parts.iter().rev() {
+                res.push(part);
+            }
+            return res;
+        }
+        cur = parent;
+    }
+    lex
+}
+
 pub(crate) fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
-    let mut a_it = a.components();
-    let mut b_it = b.components();
+    let a_norm = strip_verbatim_prefix(a);
+    let b_norm = strip_verbatim_prefix(b);
+    let mut a_it = a_norm.components();
+    let mut b_it = b_norm.components();
     loop {
         match (a_it.next(), b_it.next()) {
             (None, None) => return true,
@@ -155,9 +214,13 @@ pub(crate) fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
     }
 }
 
+pub(crate) fn same_physical_path(a: &Path, b: &Path) -> bool {
+    paths_equal_ignore_case(&canonicalize_best_effort(a), &canonicalize_best_effort(b))
+}
+
 pub(crate) fn is_same_or_descendant(src: &Path, dst_dir: &Path) -> bool {
-    let src_abs = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
-    let dst_abs = fs::canonicalize(dst_dir).unwrap_or_else(|_| dst_dir.to_path_buf());
+    let src_abs = canonicalize_best_effort(src);
+    let dst_abs = canonicalize_best_effort(dst_dir);
     let mut src_it = src_abs.components();
     let mut dst_it = dst_abs.components();
     loop {
@@ -181,11 +244,13 @@ fn resolve_transfer_target(src: &Path, dst_dir: &Path, op_label: &str) -> Result
     };
     let target = dst_dir.join(file_name);
 
-    // 同一パスのガード
-    if paths_equal_ignore_case(src, &target) {
+    // 同一実体パスのガード
+    if same_physical_path(src, &target) {
         return Err(format!("同一フォルダへの{op_label}はできません"));
     }
-    if src.is_dir() && is_same_or_descendant(src, dst_dir) {
+    let is_real_dir = fs::symlink_metadata(src)
+        .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink());
+    if is_real_dir && is_same_or_descendant(src, dst_dir) {
         return Err(format!(
             "自分自身またはそのサブフォルダへ{op_label}することはできません"
         ));
@@ -215,6 +280,9 @@ fn copy_file_chunked<P>(
 where
     P: FnMut(&str, u64, usize),
 {
+    if same_physical_path(src, dst) {
+        return Err("コピー元とコピー先が同一ファイルのため操作を中止しました".to_string());
+    }
     let mut src_file = fs::File::open(src).map_err(|e| format!("コピー元を開けません: {e}"))?;
     let mtime = src_file.metadata().ok().and_then(|m| m.modified().ok());
     let mut dst_file =
@@ -338,7 +406,6 @@ where
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let mut created_new_dir = false;
     match fs::symlink_metadata(dst) {
         Ok(dst_meta) => {
             if !dst_meta.is_dir() {
@@ -349,13 +416,17 @@ where
             }
         }
         Err(_) => {
-            if is_move && fs::rename(src, dst).is_ok() {
-                (ctx.on_progress)(&name, 0, 1);
-                stats.completed_items = 1;
-                return Ok(stats);
+            if is_move {
+                let (est_items, est_bytes) =
+                    estimate_operation_totals(&[src.to_path_buf()], ctx.cancel, 10_000);
+                if fs::rename(src, dst).is_ok() {
+                    let count = est_items.max(1);
+                    (ctx.on_progress)(&name, est_bytes, count);
+                    stats.completed_items = count;
+                    return Ok(stats);
+                }
             }
             fs::create_dir_all(dst).map_err(|e| format!("フォルダ作成失敗: {e}"))?;
-            created_new_dir = true;
         }
     }
 
@@ -378,7 +449,7 @@ where
         }
     }
 
-    if created_new_dir && child_count == 0 && !stats.cancelled {
+    if child_count == 0 && !stats.cancelled {
         (ctx.on_progress)(&name, 0, 1);
         stats.completed_items += 1;
     }
@@ -407,7 +478,31 @@ where
     P: FnMut(&str, u64, usize),
 {
     let src_meta = fs::symlink_metadata(src).map_err(|e| format!("操作元の参照失敗: {e}"))?;
-    if src_meta.is_dir() {
+    let ft = src_meta.file_type();
+    if ft.is_symlink() {
+        if is_move && fs::symlink_metadata(dst).is_err() && fs::rename(src, dst).is_ok() {
+            let name = src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (ctx.on_progress)(&name, 0, 1);
+            return Ok(TransferStats {
+                completed_items: 1,
+                skipped_items: 0,
+                cancelled: false,
+            });
+        }
+        return Err(format!(
+            "シンボリックリンクまたはジャンクションは{}できません: {}",
+            if is_move {
+                "異ドライブ移動・上書き"
+            } else {
+                "コピー"
+            },
+            src.display()
+        ));
+    }
+    if ft.is_dir() {
         transfer_dir_with(src, dst, is_move, ctx)
     } else {
         transfer_file_with(src, dst, is_move, ctx)

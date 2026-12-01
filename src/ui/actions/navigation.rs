@@ -83,10 +83,16 @@ pub(crate) fn action_swap_panes() {
     let result = with_state_mut(|state| {
         let left_path = state.left_pane.current_path.clone();
         let right_path = state.right_pane.current_path.clone();
+        // 両方のパスが読み込めることを先に検証してから双方を切り替え、片側失敗を防ぐ
+        crate::fs::list_directory(&right_path)?;
+        crate::fs::list_directory(&left_path)?;
         state.left_pane.load_directory(&right_path)?;
-        state.right_pane.load_directory(&left_path)?;
+        if let Err(e) = state.right_pane.load_directory(&left_path) {
+            let _ = state.left_pane.load_directory(&left_path);
+            return Err(e);
+        }
         state.active_pane().set_focus();
-        state.update_title();
+        state.update_title_and_status();
         state.set_status_notice("左右ペインのフォルダを入れ替えました");
         Ok::<(), String>(())
     });
@@ -103,7 +109,7 @@ pub(crate) fn action_filter_folder() {
         let pane = state.active_pane();
         let total = pane.total_actionable_count();
         let matched = if pane.is_filtered() {
-            pane.entries.len()
+            pane.visible_actionable_count()
         } else {
             total
         };
@@ -119,7 +125,7 @@ pub(crate) fn action_filter_folder() {
                 .active_pane_mut()
                 .apply_filter(Some(query.to_string()));
             state.update_status();
-            state.active_pane().entries.len()
+            state.active_pane().visible_actionable_count()
         })
         .unwrap_or(0)
     });
@@ -136,7 +142,7 @@ pub(crate) fn action_filter_folder() {
             if trimmed.is_empty() {
                 with_state_mut(|state| {
                     state.active_pane_mut().apply_filter(None);
-                    let count = state.active_pane().entries.len();
+                    let count = state.active_pane().visible_actionable_count();
                     state.set_status_notice(format!("絞り込みを解除しました ({count} 項目)"));
                 });
             } else {
@@ -144,7 +150,7 @@ pub(crate) fn action_filter_folder() {
                     state
                         .active_pane_mut()
                         .apply_filter(Some(trimmed.to_string()));
-                    let matched = state.active_pane().entries.len();
+                    let matched = state.active_pane().visible_actionable_count();
                     let total = state.active_pane().total_actionable_count();
                     state.set_status_notice(format!(
                         "絞込 \"{trimmed}\": {matched} / {total} 件 (Escで解除)"
@@ -166,7 +172,7 @@ pub(crate) fn action_filter_folder() {
 pub(crate) fn action_clear_filter_if_active() -> bool {
     let cleared = with_state_mut(|state| {
         if state.active_pane_mut().clear_filter() {
-            let count = state.active_pane().entries.len();
+            let count = state.active_pane().visible_actionable_count();
             state.set_status_notice(format!("絞り込みを解除しました ({count} 項目)"));
             true
         } else {
@@ -278,17 +284,24 @@ pub(crate) fn action_add_bookmark() {
         return;
     };
 
-    with_state_mut(|state| {
+    let err = with_state_mut(|state| {
         let final_name = if input_name.trim().is_empty() {
             default_name.clone()
         } else {
             input_name.trim().to_string()
         };
-        upsert_bookmark(&mut state.bookmarks, final_name.clone(), path.clone());
+        upsert_bookmark(&mut state.bookmarks, final_name.clone(), path.clone())?;
         state.to_config().save();
         state.set_status_notice(format!("ブックマーク「{final_name}」を登録しました"));
-    });
-    beep();
+        Ok::<(), String>(())
+    })
+    .and_then(Result::err);
+
+    if let Some(msg) = err {
+        show_error_dialog("ブックマーク登録エラー", &msg);
+    } else {
+        beep();
+    }
 }
 
 pub(crate) fn action_remove_current_bookmark() {

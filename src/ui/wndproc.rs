@@ -445,9 +445,17 @@ fn on_notify(_hwnd: HWND, lparam: LPARAM) -> LRESULT {
             actions::action_click_column_sort(side, nmlv.iSubItem);
             0
         }
-        NM_DBLCLK | NM_RETURN => {
-            // ダブルクリックまたはEnterキー
+        NM_DBLCLK => {
             handle_item_activated(side);
+            0
+        }
+        NM_RETURN => {
+            let has_modifier = unsafe {
+                GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 || GetKeyState(VK_SHIFT) < 0
+            };
+            if !has_modifier {
+                handle_item_activated(side);
+            }
             0
         }
         LVN_ITEMCHANGED => {

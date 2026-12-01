@@ -199,6 +199,20 @@ pub(crate) fn action_transfer_to_opposite(is_move: bool) {
     };
 
     let op_label = if is_move { "移動" } else { "コピー" };
+    if fs::is_under_archive_preview_root(&dst_dir) {
+        show_error_dialog(
+            &format!("{op_label}不可"),
+            "入れ子書庫（一時展開先）は読み取り専用のため書き込みできません。",
+        );
+        return;
+    }
+    if is_move && fs::is_under_archive_preview_root(&src_dir) {
+        show_error_dialog(
+            &format!("{op_label}不可"),
+            "入れ子書庫（一時展開先）は読み取り専用のため移動できません。コピーのみ利用できます。",
+        );
+        return;
+    }
     let src_arc = fs::parse_archive_location(&src_dir);
     let dst_arc = fs::parse_archive_location(&dst_dir);
 
