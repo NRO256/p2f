@@ -30,89 +30,18 @@ pub(crate) unsafe extern "system" fn wnd_proc(
             0
         }
         WM_ACTIVATE => {
-            if (wparam & 0xFFFF) == WA_INACTIVE {
-                let h_focus = unsafe { GetFocus() };
-                if h_focus != 0 && unsafe { IsChild(hwnd, h_focus) != 0 } {
-                    with_state_mut(|state| {
-                        state.last_focus = h_focus;
-                    });
-                }
-            }
+            on_activate(hwnd, wparam);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_SETFOCUS => {
-            let target = with_state(|state| {
-                if state.last_focus != 0
-                    && unsafe {
-                        IsWindow(state.last_focus) != 0 && IsChild(hwnd, state.last_focus) != 0
-                    }
-                {
-                    state.last_focus
-                } else {
-                    state.active_pane().hwnd_list
-                }
-            })
-            .unwrap_or(0);
-            if target != 0 && unsafe { IsWindow(target) != 0 } {
-                unsafe {
-                    SetFocus(target);
-                }
-            }
+            on_set_focus(hwnd);
             0
         }
         WM_NOTIFY => on_notify(hwnd, lparam),
-        WM_COMMAND => {
-            if lparam == 0 {
-                let cmd_id = wparam & 0xFFFF;
-                menu::handle_menu_command(hwnd, cmd_id);
-                return 0;
-            }
-            let code = (wparam >> 16) & 0xFFFF;
-            let ctl_id = wparam & 0xFFFF;
-            if code == EN_SETFOCUS {
-                let side = if ctl_id == IDC_LEFT_EDIT {
-                    Some(PaneSide::Left)
-                } else if ctl_id == IDC_RIGHT_EDIT {
-                    Some(PaneSide::Right)
-                } else {
-                    None
-                };
-                if let Some(s) = side {
-                    with_state_mut(|state| {
-                        state.set_active_side_without_list_focus(s);
-                    });
-                }
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_CTLCOLOREDIT => {
-            let hdc = wparam as HDC;
-            let h_edit = lparam as HWND;
-            if !is_high_contrast() {
-                let snap = ui_render_snapshot();
-                let colors = current_pane_theme_colors();
-                if h_edit == snap.inactive_edit() && snap.hbr_inactive_edit != 0 {
-                    unsafe {
-                        SetBkColor(hdc, colors.inactive_bg);
-                        SetTextColor(hdc, colors.inactive_fg);
-                    }
-                    return snap.hbr_inactive_edit as LRESULT;
-                }
-                if h_edit == snap.active_edit() && snap.hbr_active_edit != 0 {
-                    unsafe {
-                        SetBkColor(hdc, colors.active_bg);
-                        SetTextColor(hdc, colors.active_fg);
-                    }
-                    return snap.hbr_active_edit as LRESULT;
-                }
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
+        WM_COMMAND => on_command(hwnd, msg, wparam, lparam),
+        WM_CTLCOLOREDIT => on_ctl_color_edit(hwnd, msg, wparam, lparam),
         WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
-            with_state_mut(|state| {
-                state.refresh_theme_resources();
-                state.invalidate_panes();
-            });
+            on_theme_change();
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_DROPFILES => {
@@ -134,28 +63,117 @@ pub(crate) unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
-            with_state_mut(|state| {
-                capture_window_placement(hwnd, state);
-                state.to_config().save();
-                if state.hfont != 0 {
-                    unsafe {
-                        DeleteObject(state.hfont);
-                    }
-                    state.hfont = 0;
-                }
-                state.release_theme_brushes();
-                state.sync_render_snapshot();
-            });
-            crate::fs::cleanup_p2f_temp_dirs_in(&std::env::temp_dir(), std::process::id());
-            unsafe {
-                PostQuitMessage(0);
-            }
+            on_destroy(hwnd);
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     });
 
     result.unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+}
+
+fn on_activate(hwnd: HWND, wparam: WPARAM) {
+    if (wparam & 0xFFFF) == WA_INACTIVE {
+        let h_focus = unsafe { GetFocus() };
+        if h_focus != 0 && unsafe { IsChild(hwnd, h_focus) != 0 } {
+            with_state_mut(|state| {
+                state.last_focus = h_focus;
+            });
+        }
+    }
+}
+
+fn on_set_focus(hwnd: HWND) {
+    let target = with_state(|state| {
+        if state.last_focus != 0
+            && unsafe { IsWindow(state.last_focus) != 0 && IsChild(hwnd, state.last_focus) != 0 }
+        {
+            state.last_focus
+        } else {
+            state.active_pane().hwnd_list
+        }
+    })
+    .unwrap_or(0);
+    if target != 0 && unsafe { IsWindow(target) != 0 } {
+        unsafe {
+            SetFocus(target);
+        }
+    }
+}
+
+fn on_command(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if lparam == 0 {
+        let cmd_id = wparam & 0xFFFF;
+        menu::handle_menu_command(hwnd, cmd_id);
+        return 0;
+    }
+    let code = (wparam >> 16) & 0xFFFF;
+    let ctl_id = wparam & 0xFFFF;
+    if code == EN_SETFOCUS {
+        let side = if ctl_id == IDC_LEFT_EDIT {
+            Some(PaneSide::Left)
+        } else if ctl_id == IDC_RIGHT_EDIT {
+            Some(PaneSide::Right)
+        } else {
+            None
+        };
+        if let Some(s) = side {
+            with_state_mut(|state| {
+                state.set_active_side_without_list_focus(s);
+            });
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn on_ctl_color_edit(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let hdc = wparam as HDC;
+    let h_edit = lparam as HWND;
+    if !is_high_contrast() {
+        let snap = ui_render_snapshot();
+        let colors = current_pane_theme_colors();
+        if h_edit == snap.inactive_edit() && snap.hbr_inactive_edit != 0 {
+            unsafe {
+                SetBkColor(hdc, colors.inactive_bg);
+                SetTextColor(hdc, colors.inactive_fg);
+            }
+            return snap.hbr_inactive_edit as LRESULT;
+        }
+        if h_edit == snap.active_edit() && snap.hbr_active_edit != 0 {
+            unsafe {
+                SetBkColor(hdc, colors.active_bg);
+                SetTextColor(hdc, colors.active_fg);
+            }
+            return snap.hbr_active_edit as LRESULT;
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn on_theme_change() {
+    with_state_mut(|state| {
+        state.refresh_theme_resources();
+        state.invalidate_panes();
+    });
+}
+
+fn on_destroy(hwnd: HWND) {
+    with_state_mut(|state| {
+        capture_window_placement(hwnd, state);
+        state.to_config().save();
+        if state.hfont != 0 {
+            unsafe {
+                DeleteObject(state.hfont);
+            }
+            state.hfont = 0;
+        }
+        state.release_theme_brushes();
+        state.sync_render_snapshot();
+    });
+    crate::fs::cleanup_p2f_temp_dirs_in(&std::env::temp_dir(), std::process::id());
+    unsafe {
+        PostQuitMessage(0);
+    }
 }
 
 fn on_create(hwnd: HWND) {
