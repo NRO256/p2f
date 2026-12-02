@@ -6,7 +6,10 @@ use super::super::helpers::*;
 use super::super::state::{with_state, with_state_mut};
 use super::archive_transfer::{execute_local_to_archive_transfer, run_archive_extract_step};
 use super::refresh_both_if_same;
-use super::transfer::{execute_transfer_batch, guard_local_to_archive_add};
+use super::transfer::{
+    TransferNoticeLabels, execute_transfer_batch, finalize_transfer_report,
+    guard_local_to_archive_add,
+};
 use crate::fs;
 
 fn find_clip_stage_root(paths: &[PathBuf]) -> Option<PathBuf> {
@@ -267,72 +270,70 @@ pub(crate) fn action_paste() {
         refresh_both_if_same(report.last_completed_name.as_deref());
     }
 
-    if let Some(err) = report.first_error {
-        show_error_dialog("貼り付けエラー", &err);
-    } else if report.cancelled {
-        with_state_mut(|state| {
-            state.set_status_notice(format!(
-                "貼り付けをキャンセルしました（完了: {} 件）",
-                report.total_completed
-            ));
-        });
-    } else {
-        if let Some((src_arc_path, inner_paths)) = matching_archive_cut
-            && report.total_skipped == 0
-        {
-            let arc_name = src_arc_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "書庫".to_string());
-            let del_res = run_with_progress_dialog(
-                hwnd_main,
-                "切り取り元書庫を更新中",
-                &format!("{arc_name} から移動済み項目を削除しています..."),
-                move |reporter| {
-                    fs::delete_from_archive(
-                        &src_arc_path,
-                        &inner_paths,
-                        reporter.cancel_flag(),
-                        &mut |_| {},
-                    )
-                },
-            );
-            refresh_both_if_same(report.last_completed_name.as_deref());
-            match classify_archive_cut_delete_result(del_res) {
-                ArchiveCutDeleteStatus::Completed => {}
-                ArchiveCutDeleteStatus::Cancelled => {
-                    with_state_mut(|state| {
-                        state.set_status_notice(
-                            "貼り付けは完了しましたが、元書庫からの削除をキャンセルしました",
-                        );
-                    });
-                    return;
-                }
-                ArchiveCutDeleteStatus::Failed(e) => {
-                    show_error_dialog("切り取り元書庫の更新エラー", &e);
-                    return;
-                }
-            }
-        }
+    let paste_labels = TransferNoticeLabels {
+        err_title: "貼り付けエラー",
+        cancel_label: "貼り付け",
+        done_prefix: "貼り付け完了: ",
+        done_suffix: " 件",
+        skip_label: None,
+    };
 
-        if report.total_completed > 0 {
-            beep();
-            with_state_mut(|state| {
-                state.set_status_notice(format!("貼り付け完了: {} 件", report.total_completed));
-            });
-        }
-        // 切り取りが全件完了（スキップ・キャンセル・元書庫削除エラーなし）の場合のみクリップボードをクリア
-        if is_cut && report.total_skipped == 0 {
-            let mut prev_paths = Vec::new();
-            with_state_mut(|state| {
-                prev_paths = std::mem::take(&mut state.clipboard_paths);
-                state.is_cut_operation = false;
-                state.archive_cut_source = None;
-            });
-            cleanup_prev_clip_stage(&prev_paths, None);
-            if from_os_clipboard {
-                clear_clipboard(hwnd_main);
+    if report.first_error.is_some() || report.cancelled {
+        finalize_transfer_report(&report, &paste_labels);
+        return;
+    }
+
+    if let Some((src_arc_path, inner_paths)) = matching_archive_cut
+        && report.total_skipped == 0
+    {
+        let arc_name = src_arc_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "書庫".to_string());
+        let del_res = run_with_progress_dialog(
+            hwnd_main,
+            "切り取り元書庫を更新中",
+            &format!("{arc_name} から移動済み項目を削除しています..."),
+            move |reporter| {
+                fs::delete_from_archive(
+                    &src_arc_path,
+                    &inner_paths,
+                    reporter.cancel_flag(),
+                    &mut |_| {},
+                )
+            },
+        );
+        refresh_both_if_same(report.last_completed_name.as_deref());
+        match classify_archive_cut_delete_result(del_res) {
+            ArchiveCutDeleteStatus::Completed => {}
+            ArchiveCutDeleteStatus::Cancelled => {
+                with_state_mut(|state| {
+                    state.set_status_notice(
+                        "貼り付けは完了しましたが、元書庫からの削除をキャンセルしました",
+                    );
+                });
+                return;
             }
+            ArchiveCutDeleteStatus::Failed(e) => {
+                show_error_dialog("切り取り元書庫の更新エラー", &e);
+                return;
+            }
+        }
+    }
+
+    finalize_transfer_report(&report, &paste_labels);
+
+    // 切り取りが全件完了（スキップ・キャンセル・元書庫削除エラーなし）の場合のみクリップボードをクリア
+    if is_cut && report.total_skipped == 0 {
+        let mut prev_paths = Vec::new();
+        with_state_mut(|state| {
+            prev_paths = std::mem::take(&mut state.clipboard_paths);
+            state.is_cut_operation = false;
+            state.archive_cut_source = None;
+        });
+        cleanup_prev_clip_stage(&prev_paths, None);
+        if from_os_clipboard {
+            clear_clipboard(hwnd_main);
         }
     }
 }
@@ -379,31 +380,16 @@ pub(crate) fn action_accept_dropped_files(src_paths: Vec<PathBuf>) {
         refresh_both_if_same(report.last_completed_name.as_deref());
     }
 
-    if let Some(err) = report.first_error {
-        show_error_dialog("ドロップエラー", &err);
-    } else if report.cancelled {
-        with_state_mut(|state| {
-            state.set_status_notice(format!(
-                "ドロップによるコピーをキャンセルしました（完了: {} 件）",
-                report.total_completed
-            ));
-        });
-    } else if report.total_completed > 0 {
-        beep();
-        with_state_mut(|state| {
-            state.set_status_notice(format!(
-                "ドロップ完了: {} 件をコピーしました",
-                report.total_completed
-            ));
-        });
-    } else if report.total_skipped > 0 {
-        with_state_mut(|state| {
-            state.set_status_notice(format!(
-                "ドロップコピーをスキップしました（{} 件）",
-                report.total_skipped
-            ));
-        });
-    }
+    finalize_transfer_report(
+        &report,
+        &TransferNoticeLabels {
+            err_title: "ドロップエラー",
+            cancel_label: "ドロップによるコピー",
+            done_prefix: "ドロップ完了: ",
+            done_suffix: " 件をコピーしました",
+            skip_label: Some("ドロップコピー"),
+        },
+    );
 }
 
 pub(crate) fn action_copy_full_paths() {

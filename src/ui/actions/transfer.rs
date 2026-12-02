@@ -11,12 +11,63 @@ use super::archive_transfer::{
 };
 use crate::fs;
 
+#[derive(Default)]
 pub(super) struct BatchTransferReport {
     pub last_completed_name: Option<String>,
     pub total_completed: usize,
     pub total_skipped: usize,
     pub cancelled: bool,
     pub first_error: Option<String>,
+}
+
+impl BatchTransferReport {
+    pub(super) fn cancelled_default() -> Self {
+        Self {
+            cancelled: true,
+            ..Self::default()
+        }
+    }
+}
+
+pub(super) struct TransferNoticeLabels<'a> {
+    pub err_title: &'a str,
+    pub cancel_label: &'a str,
+    pub done_prefix: &'a str,
+    pub done_suffix: &'a str,
+    pub skip_label: Option<&'a str>,
+}
+
+pub(super) fn finalize_transfer_report(
+    report: &BatchTransferReport,
+    labels: &TransferNoticeLabels<'_>,
+) {
+    if let Some(ref e) = report.first_error {
+        show_error_dialog(labels.err_title, e);
+    } else if report.cancelled {
+        with_state_mut(|state| {
+            state.set_status_notice(format!(
+                "{}をキャンセルしました（完了: {} 件）",
+                labels.cancel_label, report.total_completed
+            ));
+        });
+    } else if report.total_completed > 0 {
+        beep();
+        with_state_mut(|state| {
+            state.set_status_notice(format!(
+                "{}{}{}",
+                labels.done_prefix, report.total_completed, labels.done_suffix
+            ));
+        });
+    } else if report.total_skipped > 0
+        && let Some(skip_label) = labels.skip_label
+    {
+        with_state_mut(|state| {
+            state.set_status_notice(format!(
+                "{skip_label}をスキップしました（{} 件）",
+                report.total_skipped
+            ));
+        });
+    }
 }
 
 pub(super) fn execute_transfer_batch(
@@ -39,13 +90,7 @@ pub(super) fn execute_transfer_batch(
             let totals = ProgressTotals::from_paths(&paths, reporter.cancel_flag());
 
             let mut session = fs::TransferSession::new();
-            let mut report = BatchTransferReport {
-                last_completed_name: None,
-                total_completed: 0,
-                total_skipped: 0,
-                cancelled: false,
-                first_error: None,
-            };
+            let mut report = BatchTransferReport::default();
 
             let mut done_bytes = 0u64;
             let mut done_items = 0usize;
@@ -106,13 +151,7 @@ pub(super) fn execute_transfer_batch(
             report
         },
     )
-    .unwrap_or(BatchTransferReport {
-        last_completed_name: None,
-        total_completed: 0,
-        total_skipped: 0,
-        cancelled: true,
-        first_error: None,
-    })
+    .unwrap_or_else(BatchTransferReport::cancelled_default)
 }
 
 pub(super) fn guard_local_to_archive_add(
@@ -170,6 +209,71 @@ pub(crate) fn action_toggle_confirm_transfer() {
     });
 }
 
+fn validate_opposite_transfer_guards(
+    src_dir: &Path,
+    dst_dir: &Path,
+    src_arc: Option<&fs::ArchiveLocation>,
+    dst_arc: Option<&fs::ArchiveLocation>,
+    items_with_dir: &[(PathBuf, String, bool)],
+    is_move: bool,
+    op_label: &str,
+) -> bool {
+    if fs::is_under_archive_preview_root(dst_dir) {
+        show_error_dialog(
+            &format!("{op_label}不可"),
+            "入れ子書庫（一時展開先）は読み取り専用のため書き込みできません。",
+        );
+        return false;
+    }
+    if is_move && fs::is_under_archive_preview_root(src_dir) {
+        show_error_dialog(
+            &format!("{op_label}不可"),
+            "入れ子書庫（一時展開先）は読み取り専用のため移動できません。コピーのみ利用できます。",
+        );
+        return false;
+    }
+
+    // 同一フォルダ自己操作・自己書庫ガード
+    match (src_arc, dst_arc) {
+        (None, None) => {
+            if fs::paths_equal_ignore_case(src_dir, dst_dir) {
+                show_error_dialog(
+                    &format!("{op_label}不可"),
+                    &format!("同一フォルダへの{op_label}はできません。"),
+                );
+                return false;
+            }
+        }
+        (Some(sa), Some(da)) => {
+            if fs::paths_equal_ignore_case(&sa.archive_path, &da.archive_path) {
+                if sa.inner_dir.eq_ignore_ascii_case(&da.inner_dir) {
+                    show_error_dialog(
+                        &format!("{op_label}不可"),
+                        &format!("同一フォルダへの{op_label}はできません。"),
+                    );
+                    return false;
+                }
+                for (_, name, is_dir) in items_with_dir {
+                    if *is_dir {
+                        let item_rel = sa.join_inner(name);
+                        if fs::archive_rel_is_same_or_descendant(&item_rel, &da.inner_dir) {
+                            show_error_dialog(
+                                &format!("{op_label}不可"),
+                                &format!(
+                                    "自分自身またはそのサブフォルダへ{op_label}することはできません。"
+                                ),
+                            );
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        (None, Some(_)) | (Some(_), None) => {}
+    }
+    true
+}
+
 pub(crate) fn action_transfer_to_opposite(is_move: bool) {
     let op_info = with_state(|state| {
         let active = state.active_pane();
@@ -199,61 +303,19 @@ pub(crate) fn action_transfer_to_opposite(is_move: bool) {
     };
 
     let op_label = if is_move { "移動" } else { "コピー" };
-    if fs::is_under_archive_preview_root(&dst_dir) {
-        show_error_dialog(
-            &format!("{op_label}不可"),
-            "入れ子書庫（一時展開先）は読み取り専用のため書き込みできません。",
-        );
-        return;
-    }
-    if is_move && fs::is_under_archive_preview_root(&src_dir) {
-        show_error_dialog(
-            &format!("{op_label}不可"),
-            "入れ子書庫（一時展開先）は読み取り専用のため移動できません。コピーのみ利用できます。",
-        );
-        return;
-    }
     let src_arc = fs::parse_archive_location(&src_dir);
     let dst_arc = fs::parse_archive_location(&dst_dir);
 
-    // 同一フォルダ自己操作・自己書庫ガード
-    match (&src_arc, &dst_arc) {
-        (None, None) => {
-            if fs::paths_equal_ignore_case(&src_dir, &dst_dir) {
-                show_error_dialog(
-                    &format!("{op_label}不可"),
-                    &format!("同一フォルダへの{op_label}はできません。"),
-                );
-                return;
-            }
-        }
-        (Some(sa), Some(da)) => {
-            if fs::paths_equal_ignore_case(&sa.archive_path, &da.archive_path) {
-                if sa.inner_dir.eq_ignore_ascii_case(&da.inner_dir) {
-                    show_error_dialog(
-                        &format!("{op_label}不可"),
-                        &format!("同一フォルダへの{op_label}はできません。"),
-                    );
-                    return;
-                }
-                for (_, name, is_dir) in &items_with_dir {
-                    if *is_dir {
-                        let item_rel = sa.join_inner(name);
-                        if fs::archive_rel_is_same_or_descendant(&item_rel, &da.inner_dir) {
-                            show_error_dialog(
-                                &format!("{op_label}不可"),
-                                &format!(
-                                    "自分自身またはそのサブフォルダへ{op_label}することはできません。"
-                                ),
-                            );
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-        (None, Some(_)) => {}
-        (Some(_), None) => {}
+    if !validate_opposite_transfer_guards(
+        &src_dir,
+        &dst_dir,
+        src_arc.as_ref(),
+        dst_arc.as_ref(),
+        &items_with_dir,
+        is_move,
+        op_label,
+    ) {
+        return;
     }
 
     let items: Vec<(PathBuf, String)> = items_with_dir
@@ -296,36 +358,26 @@ pub(crate) fn action_transfer_to_opposite(is_move: bool) {
             if is_move || report.total_completed > 0 {
                 let _ = state.active_pane_mut().refresh();
             }
-            if let Some(name) = report.last_completed_name {
-                state.opposite_pane_mut().last_entered_dir_name = Some(name);
+            if let Some(ref name) = report.last_completed_name {
+                state.opposite_pane_mut().last_entered_dir_name = Some(name.clone());
             }
             let _ = state.opposite_pane_mut().refresh();
             state.update_title_and_status();
         });
     }
 
-    if let Some(e) = report.first_error {
-        show_error_dialog(&format!("{op_label}失敗"), &e);
-    } else if report.cancelled {
-        with_state_mut(|state| {
-            state.set_status_notice(format!(
-                "{op_label}をキャンセルしました（完了: {} 件）",
-                report.total_completed
-            ));
-        });
-    } else if report.total_completed > 0 {
-        beep();
-        with_state_mut(|state| {
-            state.set_status_notice(format!("{op_label}完了: {} 件", report.total_completed));
-        });
-    } else if report.total_skipped > 0 {
-        with_state_mut(|state| {
-            state.set_status_notice(format!(
-                "{op_label}をスキップしました（{} 件）",
-                report.total_skipped
-            ));
-        });
-    }
+    let err_title = format!("{op_label}失敗");
+    let done_prefix = format!("{op_label}完了: ");
+    finalize_transfer_report(
+        &report,
+        &TransferNoticeLabels {
+            err_title: &err_title,
+            cancel_label: op_label,
+            done_prefix: &done_prefix,
+            done_suffix: " 件",
+            skip_label: Some(op_label),
+        },
+    );
 }
 
 #[cfg(test)]

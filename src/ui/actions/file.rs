@@ -133,103 +133,149 @@ struct DeleteBatchReport {
     first_error: Option<String>,
 }
 
-pub(crate) fn action_delete(permanently: bool) {
-    let (hwnd_main, archive_loc, targets): (
-        HWND,
-        Option<fs::ArchiveLocation>,
-        Vec<(PathBuf, String, bool)>,
-    ) = with_state(|state| {
-        let pane = state.active_pane();
-        let items = pane
-            .get_actionable_selected_entries()
-            .into_iter()
-            .map(|entry| (entry.path.clone(), entry.name.clone(), entry.is_dir))
-            .collect();
-        (state.hwnd_main, pane.archive_location(), items)
-    })
-    .unwrap_or((0, None, Vec::new()));
-
-    if targets.is_empty() {
-        return;
-    }
-    if !ensure_writable_target(&targets[0].0, "削除に失敗しました") {
-        return;
-    }
-
-    if let Some(loc) = archive_loc {
-        let confirm_msg = if targets.len() == 1 {
-            let (_, name, is_dir) = &targets[0];
-            let item_type = if *is_dir {
-                "フォルダ"
-            } else {
-                "ファイル"
-            };
-            format!("{item_type}「{name}」を書庫から削除しますか？\nこの操作は元に戻せません。")
-        } else {
-            format!(
-                "選択した {} 件の項目を書庫から削除しますか？\nこの操作は元に戻せません。",
-                targets.len()
-            )
-        };
-        if !ask_confirm_default_no_dialog(hwnd_main, "書庫内項目の削除確認", &confirm_msg, true)
-        {
-            return;
-        }
-        let inner_paths: Vec<String> = targets
-            .iter()
-            .map(|(_, name, _)| loc.join_inner(name))
-            .collect();
-        let count = inner_paths.len();
-        let arc_path = loc.archive_path;
-        let arc_name = arc_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "書庫".to_string());
-        run_archive_task(
-            hwnd_main,
-            ArchiveTaskSpec {
-                dlg_title: "書庫内項目の削除を実行中",
-                initial_detail: &format!("対象書庫: {arc_name}"),
-                progress_detail: format!("{arc_name} から {count} 件を削除中..."),
-                select_name: None,
-                success_notice: &format!("書庫から {count} 件を削除しました"),
-                cancel_notice: "書庫内項目の削除をキャンセルしました",
-                err_title: "書庫内項目の削除に失敗しました",
-            },
-            move |cancel, on_tick| {
-                fs::delete_from_archive(&arc_path, &inner_paths, cancel, on_tick)
-            },
-        );
-        return;
-    }
-
-    let confirm_msg = if targets.len() == 1 {
+fn build_delete_confirm_message(
+    targets: &[(PathBuf, String, bool)],
+    is_archive: bool,
+    permanently: bool,
+) -> String {
+    if targets.len() == 1 {
         let (_, name, is_dir) = &targets[0];
         let item_type = if *is_dir {
             "フォルダ"
         } else {
             "ファイル"
         };
-        if permanently {
+        if is_archive {
+            format!("{item_type}「{name}」を書庫から削除しますか？\nこの操作は元に戻せません。")
+        } else if permanently {
             format!("{item_type}「{name}」を完全に削除しますか？\nこの操作は元に戻せません。")
         } else {
             format!("{item_type}「{name}」をごみ箱へ移動しますか？")
         }
     } else {
         let count = targets.len();
-        if permanently {
+        if is_archive {
+            format!("選択した {count} 件の項目を書庫から削除しますか？\nこの操作は元に戻せません。")
+        } else if permanently {
             format!("選択した {count} 件の項目を完全に削除しますか？\nこの操作は元に戻せません。")
         } else {
             format!("選択した {count} 件の項目をごみ箱へ移動しますか？")
         }
-    };
+    }
+}
 
+fn execute_archive_delete(
+    hwnd_main: HWND,
+    loc: fs::ArchiveLocation,
+    targets: &[(PathBuf, String, bool)],
+) {
+    let confirm_msg = build_delete_confirm_message(targets, true, true);
+    if !ask_confirm_default_no_dialog(hwnd_main, "書庫内項目の削除確認", &confirm_msg, true)
+    {
+        return;
+    }
+    let inner_paths: Vec<String> = targets
+        .iter()
+        .map(|(_, name, _)| loc.join_inner(name))
+        .collect();
+    let count = inner_paths.len();
+    let arc_path = loc.archive_path;
+    let arc_name = arc_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "書庫".to_string());
+    run_archive_task(
+        hwnd_main,
+        ArchiveTaskSpec {
+            dlg_title: "書庫内項目の削除を実行中",
+            initial_detail: &format!("対象書庫: {arc_name}"),
+            progress_detail: format!("{arc_name} から {count} 件を削除中..."),
+            select_name: None,
+            success_notice: &format!("書庫から {count} 件を削除しました"),
+            cancel_notice: "書庫内項目の削除をキャンセルしました",
+            err_title: "書庫内項目の削除に失敗しました",
+        },
+        move |cancel, on_tick| fs::delete_from_archive(&arc_path, &inner_paths, cancel, on_tick),
+    );
+}
+
+fn delete_targets_permanently(
+    targets: &[(PathBuf, String, bool)],
+    reporter: &super::super::dialogs::ProgressReporter,
+    rep: &mut DeleteBatchReport,
+) {
+    let paths: Vec<PathBuf> = targets.iter().map(|(p, _, _)| p.clone()).collect();
+    let totals = ProgressTotals::from_paths(&paths, reporter.cancel_flag());
+    let mut done_items = 0usize;
+    let mut done_bytes = 0u64;
+    for (path, _, _) in targets {
+        if reporter.is_cancelled() {
+            rep.cancelled = true;
+            break;
+        }
+        let res = fs::delete_permanently_with_progress(
+            path,
+            reporter.cancel_flag(),
+            &mut |item_name, delta_bytes, delta_items| {
+                done_items += delta_items;
+                done_bytes = done_bytes.saturating_add(delta_bytes);
+                totals.report(reporter, "削除中", item_name, done_items, done_bytes);
+            },
+        );
+        match res {
+            Ok(true) => rep.completed += 1,
+            Ok(false) => {
+                rep.cancelled = true;
+                break;
+            }
+            Err(e) => {
+                rep.first_error = Some(e);
+                break;
+            }
+        }
+    }
+}
+
+fn delete_targets_to_recycle_bin(
+    targets: &[(PathBuf, String, bool)],
+    reporter: &super::super::dialogs::ProgressReporter,
+    rep: &mut DeleteBatchReport,
+) {
+    let total = targets.len() as u64;
+    for (idx, (path, name, _)) in targets.iter().enumerate() {
+        if reporter.is_cancelled() {
+            rep.cancelled = true;
+            break;
+        }
+        reporter.update(
+            &format!("ごみ箱へ移動中: {name}"),
+            &format!("{idx} / {total} 件"),
+            idx as u64,
+            total.max(1),
+        );
+        match fs::delete_to_recycle_bin(path) {
+            Ok(()) => rep.completed += 1,
+            Err(e) => {
+                rep.first_error = Some(e);
+                break;
+            }
+        }
+        reporter.update(
+            &format!("ごみ箱へ移動中: {name}"),
+            &format!("{} / {total} 件", idx + 1),
+            (idx + 1) as u64,
+            total.max(1),
+        );
+    }
+}
+
+fn execute_local_delete(hwnd_main: HWND, targets: Vec<(PathBuf, String, bool)>, permanently: bool) {
+    let confirm_msg = build_delete_confirm_message(&targets, false, permanently);
     let title = if permanently {
         "完全削除の確認"
     } else {
         "ごみ箱へ移動の確認"
     };
-
     if !ask_confirm_default_no_dialog(hwnd_main, title, &confirm_msg, permanently) {
         return;
     }
@@ -249,65 +295,10 @@ pub(crate) fn action_delete(permanently: bool) {
                 cancelled: false,
                 first_error: None,
             };
-
             if permanently {
-                let paths: Vec<PathBuf> = targets.iter().map(|(p, _, _)| p.clone()).collect();
-                let totals = ProgressTotals::from_paths(&paths, reporter.cancel_flag());
-                let mut done_items = 0usize;
-                let mut done_bytes = 0u64;
-                for (path, _, _) in &targets {
-                    if reporter.is_cancelled() {
-                        rep.cancelled = true;
-                        break;
-                    }
-                    let res = fs::delete_permanently_with_progress(
-                        path,
-                        reporter.cancel_flag(),
-                        &mut |item_name, delta_bytes, delta_items| {
-                            done_items += delta_items;
-                            done_bytes = done_bytes.saturating_add(delta_bytes);
-                            totals.report(&reporter, "削除中", item_name, done_items, done_bytes);
-                        },
-                    );
-                    match res {
-                        Ok(true) => rep.completed += 1,
-                        Ok(false) => {
-                            rep.cancelled = true;
-                            break;
-                        }
-                        Err(e) => {
-                            rep.first_error = Some(e);
-                            break;
-                        }
-                    }
-                }
+                delete_targets_permanently(&targets, &reporter, &mut rep);
             } else {
-                let total = targets.len() as u64;
-                for (idx, (path, name, _)) in targets.iter().enumerate() {
-                    if reporter.is_cancelled() {
-                        rep.cancelled = true;
-                        break;
-                    }
-                    reporter.update(
-                        &format!("ごみ箱へ移動中: {name}"),
-                        &format!("{idx} / {total} 件"),
-                        idx as u64,
-                        total.max(1),
-                    );
-                    match fs::delete_to_recycle_bin(path) {
-                        Ok(()) => rep.completed += 1,
-                        Err(e) => {
-                            rep.first_error = Some(e);
-                            break;
-                        }
-                    }
-                    reporter.update(
-                        &format!("ごみ箱へ移動中: {name}"),
-                        &format!("{} / {total} 件", idx + 1),
-                        (idx + 1) as u64,
-                        total.max(1),
-                    );
-                }
+                delete_targets_to_recycle_bin(&targets, &reporter, &mut rep);
             }
             rep
         },
@@ -338,85 +329,83 @@ pub(crate) fn action_delete(permanently: bool) {
     }
 }
 
-pub(crate) fn action_show_selection_info() {
-    const MAX_SCAN_ITEMS: usize = 50_000;
-
-    let info = with_state(|state| {
+pub(crate) fn action_delete(permanently: bool) {
+    let (hwnd_main, archive_loc, targets): (
+        HWND,
+        Option<fs::ArchiveLocation>,
+        Vec<(PathBuf, String, bool)>,
+    ) = with_state(|state| {
         let pane = state.active_pane();
-        let selected = pane.get_actionable_selected_entries();
-        if selected.is_empty() {
-            return None;
-        }
-        let archive_loc = pane.archive_location();
-        let items: Vec<(PathBuf, bool, u64)> = selected
-            .iter()
-            .map(|e| (e.path.clone(), e.is_dir, e.size))
+        let items = pane
+            .get_actionable_selected_entries()
+            .into_iter()
+            .map(|entry| (entry.path.clone(), entry.name.clone(), entry.is_dir))
             .collect();
-        let arc_items: Vec<(String, bool, u64)> = selected
-            .iter()
-            .map(|e| (e.name.clone(), e.is_dir, e.size))
-            .collect();
-        let single_meta = if selected.len() == 1 {
-            let e = selected[0];
-            Some((
-                e.name.clone(),
-                e.path.clone(),
-                e.is_dir,
-                e.modified_str.clone(),
-                e.attr_str.clone(),
-            ))
-        } else {
-            None
-        };
-        Some((archive_loc, items, arc_items, single_meta))
+        (state.hwnd_main, pane.archive_location(), items)
     })
-    .flatten();
+    .unwrap_or((0, None, Vec::new()));
 
-    let Some((archive_loc, items, arc_items, single_meta)) = info else {
-        show_info_dialog("選択項目の詳細・合計サイズ", "項目が選択されていません。");
+    if targets.is_empty() {
         return;
-    };
+    }
+    if !ensure_writable_target(&targets[0].0, "削除に失敗しました") {
+        return;
+    }
 
-    let stats = if let Some(loc) = archive_loc {
-        match fs::calculate_archive_selection_stats(&loc, &arc_items, MAX_SCAN_ITEMS) {
-            Ok(s) => s,
-            Err(e) => {
-                show_error_dialog("選択項目の詳細取得エラー", &e);
-                return;
-            }
-        }
+    if let Some(loc) = archive_loc {
+        execute_archive_delete(hwnd_main, loc, &targets);
     } else {
-        fs::calculate_selection_stats(&items, MAX_SCAN_ITEMS)
-    };
+        execute_local_delete(hwnd_main, targets, permanently);
+    }
+}
+
+struct SingleEntryMeta {
+    name: String,
+    path: PathBuf,
+    is_dir: bool,
+    modified: String,
+    attr: String,
+}
+
+fn format_selection_info_message(
+    stats: &fs::SelectionStats,
+    single_meta: Option<&SingleEntryMeta>,
+    max_scan_items: usize,
+) -> String {
     let total_size_str = fs::format_size(stats.total_bytes);
     let truncated_note = if stats.truncated {
-        format!("\n※ 計測上限（{MAX_SCAN_ITEMS} 件）に達したため、以降の項目は未計上です。")
+        format!("\n※ 計測上限（{max_scan_items} 件）に達したため、以降の項目は未計上です。")
     } else {
         String::new()
     };
 
-    let msg = if let Some((name, path, is_dir, modified, attr)) = single_meta {
-        let path_str = path.to_string_lossy();
-        if is_dir {
+    if let Some(meta) = single_meta {
+        let path_str = meta.path.to_string_lossy();
+        if meta.is_dir {
             format!(
                 "種類: フォルダ\n\
-                名前: {name}\n\
+                名前: {}\n\
                 パス: {path_str}\n\
                 合計サイズ: {total_size_str} ({} バイト)\n\
                 内訳: ファイル {} 件, サブフォルダ {} 件\n\
-                更新日時: {modified}\n\
-                属性: {attr}{truncated_note}",
-                stats.total_bytes, stats.nested_files, stats.nested_dirs
+                更新日時: {}\n\
+                属性: {}{truncated_note}",
+                meta.name,
+                stats.total_bytes,
+                stats.nested_files,
+                stats.nested_dirs,
+                meta.modified,
+                meta.attr
             )
         } else {
             format!(
                 "種類: ファイル\n\
-                名前: {name}\n\
+                名前: {}\n\
                 パス: {path_str}\n\
                 サイズ: {total_size_str} ({} バイト)\n\
-                更新日時: {modified}\n\
-                属性: {attr}",
-                stats.total_bytes
+                更新日時: {}\n\
+                属性: {}",
+                meta.name, stats.total_bytes, meta.modified, meta.attr
             )
         }
     } else if stats.selected_dirs > 0 {
@@ -440,8 +429,61 @@ pub(crate) fn action_show_selection_info() {
             合計サイズ: {total_size_str} ({} バイト)",
             stats.selected_files, stats.total_bytes
         )
+    }
+}
+
+pub(crate) fn action_show_selection_info() {
+    const MAX_SCAN_ITEMS: usize = 50_000;
+
+    let info = with_state(|state| {
+        let pane = state.active_pane();
+        let selected = pane.get_actionable_selected_entries();
+        if selected.is_empty() {
+            return None;
+        }
+        let archive_loc = pane.archive_location();
+        let items: Vec<(PathBuf, bool, u64)> = selected
+            .iter()
+            .map(|e| (e.path.clone(), e.is_dir, e.size))
+            .collect();
+        let arc_items: Vec<(String, bool, u64)> = selected
+            .iter()
+            .map(|e| (e.name.clone(), e.is_dir, e.size))
+            .collect();
+        let single_meta = if selected.len() == 1 {
+            let e = selected[0];
+            Some(SingleEntryMeta {
+                name: e.name.clone(),
+                path: e.path.clone(),
+                is_dir: e.is_dir,
+                modified: e.modified_str.clone(),
+                attr: e.attr_str.clone(),
+            })
+        } else {
+            None
+        };
+        Some((archive_loc, items, arc_items, single_meta))
+    })
+    .flatten();
+
+    let Some((archive_loc, items, arc_items, single_meta)) = info else {
+        show_info_dialog("選択項目の詳細・合計サイズ", "項目が選択されていません。");
+        return;
     };
 
+    let stats = if let Some(loc) = archive_loc {
+        match fs::calculate_archive_selection_stats(&loc, &arc_items, MAX_SCAN_ITEMS) {
+            Ok(s) => s,
+            Err(e) => {
+                show_error_dialog("選択項目の詳細取得エラー", &e);
+                return;
+            }
+        }
+    } else {
+        fs::calculate_selection_stats(&items, MAX_SCAN_ITEMS)
+    };
+
+    let msg = format_selection_info_message(&stats, single_meta.as_ref(), MAX_SCAN_ITEMS);
     show_info_dialog("選択項目の詳細・合計サイズ", &msg);
 }
 
@@ -497,5 +539,94 @@ pub(crate) fn action_run_as_admin() {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SingleEntryMeta, build_delete_confirm_message, format_selection_info_message};
+    use crate::fs::SelectionStats;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_build_delete_confirm_message() {
+        let single_file = vec![(PathBuf::from("C:\\a.txt"), "a.txt".to_string(), false)];
+        let single_dir = vec![(PathBuf::from("C:\\dir"), "dir".to_string(), true)];
+        let multi = vec![
+            (PathBuf::from("C:\\a.txt"), "a.txt".to_string(), false),
+            (PathBuf::from("C:\\dir"), "dir".to_string(), true),
+        ];
+
+        assert!(
+            build_delete_confirm_message(&single_file, false, false)
+                .contains("ファイル「a.txt」をごみ箱へ移動しますか？")
+        );
+        let perm = build_delete_confirm_message(&single_dir, false, true);
+        assert!(perm.contains("フォルダ「dir」を完全に削除しますか？"));
+        assert!(perm.contains("元に戻せません"));
+
+        let arc = build_delete_confirm_message(&single_file, true, false);
+        assert!(arc.contains("ファイル「a.txt」を書庫から削除しますか？"));
+        assert!(arc.contains("元に戻せません"));
+
+        assert!(
+            build_delete_confirm_message(&multi, true, true)
+                .contains("選択した 2 件の項目を書庫から削除しますか？")
+        );
+        assert!(
+            build_delete_confirm_message(&multi, false, true)
+                .contains("選択した 2 件の項目を完全に削除しますか？")
+        );
+        assert!(
+            build_delete_confirm_message(&multi, false, false)
+                .contains("選択した 2 件の項目をごみ箱へ移動しますか？")
+        );
+    }
+
+    #[test]
+    fn test_format_selection_info_message() {
+        let file_meta = SingleEntryMeta {
+            name: "note.txt".to_string(),
+            path: PathBuf::from("C:\\Work\\note.txt"),
+            is_dir: false,
+            modified: "2026-12-02 10:00".to_string(),
+            attr: "----A".to_string(),
+        };
+        let file_stats = SelectionStats {
+            selected_files: 1,
+            direct_bytes: 2048,
+            total_bytes: 2048,
+            ..SelectionStats::default()
+        };
+        let msg_file = format_selection_info_message(&file_stats, Some(&file_meta), 50_000);
+        assert!(msg_file.contains("種類: ファイル"));
+        assert!(msg_file.contains("2048 バイト"));
+
+        let dir_meta = SingleEntryMeta {
+            name: "docs".to_string(),
+            path: PathBuf::from("C:\\Work\\docs"),
+            is_dir: true,
+            modified: "2026-12-02 10:00".to_string(),
+            attr: "D----".to_string(),
+        };
+        let dir_stats = SelectionStats {
+            selected_dirs: 1,
+            nested_files: 10,
+            nested_dirs: 2,
+            total_bytes: 4096,
+            truncated: true,
+            ..SelectionStats::default()
+        };
+        let msg_dir = format_selection_info_message(&dir_stats, Some(&dir_meta), 50_000);
+        assert!(msg_dir.contains("種類: フォルダ"));
+        assert!(msg_dir.contains("計測上限（50000 件）"));
+
+        let multi_stats = SelectionStats {
+            selected_files: 3,
+            total_bytes: 1024,
+            ..SelectionStats::default()
+        };
+        let msg_multi = format_selection_info_message(&multi_stats, None, 50_000);
+        assert!(msg_multi.contains("選択項目数: 3 件（すべてファイル）"));
     }
 }
