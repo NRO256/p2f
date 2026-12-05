@@ -1,3 +1,4 @@
+mod about;
 mod filter;
 mod input;
 mod overwrite;
@@ -11,6 +12,7 @@ use super::controls::create_default_font;
 use super::ffi::*;
 use super::helpers::{get_window_dpi, to_pcwstr};
 
+pub(crate) use about::show_about_dialog;
 pub(crate) use filter::prompt_filter_keyword;
 pub(crate) use input::prompt_input;
 pub(crate) use progress::{ProgressReporter, run_with_progress_dialog};

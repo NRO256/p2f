@@ -50,7 +50,9 @@ pub(crate) const WS_THICKFRAME: DWORD = 0x0004_0000;
 pub(crate) const WS_MAXIMIZEBOX: DWORD = 0x0001_0000;
 pub(crate) const WS_EX_CLIENTEDGE: DWORD = 0x0000_0200;
 
+pub(crate) const ES_MULTILINE: DWORD = 0x0004;
 pub(crate) const ES_AUTOHSCROLL: DWORD = 0x0080;
+pub(crate) const ES_READONLY: DWORD = 0x0800;
 pub(crate) const EM_SETSEL: UINT = 0x00B1;
 pub(crate) const EN_SETFOCUS: usize = 0x0100;
 pub(crate) const EN_CHANGE: usize = 0x0300;
@@ -122,6 +124,7 @@ pub(crate) const CLEARTYPE_QUALITY: u8 = 5;
 pub(crate) const ICC_LISTVIEW_CLASSES: DWORD = 0x0000_0001;
 pub(crate) const ICC_BAR_CLASSES: DWORD = 0x0000_0004;
 pub(crate) const ICC_PROGRESS_CLASS: DWORD = 0x0000_0020;
+pub(crate) const ICC_LINK_CLASS: DWORD = 0x0000_8000;
 
 // ListView Messages
 pub(crate) const LVM_FIRST: UINT = 0x1000;
@@ -161,6 +164,7 @@ pub(crate) const LVNI_FOCUSED: i32 = 0x0001;
 
 // Notifications
 pub(crate) const NM_FIRST: UINT = 0;
+pub(crate) const NM_CLICK: UINT = NM_FIRST.wrapping_sub(2);
 pub(crate) const NM_DBLCLK: UINT = NM_FIRST.wrapping_sub(3);
 pub(crate) const NM_RETURN: UINT = NM_FIRST.wrapping_sub(4);
 pub(crate) const NM_SETFOCUS: UINT = NM_FIRST.wrapping_sub(7);

@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use super::super::dialogs::show_about_dialog;
 use super::super::ffi::*;
 use super::super::helpers::{
     ask_confirm_default_no_dialog, play_completion_sound, show_error_dialog, show_info_dialog,
@@ -142,20 +143,9 @@ pub(crate) fn action_show_shortcuts() {
     show_info_dialog("キーボードショートカット一覧", msg);
 }
 
-fn build_about_message() -> String {
-    let version = env!("CARGO_PKG_VERSION");
-    let authors = env!("CARGO_PKG_AUTHORS");
-    format!(
-        "P2F - 2-Pane Filer (v{version})\n\
-        作成者: {authors}\n\n\
-        レジストリを使用しない軽量・ポータブルなツインペイン・ファイルマネージャーです。\n\
-        スクリーンリーダーおよびキーボード操作に最適化されています。"
-    )
-}
-
 pub(crate) fn action_show_about() {
-    let msg = build_about_message();
-    show_info_dialog("P2F について", &msg);
+    let hwnd_main = with_state(|state| state.hwnd_main).unwrap_or(0);
+    show_about_dialog(hwnd_main);
 }
 
 struct HandleGuard(HANDLE);
@@ -316,16 +306,4 @@ pub(crate) fn action_power_shutdown() {
         "コンピューターをシャットダウンしますか？\n保存されていない作業内容は失われる可能性があります。",
         EWX_SHUTDOWN | EWX_POWEROFF,
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::build_about_message;
-
-    #[test]
-    fn test_about_message_includes_version_and_author() {
-        let msg = build_about_message();
-        assert!(msg.contains(env!("CARGO_PKG_VERSION")));
-        assert!(msg.contains("作成者: NRO / Antigravity"));
-    }
 }
