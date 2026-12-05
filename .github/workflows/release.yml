@@ -34,10 +34,10 @@ jobs:
           Copy-Item target/release/p2f.exe p2f/
           Copy-Item README.md p2f/
           Copy-Item LICENSE p2f/
-          Compress-Archive -Path p2f -DestinationPath "p2f-${{ github.ref_name }}-win.zip"
+          Compress-Archive -Path p2f -DestinationPath "p2f-${{ github.ref_name }}-win-x64.zip"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: p2f-${{ github.ref_name }}-win.zip
+          files: p2f-${{ github.ref_name }}-win-x64.zip
           generate_release_notes: true
