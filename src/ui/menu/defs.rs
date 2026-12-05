@@ -46,6 +46,8 @@ pub(super) const IDM_VIEW_FORWARD: usize = 2221;
 
 pub(super) const IDM_HELP_SHORTCUTS: usize = 2301;
 pub(super) const IDM_HELP_ABOUT: usize = 2302;
+pub(super) const IDM_HELP_PORTAL: usize = 2303;
+pub(super) const IDM_HELP_RELEASES: usize = 2304;
 
 pub(super) const IDM_DRIVE_BASE: usize = 2400;
 pub(super) const IDM_DRIVE_MAX: usize = IDM_DRIVE_BASE + 25;
@@ -270,6 +272,16 @@ pub(super) const HELP_MENU_ITEMS: &[MenuItemDef] = &[
         id: IDM_HELP_SHORTCUTS,
         label: "キーボードショートカット一覧(&K)",
     },
+    MenuItemDef { id: 0, label: "" },
+    MenuItemDef {
+        id: IDM_HELP_PORTAL,
+        label: "公開ポータルサイトを開く (GitHub Pages)(&P)",
+    },
+    MenuItemDef {
+        id: IDM_HELP_RELEASES,
+        label: "ダウンロード・リリースページを開く (GitHub)(&R)",
+    },
+    MenuItemDef { id: 0, label: "" },
     MenuItemDef {
         id: IDM_HELP_ABOUT,
         label: "バージョン情報(&A)",

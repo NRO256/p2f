@@ -41,7 +41,7 @@ pub fn run_app() -> Result<(), String> {
     unsafe {
         let icce = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as DWORD,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS | ICC_LINK_CLASS,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS,
         };
         if InitCommonControlsEx(&raw const icce) == 0 {
             return Err("InitCommonControlsEx に失敗しました".to_string());

@@ -67,6 +67,8 @@ pub(crate) fn handle_menu_command(hwnd_main: HWND, cmd_id: usize) {
             });
         }
         IDM_HELP_SHORTCUTS => actions::action_show_shortcuts(),
+        IDM_HELP_PORTAL => actions::action_open_portal(),
+        IDM_HELP_RELEASES => actions::action_open_releases(),
         IDM_HELP_ABOUT => actions::action_show_about(),
         IDM_TOOL_POWERSHELL => actions::action_open_powershell(),
         IDM_TOOL_CMD => actions::action_open_cmd(),

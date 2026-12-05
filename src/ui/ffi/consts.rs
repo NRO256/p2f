@@ -124,7 +124,6 @@ pub(crate) const CLEARTYPE_QUALITY: u8 = 5;
 pub(crate) const ICC_LISTVIEW_CLASSES: DWORD = 0x0000_0001;
 pub(crate) const ICC_BAR_CLASSES: DWORD = 0x0000_0004;
 pub(crate) const ICC_PROGRESS_CLASS: DWORD = 0x0000_0020;
-pub(crate) const ICC_LINK_CLASS: DWORD = 0x0000_8000;
 
 // ListView Messages
 pub(crate) const LVM_FIRST: UINT = 0x1000;
@@ -164,7 +163,6 @@ pub(crate) const LVNI_FOCUSED: i32 = 0x0001;
 
 // Notifications
 pub(crate) const NM_FIRST: UINT = 0;
-pub(crate) const NM_CLICK: UINT = NM_FIRST.wrapping_sub(2);
 pub(crate) const NM_DBLCLK: UINT = NM_FIRST.wrapping_sub(3);
 pub(crate) const NM_RETURN: UINT = NM_FIRST.wrapping_sub(4);
 pub(crate) const NM_SETFOCUS: UINT = NM_FIRST.wrapping_sub(7);

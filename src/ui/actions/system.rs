@@ -143,6 +143,42 @@ pub(crate) fn action_show_shortcuts() {
     show_info_dialog("キーボードショートカット一覧", msg);
 }
 
+const PORTAL_URL: &str = "https://nro256.github.io/portal/";
+const RELEASES_URL: &str = "https://github.com/NRO256/p2f/releases";
+
+fn open_external_url(url: &str, err_title: &str) {
+    let hwnd_main = with_state(|state| state.hwnd_main).unwrap_or(0);
+    let op_w = to_pcwstr("open");
+    let url_w = to_pcwstr(url);
+    let ret = unsafe {
+        ShellExecuteW(
+            hwnd_main,
+            op_w.as_ptr(),
+            url_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if ret <= 32 {
+        show_error_dialog(
+            err_title,
+            &format!("ブラウザで URL を開けませんでした (コード: {ret})。\n{url}"),
+        );
+    }
+}
+
+pub(crate) fn action_open_portal() {
+    open_external_url(PORTAL_URL, "公開ポータルサイトを開けませんでした");
+}
+
+pub(crate) fn action_open_releases() {
+    open_external_url(
+        RELEASES_URL,
+        "ダウンロード・リリースページを開けませんでした",
+    );
+}
+
 pub(crate) fn action_show_about() {
     let hwnd_main = with_state(|state| state.hwnd_main).unwrap_or(0);
     show_about_dialog(hwnd_main);
@@ -306,4 +342,15 @@ pub(crate) fn action_power_shutdown() {
         "コンピューターをシャットダウンしますか？\n保存されていない作業内容は失われる可能性があります。",
         EWX_SHUTDOWN | EWX_POWEROFF,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PORTAL_URL, RELEASES_URL};
+
+    #[test]
+    fn test_help_external_urls() {
+        assert_eq!(PORTAL_URL, "https://nro256.github.io/portal/");
+        assert_eq!(RELEASES_URL, "https://github.com/NRO256/p2f/releases");
+    }
 }

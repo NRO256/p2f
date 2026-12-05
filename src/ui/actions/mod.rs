@@ -31,9 +31,9 @@ pub(crate) use navigation::{
     action_toggle_mark_item, action_toggle_show_hidden,
 };
 pub(crate) use system::{
-    action_open_cmd, action_open_powershell, action_power_lock, action_power_restart,
-    action_power_shutdown, action_power_sign_out, action_power_suspend, action_show_about,
-    action_show_shortcuts, action_toggle_completion_sound,
+    action_open_cmd, action_open_portal, action_open_powershell, action_open_releases,
+    action_power_lock, action_power_restart, action_power_shutdown, action_power_sign_out,
+    action_power_suspend, action_show_about, action_show_shortcuts, action_toggle_completion_sound,
 };
 pub(crate) use transfer::{action_toggle_confirm_transfer, action_transfer_to_opposite};
 
