@@ -73,7 +73,7 @@ pub(crate) fn action_sync_opposite_pane() {
     });
 
     match result {
-        Some(Ok(())) => beep(),
+        Some(Ok(())) => play_completion_sound(),
         Some(Err(e)) => show_error_dialog("ペイン同期エラー", &e),
         None => {}
     }
@@ -98,7 +98,7 @@ pub(crate) fn action_swap_panes() {
     });
 
     match result {
-        Some(Ok(())) => beep(),
+        Some(Ok(())) => play_completion_sound(),
         Some(Err(e)) => show_error_dialog("ペイン入れ替えエラー", &e),
         None => {}
     }
@@ -157,7 +157,7 @@ pub(crate) fn action_filter_folder() {
                     ));
                 });
             }
-            beep();
+            play_completion_sound();
         }
         None => {
             with_state_mut(|state| {
@@ -182,7 +182,7 @@ pub(crate) fn action_clear_filter_if_active() -> bool {
     .unwrap_or(false);
 
     if cleared {
-        beep();
+        play_completion_sound();
     }
     cleared
 }
@@ -300,7 +300,7 @@ pub(crate) fn action_add_bookmark() {
     if let Some(msg) = err {
         show_error_dialog("ブックマーク登録エラー", &msg);
     } else {
-        beep();
+        play_completion_sound();
     }
 }
 

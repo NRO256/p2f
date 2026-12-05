@@ -73,6 +73,7 @@ pub(crate) fn handle_menu_command(hwnd_main: HWND, cmd_id: usize) {
         IDM_TOOL_ZIP_COMPRESS => actions::action_zip_compress(),
         IDM_TOOL_ZIP_EXTRACT => actions::action_zip_extract(),
         IDM_TOOL_CONFIRM_TRANSFER => actions::action_toggle_confirm_transfer(),
+        IDM_TOOL_COMPLETION_SOUND => actions::action_toggle_completion_sound(),
         IDM_POWER_SLEEP => actions::action_power_suspend(false),
         IDM_POWER_HIBERNATE => actions::action_power_suspend(true),
         IDM_POWER_LOCK => actions::action_power_lock(),

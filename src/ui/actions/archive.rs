@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use super::super::dialogs::{prompt_input, run_with_progress_dialog};
 use super::super::ffi::HWND;
 use super::super::helpers::{
-    ask_confirm_default_no_dialog, beep, show_error_dialog, show_info_dialog,
+    ask_confirm_default_no_dialog, play_completion_sound, show_error_dialog, show_info_dialog,
 };
 use super::super::state::{with_state, with_state_mut};
 use super::{refresh_both_if_same, selected_single_entry};
@@ -164,7 +164,7 @@ where
             with_state_mut(|state| {
                 state.set_status_notice(spec.success_notice);
             });
-            beep();
+            play_completion_sound();
         }
         Some(Ok(fs::ArchiveOutcome::Cancelled)) => {
             refresh_both_if_same(None);

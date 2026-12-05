@@ -171,6 +171,7 @@ fn on_destroy(hwnd: HWND) {
         state.sync_render_snapshot();
     });
     crate::fs::cleanup_p2f_temp_dirs_in(&std::env::temp_dir(), std::process::id());
+    stop_completion_sound();
     unsafe {
         PostQuitMessage(0);
     }

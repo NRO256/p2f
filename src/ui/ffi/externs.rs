@@ -63,7 +63,6 @@ unsafe extern "system" {
         lpCaption: *const u16,
         uType: UINT,
     ) -> i32;
-    pub(crate) fn MessageBeep(uType: UINT) -> BOOL;
     pub(crate) fn GetKeyState(nVirtKey: i32) -> i16;
     pub(crate) fn GetDpiForWindow(hwnd: HWND) -> UINT;
     pub(crate) fn AdjustWindowRectExForDpi(
@@ -218,4 +217,9 @@ unsafe extern "system" {
         ppv: *mut *mut std::ffi::c_void,
     ) -> i32;
     pub(crate) fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+}
+
+#[link(name = "winmm")]
+unsafe extern "system" {
+    pub(crate) fn PlaySoundW(pszSound: *const u16, hmod: HINSTANCE, fdwSound: DWORD) -> BOOL;
 }

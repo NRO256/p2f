@@ -62,6 +62,7 @@ pub(super) const IDM_TOOL_CMD: usize = 2902;
 pub(super) const IDM_TOOL_ZIP_COMPRESS: usize = 2903;
 pub(super) const IDM_TOOL_ZIP_EXTRACT: usize = 2904;
 pub(super) const IDM_TOOL_CONFIRM_TRANSFER: usize = 2905;
+pub(super) const IDM_TOOL_COMPLETION_SOUND: usize = 2906;
 
 pub(super) const IDM_POWER_SLEEP: usize = 2501;
 pub(super) const IDM_POWER_HIBERNATE: usize = 2502;
@@ -297,6 +298,10 @@ pub(super) const TOOL_MENU_ITEMS: &[MenuItemDef] = &[
     MenuItemDef {
         id: IDM_TOOL_CONFIRM_TRANSFER,
         label: "反対ペインへのコピー・移動前に確認(&F)",
+    },
+    MenuItemDef {
+        id: IDM_TOOL_COMPLETION_SOUND,
+        label: "操作完了時に控えめな効果音を鳴らす(&S)",
     },
 ];
 

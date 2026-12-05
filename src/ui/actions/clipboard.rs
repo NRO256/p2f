@@ -138,7 +138,7 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
                     ));
                 });
                 cleanup_prev_clip_stage(&prev_paths, Some(&stage_dir));
-                beep();
+                play_completion_sound();
             }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&stage_dir);
@@ -160,7 +160,7 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
                 state.set_status_notice(format!("{count} 件をクリップボードへ{op}しました"));
             });
             cleanup_prev_clip_stage(&prev_paths, None);
-            beep();
+            play_completion_sound();
         }
         Err(e) => show_error_dialog("クリップボードエラー", &e),
     }
@@ -415,7 +415,7 @@ pub(crate) fn action_copy_full_paths() {
             with_state_mut(|state| {
                 state.set_status_notice(notice);
             });
-            beep();
+            play_completion_sound();
         }
         Err(e) => {
             show_error_dialog("フルパスコピーエラー", &e);

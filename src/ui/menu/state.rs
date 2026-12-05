@@ -52,6 +52,7 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
             active.sort_key,
             active.sort_asc,
             state.confirm_transfer,
+            state.completion_sound,
         )
     });
 
@@ -71,6 +72,7 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
         sort_key,
         sort_asc,
         confirm_transfer,
+        completion_sound,
     )) = summary
     else {
         return;
@@ -124,4 +126,5 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
     set_checked(IDM_VIEW_SORT_ASC, sort_asc);
     set_checked(IDM_VIEW_SORT_DESC, !sort_asc);
     set_checked(IDM_TOOL_CONFIRM_TRANSFER, confirm_transfer);
+    set_checked(IDM_TOOL_COMPLETION_SOUND, completion_sound);
 }

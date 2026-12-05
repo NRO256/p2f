@@ -257,3 +257,8 @@ pub(crate) const TPM_RIGHTBUTTON: UINT = 0x0002;
 pub(crate) const TPM_RETURNCMD: UINT = 0x0100;
 
 pub(crate) const SEE_MASK_INVOKEIDLIST: DWORD = 0x0000_000C;
+
+// PlaySoundW Flags
+pub(crate) const SND_ASYNC: DWORD = 0x0001;
+pub(crate) const SND_NODEFAULT: DWORD = 0x0002;
+pub(crate) const SND_MEMORY: DWORD = 0x0004;

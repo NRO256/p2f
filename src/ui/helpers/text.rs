@@ -151,9 +151,3 @@ pub(crate) fn get_window_dpi(hwnd: HWND) -> u32 {
     }
     96
 }
-
-pub(crate) fn beep() {
-    unsafe {
-        MessageBeep(0);
-    }
-}

@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use super::super::dialogs::run_with_progress_dialog;
 use super::super::ffi::HWND;
-use super::super::helpers::{ask_confirm_default_no_dialog, beep, show_error_dialog};
+use super::super::helpers::{
+    ask_confirm_default_no_dialog, play_completion_sound, show_error_dialog,
+};
 use super::super::state::{with_state, with_state_mut};
 use super::ProgressTotals;
 use super::archive_transfer::{
@@ -51,7 +53,7 @@ pub(super) fn finalize_transfer_report(
             ));
         });
     } else if report.total_completed > 0 {
-        beep();
+        play_completion_sound();
         with_state_mut(|state| {
             state.set_status_notice(format!(
                 "{}{}{}",

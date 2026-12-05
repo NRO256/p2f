@@ -28,6 +28,7 @@ pub struct AppConfig {
     pub right_sort_key: SortKey,
     pub right_sort_asc: bool,
     pub confirm_transfer: bool,
+    pub completion_sound: bool,
     pub window_width: i32,
     pub window_height: i32,
     pub window_maximized: bool,
@@ -46,6 +47,7 @@ impl Default for AppConfig {
             right_sort_key: SortKey::Name,
             right_sort_asc: true,
             confirm_transfer: true,
+            completion_sound: false,
             window_width: DEFAULT_WINDOW_WIDTH,
             window_height: DEFAULT_WINDOW_HEIGHT,
             window_maximized: false,
@@ -204,6 +206,7 @@ fn apply_config_entry(
         "right_path" => apply_pane_path(&mut config.right_path, val, verify_panes_exist),
         "show_hidden" => config.show_hidden = parse_bool(val, config.show_hidden),
         "confirm_transfer" => config.confirm_transfer = parse_bool(val, config.confirm_transfer),
+        "completion_sound" => config.completion_sound = parse_bool(val, config.completion_sound),
         "window_width" => {
             if let Some(w) = parse_window_dim(val, MIN_WINDOW_WIDTH) {
                 config.window_width = w;
@@ -280,6 +283,7 @@ impl AppConfig {
         );
         let _ = writeln!(out, "right_sort_asc={}", self.right_sort_asc);
         let _ = writeln!(out, "confirm_transfer={}", self.confirm_transfer);
+        let _ = writeln!(out, "completion_sound={}", self.completion_sound);
         let _ = writeln!(out, "window_width={}", self.window_width);
         let _ = writeln!(out, "window_height={}", self.window_height);
         let _ = writeln!(out, "window_maximized={}", self.window_maximized);
@@ -346,6 +350,7 @@ mod tests {
         assert_eq!(cfg.right_sort_key, SortKey::Name);
         assert!(cfg.right_sort_asc);
         assert!(cfg.confirm_transfer);
+        assert!(!cfg.completion_sound);
         assert_eq!(cfg.window_width, DEFAULT_WINDOW_WIDTH);
         assert_eq!(cfg.window_height, DEFAULT_WINDOW_HEIGHT);
         assert!(!cfg.window_maximized);
@@ -364,6 +369,7 @@ mod tests {
             right_sort_key: SortKey::Size,
             right_sort_asc: true,
             confirm_transfer: false,
+            completion_sound: true,
             window_width: 1280,
             window_height: 800,
             window_maximized: true,
@@ -387,6 +393,7 @@ mod tests {
         assert_eq!(parsed.right_sort_key, SortKey::Size);
         assert!(parsed.right_sort_asc);
         assert!(!parsed.confirm_transfer);
+        assert!(parsed.completion_sound);
         assert_eq!(parsed.window_width, 1280);
         assert_eq!(parsed.window_height, 800);
         assert!(parsed.window_maximized);
@@ -439,6 +446,7 @@ window_maximized=yes
         cfg.right_sort_key = SortKey::Extension;
         cfg.right_sort_asc = true;
         cfg.confirm_transfer = false;
+        cfg.completion_sound = true;
         cfg.window_maximized = true;
         let _ = upsert_bookmark(
             &mut cfg.bookmarks,
@@ -455,6 +463,7 @@ window_maximized=yes
         assert_eq!(parsed.right_sort_key, SortKey::Extension);
         assert!(parsed.right_sort_asc);
         assert!(!parsed.confirm_transfer);
+        assert!(parsed.completion_sound);
         assert!(parsed.window_maximized);
         assert_eq!(parsed.bookmarks.len(), 1);
         assert_eq!(parsed.bookmarks[0].name, "作業");

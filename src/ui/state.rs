@@ -104,6 +104,7 @@ pub(crate) struct AppState {
     pub bookmarks: Vec<Bookmark>,
     pub show_hidden: bool,
     pub confirm_transfer: bool,
+    pub completion_sound: bool,
     pub window_width: i32,
     pub window_height: i32,
     pub window_maximized: bool,
@@ -138,6 +139,7 @@ impl AppState {
             bookmarks: config.bookmarks.clone(),
             show_hidden: config.show_hidden,
             confirm_transfer: config.confirm_transfer,
+            completion_sound: config.completion_sound,
             window_width: config.window_width,
             window_height: config.window_height,
             window_maximized: config.window_maximized,
@@ -157,6 +159,7 @@ impl AppState {
             right_sort_key: self.right_pane.sort_key,
             right_sort_asc: self.right_pane.sort_asc,
             confirm_transfer: self.confirm_transfer,
+            completion_sound: self.completion_sound,
             window_width: self.window_width,
             window_height: self.window_height,
             window_maximized: self.window_maximized,
@@ -470,6 +473,7 @@ mod tests {
             right_sort_key: crate::fs::SortKey::Modified,
             right_sort_asc: false,
             confirm_transfer: false,
+            completion_sound: true,
             ..AppConfig::default()
         };
 
@@ -479,6 +483,7 @@ mod tests {
         assert_eq!(state.right_pane.sort_key, crate::fs::SortKey::Modified);
         assert!(!state.right_pane.sort_asc);
         assert!(!state.confirm_transfer);
+        assert!(state.completion_sound);
 
         state.show_hidden = false;
         state.apply_show_hidden_to_panes(false);
@@ -492,5 +497,6 @@ mod tests {
         assert_eq!(out.right_sort_key, crate::fs::SortKey::Modified);
         assert!(!out.right_sort_asc);
         assert!(!out.confirm_transfer);
+        assert!(out.completion_sound);
     }
 }

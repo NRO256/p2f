@@ -1,5 +1,6 @@
 mod clipboard;
 mod shortcut;
+mod sound;
 mod text;
 mod theme;
 
@@ -8,9 +9,10 @@ pub(crate) use clipboard::{
     has_clipboard_files, query_hdrop_paths, read_files_from_clipboard,
 };
 pub use shortcut::resolve_shortcut_target;
+pub(crate) use sound::{play_completion_sound, stop_completion_sound};
 pub use text::show_error_dialog;
 pub(crate) use text::{
-    ask_confirm_default_no_dialog, beep, encode_utf16_into, focus_and_select_all, from_wide_ptr,
+    ask_confirm_default_no_dialog, encode_utf16_into, focus_and_select_all, from_wide_ptr,
     get_window_dpi, get_window_text, set_window_text, show_info_dialog, to_pcwstr,
 };
 pub(crate) use theme::{PaneThemeColors, current_pane_theme_colors, is_high_contrast};

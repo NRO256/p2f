@@ -53,7 +53,10 @@ pub(crate) fn action_rename() {
         match res {
             Ok(()) => {
                 refresh_both_if_same(Some(&new_name));
-                beep();
+                with_state_mut(|state| {
+                    state.set_status_notice(format!("名前を「{new_name}」に変更しました"));
+                });
+                play_completion_sound();
             }
             Err(e) => {
                 show_error_dialog("名前の変更に失敗しました", &e);
@@ -97,7 +100,15 @@ fn create_new_entry(
     match res {
         Ok(_) => {
             refresh_both_if_same(Some(&name));
-            beep();
+            let kind = if is_folder {
+                "フォルダ"
+            } else {
+                "ファイル"
+            };
+            with_state_mut(|state| {
+                state.set_status_notice(format!("{kind}「{name}」を作成しました"));
+            });
+            play_completion_sound();
         }
         Err(e) => {
             show_error_dialog(err_title, &e);
@@ -322,7 +333,7 @@ fn execute_local_delete(hwnd_main: HWND, targets: Vec<(PathBuf, String, bool)>, 
             ));
         });
     } else if report.completed > 0 {
-        beep();
+        play_completion_sound();
         with_state_mut(|state| {
             state.set_status_notice(format!("{} 件を削除しました", report.completed));
         });

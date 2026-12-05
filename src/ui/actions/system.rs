@@ -2,7 +2,8 @@ use std::path::Path;
 
 use super::super::ffi::*;
 use super::super::helpers::{
-    ask_confirm_default_no_dialog, show_error_dialog, show_info_dialog, to_pcwstr,
+    ask_confirm_default_no_dialog, play_completion_sound, show_error_dialog, show_info_dialog,
+    to_pcwstr,
 };
 use super::super::state::{with_state, with_state_mut};
 use crate::fs;
@@ -80,6 +81,25 @@ pub(crate) fn action_open_cmd() {
     launch_shell_in_current_dir(&cmd_path, "コマンドプロンプト");
 }
 
+pub(crate) fn action_toggle_completion_sound() {
+    let enabled = with_state_mut(|state| {
+        state.completion_sound = !state.completion_sound;
+        state.to_config().save();
+        let msg = if state.completion_sound {
+            "操作完了時の効果音を有効にしました（控えめな音色）"
+        } else {
+            "操作完了時の効果音を消音にしました"
+        };
+        state.set_status_notice(msg);
+        state.completion_sound
+    })
+    .unwrap_or(false);
+
+    if enabled {
+        play_completion_sound();
+    }
+}
+
 pub(crate) fn action_show_shortcuts() {
     let msg = "\
 【移動・フォーカス】
@@ -114,7 +134,7 @@ pub(crate) fn action_show_shortcuts() {
 【表示・外部連携・その他】
   Ctrl+H : 隠しファイルの表示切り替え
   Ctrl+T : 現在のフォルダで PowerShell を開く
-  Alt+T : ツールメニューを開く（コマンドプロンプト / 書庫圧縮・展開 / 転送確認切替）
+  Alt+T : ツールメニューを開く（コマンドプロンプト / 書庫圧縮・展開 / 転送確認・効果音切替）
   列見出しクリック : 名前 / サイズ / 更新日時 / 拡張子で左右独立並び替え
   Ctrl+R : 最新の情報に更新
   Shift+F10 / アプリケーションキー : 右クリックメニュー表示
