@@ -3,6 +3,8 @@ use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use super::entry::FileEntry;
 
@@ -595,31 +597,120 @@ fn collect_wnet_servers_for_scope(scope: u32, out: &mut Vec<String>) {
     }
 }
 
-fn collect_shell_network_computers(out: &mut Vec<String>) {
+const SHELL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const SHELL_CANCEL_CHECK_STEP: Duration = Duration::from_millis(50);
+const SHELL_EMPTY_TIMEOUT: Duration = Duration::from_millis(4_000);
+const SHELL_SETTLE_AFTER_DISCOVERY: Duration = Duration::from_millis(750);
+const SHELL_MAX_TOTAL_DURATION: Duration = Duration::from_millis(5_000);
+
+#[derive(Debug, Clone, Copy)]
+struct ShellDiscoveryTiming {
+    poll_interval: Duration,
+    cancel_check_step: Duration,
+    empty_timeout: Duration,
+    settle_after_discovery: Duration,
+    max_total_duration: Duration,
+}
+
+impl Default for ShellDiscoveryTiming {
+    fn default() -> Self {
+        Self {
+            poll_interval: SHELL_POLL_INTERVAL,
+            cancel_check_step: SHELL_CANCEL_CHECK_STEP,
+            empty_timeout: SHELL_EMPTY_TIMEOUT,
+            settle_after_discovery: SHELL_SETTLE_AFTER_DISCOVERY,
+            max_total_duration: SHELL_MAX_TOTAL_DURATION,
+        }
+    }
+}
+
+fn sleep_cancellable(duration: Duration, step: Duration, cancel: &AtomicBool) -> bool {
+    let start = Instant::now();
+    let step = if step.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        step
+    };
+    while start.elapsed() < duration {
+        if cancel.load(Ordering::Acquire) {
+            return true;
+        }
+        let remaining = duration.saturating_sub(start.elapsed());
+        std::thread::sleep(remaining.min(step));
+    }
+    cancel.load(Ordering::Acquire)
+}
+
+fn poll_shell_network_computers<F>(
+    cancel: &AtomicBool,
+    timing: ShellDiscoveryTiming,
+    mut poll_once: F,
+) -> Vec<String>
+where
+    F: FnMut() -> Vec<String>,
+{
+    let start = Instant::now();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut discovered: Vec<String> = Vec::new();
+    let mut last_new_at: Option<Instant> = None;
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+
+        let mut added_any = false;
+        for server in poll_once() {
+            let trimmed = server
+                .trim()
+                .trim_start_matches('\\')
+                .trim_end_matches('\\');
+            if trimmed.is_empty() || trimmed.contains('\\') || trimmed.contains('/') {
+                continue;
+            }
+            if seen.insert(trimmed.to_ascii_lowercase()) {
+                discovered.push(trimmed.to_string());
+                added_any = true;
+            }
+        }
+        if added_any {
+            last_new_at = Some(Instant::now());
+        }
+
+        let elapsed = start.elapsed();
+        if elapsed >= timing.max_total_duration {
+            break;
+        }
+        match last_new_at {
+            Some(last_new) => {
+                if last_new.elapsed() >= timing.settle_after_discovery {
+                    break;
+                }
+            }
+            None => {
+                if elapsed >= timing.empty_timeout {
+                    break;
+                }
+            }
+        }
+
+        if sleep_cancellable(timing.poll_interval, timing.cancel_check_step, cancel) {
+            break;
+        }
+    }
+
+    discovered
+}
+
+fn enum_shell_network_computers_once(folder: *mut IShellItem) -> Vec<String> {
     const SIGDN_DESKTOPABSOLUTEPARSING: u32 = 0x8002_8000;
     const MAX_SHELL_ITEMS: usize = 512;
 
-    let _com_guard = ComStaGuard::init();
-
-    let mut folder_raw: *mut c_void = null_mut();
-    let hr = unsafe {
-        SHGetKnownFolderItem(
-            &raw const FOLDERID_NETWORK_FOLDER,
-            0,
-            0,
-            &raw const IID_ISHELL_ITEM,
-            &raw mut folder_raw,
-        )
-    };
-    if hr < 0 || folder_raw.is_null() {
-        return;
-    }
-    let folder = ShellItemGuard(folder_raw.cast::<IShellItem>());
-
+    let mut found: Vec<String> = Vec::new();
     let mut enum_raw: *mut c_void = null_mut();
     let hr = unsafe {
-        ((*(*folder.0).lpVtbl).BindToHandler)(
-            folder.0.cast(),
+        ((*(*folder).lpVtbl).BindToHandler)(
+            folder.cast(),
             null_mut(),
             &raw const BHID_ENUM_ITEMS,
             &raw const IID_IENUM_SHELL_ITEMS,
@@ -627,7 +718,7 @@ fn collect_shell_network_computers(out: &mut Vec<String>) {
         )
     };
     if hr < 0 || enum_raw.is_null() {
-        return;
+        return found;
     }
     let enumerator = EnumShellItemsGuard(enum_raw.cast::<IEnumShellItems>());
 
@@ -661,20 +752,54 @@ fn collect_shell_network_computers(out: &mut Vec<String>) {
                 CoTaskMemFree(name_ptr.cast());
             }
             if let Some(server) = network_server_name(Path::new(&parsing_name)) {
-                out.push(server);
+                found.push(server);
             }
         }
     }
+    found
 }
 
-pub fn list_network_computers() -> Result<Vec<FileEntry>, DirectoryLoadError> {
+fn collect_shell_network_computers(cancel: &AtomicBool, out: &mut Vec<String>) {
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
+
+    let _com_guard = ComStaGuard::init();
+
+    let mut folder_raw: *mut c_void = null_mut();
+    let hr = unsafe {
+        SHGetKnownFolderItem(
+            &raw const FOLDERID_NETWORK_FOLDER,
+            0,
+            0,
+            &raw const IID_ISHELL_ITEM,
+            &raw mut folder_raw,
+        )
+    };
+    if hr < 0 || folder_raw.is_null() {
+        return;
+    }
+    let folder = ShellItemGuard(folder_raw.cast::<IShellItem>());
+
+    // Windows の FOLDERID_NetworkFolder は初回アクセス時に非同期探索 (WS-Discovery /
+    // Function Discovery 等) を開始し、1 回目の列挙では空キャッシュを即座に返す。
+    // folder を保持したまま一定間隔でポーリングし、発見後の安定化またはタイムアウトまで待機する。
+    let discovered = poll_shell_network_computers(cancel, ShellDiscoveryTiming::default(), || {
+        enum_shell_network_computers_once(folder.0)
+    });
+    out.extend(discovered);
+}
+
+pub fn list_network_computers_cancellable(
+    cancel: &AtomicBool,
+) -> Result<Vec<FileEntry>, DirectoryLoadError> {
     const RESOURCE_CONNECTED: u32 = 0x0000_0001;
     const RESOURCE_REMEMBERED: u32 = 0x0000_0003;
 
     let mut raw_servers: Vec<String> = Vec::new();
     collect_wnet_servers_for_scope(RESOURCE_CONNECTED, &mut raw_servers);
     collect_wnet_servers_for_scope(RESOURCE_REMEMBERED, &mut raw_servers);
-    collect_shell_network_computers(&mut raw_servers);
+    collect_shell_network_computers(cancel, &mut raw_servers);
 
     let servers = merge_unique_server_names(raw_servers);
     let entries = servers
@@ -973,5 +1098,71 @@ mod tests {
         assert_eq!(std::mem::size_of::<NETRESOURCEW>(), 48);
         assert_eq!(std::mem::size_of::<IShellItemVtbl>(), 64); // 8 slots * 8 bytes
         assert_eq!(std::mem::size_of::<IEnumShellItemsVtbl>(), 56); // 7 slots * 8 bytes
+    }
+
+    #[test]
+    fn test_poll_shell_network_computers_waits_for_delayed_discovery() {
+        let cancel = AtomicBool::new(false);
+        let timing = ShellDiscoveryTiming {
+            poll_interval: Duration::from_millis(5),
+            cancel_check_step: Duration::from_millis(2),
+            empty_timeout: Duration::from_millis(200),
+            settle_after_discovery: Duration::from_millis(20),
+            max_total_duration: Duration::from_millis(300),
+        };
+        let mut calls = 0usize;
+        let result = poll_shell_network_computers(&cancel, timing, || {
+            calls += 1;
+            match calls {
+                1 | 2 => Vec::new(),
+                3 => vec!["PC-R".to_string()],
+                _ => vec!["pc-r".to_string(), "NAS01".to_string()],
+            }
+        });
+        assert!(calls >= 4);
+        assert_eq!(result, vec!["PC-R", "NAS01"]);
+    }
+
+    #[test]
+    fn test_poll_shell_network_computers_respects_cancel() {
+        let cancel = AtomicBool::new(false);
+        let timing = ShellDiscoveryTiming {
+            poll_interval: Duration::from_millis(50),
+            cancel_check_step: Duration::from_millis(5),
+            empty_timeout: Duration::from_secs(5),
+            settle_after_discovery: Duration::from_secs(1),
+            max_total_duration: Duration::from_secs(5),
+        };
+        let mut calls = 0usize;
+        let start = Instant::now();
+        let result = poll_shell_network_computers(&cancel, timing, || {
+            calls += 1;
+            if calls == 2 {
+                cancel.store(true, Ordering::Release);
+            }
+            Vec::new()
+        });
+        assert_eq!(calls, 2);
+        assert!(result.is_empty());
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn test_poll_shell_network_computers_empty_timeout() {
+        let cancel = AtomicBool::new(false);
+        let timing = ShellDiscoveryTiming {
+            poll_interval: Duration::from_millis(5),
+            cancel_check_step: Duration::from_millis(2),
+            empty_timeout: Duration::from_millis(25),
+            settle_after_discovery: Duration::from_millis(15),
+            max_total_duration: Duration::from_millis(200),
+        };
+        let mut calls = 0usize;
+        let result = poll_shell_network_computers(&cancel, timing, || {
+            calls += 1;
+            Vec::new()
+        });
+        assert!(calls >= 2);
+        assert!(result.is_empty());
     }
 }

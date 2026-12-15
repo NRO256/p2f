@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use super::super::dialogs::{prompt_filter_keyword, prompt_input, run_cancellable_wait_dialog};
 use super::super::ffi::*;
@@ -36,8 +37,11 @@ fn network_wait_message(path: &Path) -> (&'static str, String) {
 
 type LoadedDirData = (Vec<FileEntry>, Option<(u64, u64)>);
 
-fn load_entries_and_space_sync(path: &Path) -> Result<LoadedDirData, DirectoryLoadError> {
-    let entries = fs::list_directory_detailed(path)?;
+fn load_entries_and_space_sync(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<LoadedDirData, DirectoryLoadError> {
+    let entries = fs::list_directory_detailed_cancellable(path, cancel)?;
     let disk_space = if fs::is_virtual_network_path(path) {
         None
     } else {
@@ -52,14 +56,15 @@ fn load_network_with_wait(
 ) -> Option<Result<LoadedDirData, DirectoryLoadError>> {
     let (title, msg) = network_wait_message(path);
     let target = path.to_path_buf();
-    run_cancellable_wait_dialog(hwnd_main, title, &msg, move || {
-        load_entries_and_space_sync(&target)
+    run_cancellable_wait_dialog(hwnd_main, title, &msg, move |cancel| {
+        load_entries_and_space_sync(&target, cancel)
     })
 }
 
 pub(crate) fn load_directory_outside_state(hwnd_main: HWND, path: &Path) -> LoadOutcome {
     if !fs::is_network_path(path) {
-        return match load_entries_and_space_sync(path) {
+        let cancel = AtomicBool::new(false);
+        return match load_entries_and_space_sync(path, &cancel) {
             Ok((entries, disk_space)) => LoadOutcome::Loaded {
                 entries,
                 disk_space,

@@ -89,7 +89,7 @@ pub(crate) fn run_cancellable_wait_dialog<T, F>(
 ) -> Option<T>
 where
     T: Send + 'static,
-    F: FnOnce() -> T + Send + 'static,
+    F: FnOnce(&AtomicBool) -> T + Send + 'static,
 {
     let Some((hwnd_dlg, hinst, hfont, dpi, prev_focus)) = create_modal_dialog_window(
         hwnd_parent,
@@ -99,7 +99,8 @@ where
         420,
         112,
     ) else {
-        return Some(worker());
+        let cancel = AtomicBool::new(false);
+        return Some(worker(&cancel));
     };
 
     let h_msg = create_dialog_child(
@@ -152,7 +153,7 @@ where
     let worker_closed = Arc::clone(&closed);
     let worker_done = Arc::clone(&done_flag);
     std::thread::spawn(move || {
-        let result = worker();
+        let result = worker(&worker_closed);
         if !worker_closed.load(Ordering::Acquire) {
             let _ = tx.send(result);
             worker_done.store(true, Ordering::Release);

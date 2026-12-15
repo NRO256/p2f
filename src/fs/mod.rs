@@ -37,7 +37,7 @@ pub use network::{
 pub use ops::{
     SelectionStats, calculate_selection_stats, create_empty_file, create_folder,
     delete_permanently_with_progress, format_size, list_directory, list_directory_detailed,
-    rename_entry, validate_local_entry_name,
+    list_directory_detailed_cancellable, rename_entry, validate_local_entry_name,
 };
 pub(crate) use ops::{
     delete_to_recycle_bin, format_file_brief, format_size_into, validate_entry_name_common,

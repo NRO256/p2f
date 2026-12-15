@@ -13,8 +13,18 @@ pub fn list_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
 }
 
 pub fn list_directory_detailed(dir: &Path) -> Result<Vec<FileEntry>, super::DirectoryLoadError> {
+    let cancel = AtomicBool::new(false);
+    list_directory_detailed_cancellable(dir, &cancel)
+}
+
+pub fn list_directory_detailed_cancellable(
+    dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<Vec<FileEntry>, super::DirectoryLoadError> {
     match super::classify_network_path(dir) {
-        super::NetworkPathKind::NetworkRoot => return super::network::list_network_computers(),
+        super::NetworkPathKind::NetworkRoot => {
+            return super::network::list_network_computers_cancellable(cancel);
+        }
         super::NetworkPathKind::Server(server) => {
             return super::network::list_server_shares(&server);
         }
