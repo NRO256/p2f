@@ -9,20 +9,46 @@ use super::entry::FileEntry;
 use super::time::{format_system_time, format_unix_secs};
 
 pub fn list_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
+    list_directory_detailed(dir).map_err(super::DirectoryLoadError::into_message)
+}
+
+pub fn list_directory_detailed(dir: &Path) -> Result<Vec<FileEntry>, super::DirectoryLoadError> {
+    match super::classify_network_path(dir) {
+        super::NetworkPathKind::NetworkRoot => return super::network::list_network_computers(),
+        super::NetworkPathKind::Server(server) => {
+            return super::network::list_server_shares(&server);
+        }
+        super::NetworkPathKind::SharePath { .. } | super::NetworkPathKind::Local => {}
+    }
+
     if let Some(loc) = archive::parse_archive_location(dir) {
-        return archive::list_archive_directory(&loc);
+        return archive::list_archive_directory(&loc).map_err(super::DirectoryLoadError::Other);
     }
 
     let read_dir = match fs::read_dir(dir) {
         Ok(rd) => rd,
-        Err(e) => return Err(format!("フォルダを開けません: {e}")),
+        Err(e) => {
+            let msg = format!("フォルダを開けません: {e}");
+            if super::is_unc_share_path(dir)
+                && let Some(raw_code) = e.raw_os_error()
+                && raw_code >= 0
+            {
+                let target = dir.to_string_lossy();
+                return Err(super::network::classify_win32_network_error(
+                    &target,
+                    raw_code as u32,
+                    msg,
+                ));
+            }
+            return Err(super::DirectoryLoadError::Other(msg));
+        }
     };
 
     let mut entries: Vec<FileEntry> = Vec::new();
 
     // 親ディレクトリ「..」を先頭に追加（ルートでなければ）
-    if let Some(parent) = dir.parent() {
-        entries.push(FileEntry::new_parent_dir(parent.to_path_buf()));
+    if let Some(parent) = super::logical_parent_path(dir) {
+        entries.push(FileEntry::new_parent_dir(parent));
     }
 
     for entry_res in read_dir {

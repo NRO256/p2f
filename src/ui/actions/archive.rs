@@ -203,6 +203,14 @@ pub(crate) fn action_zip_compress() {
         return;
     };
 
+    if fs::is_virtual_network_path(&current_dir) {
+        show_error_dialog(
+            "書庫圧縮不可",
+            "ネットワーク一覧やサーバー一覧では書庫圧縮できません。",
+        );
+        return;
+    }
+
     let initial_name = default_archive_name(&item_names, &current_dir);
     let Some(input_name) = prompt_input(
         hwnd_main,
@@ -292,7 +300,7 @@ pub(crate) fn action_zip_extract() {
         .and_then(|(hwnd_main, archive_path, archive_name, _)| {
             with_state(|state| {
                 let pane = state.active_pane();
-                if pane.is_in_archive() {
+                if pane.is_in_archive() || pane.is_virtual_network() {
                     return None;
                 }
                 Some((

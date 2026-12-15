@@ -3,6 +3,7 @@ pub mod entry;
 
 mod drive;
 mod filter_sort;
+mod network;
 mod ops;
 mod time;
 mod transfer;
@@ -28,10 +29,15 @@ pub use entry::{FileEntry, SortKey};
 pub use filter_sort::{
     build_visible_entries, natural_cmp, sort_entries, wildcard_match_ignore_case,
 };
+pub use network::{
+    DirectoryLoadError, NETWORK_ROOT_STR, NetworkPathKind, classify_network_path, is_network_path,
+    is_network_root, is_unc_share_path, is_virtual_network_path, logical_entry_name,
+    logical_parent_path, network_server_name, normalize_user_path, prompt_network_credentials,
+};
 pub use ops::{
     SelectionStats, calculate_selection_stats, create_empty_file, create_folder,
-    delete_permanently_with_progress, format_size, list_directory, rename_entry,
-    validate_local_entry_name,
+    delete_permanently_with_progress, format_size, list_directory, list_directory_detailed,
+    rename_entry, validate_local_entry_name,
 };
 pub(crate) use ops::{
     delete_to_recycle_bin, format_file_brief, format_size_into, validate_entry_name_common,

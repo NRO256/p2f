@@ -178,7 +178,6 @@ pub(crate) const CDDS_ITEMPREPAINT: DWORD = CDDS_ITEM | CDDS_PREPAINT;
 pub(crate) const CDRF_DODEFAULT: LRESULT = 0x0000_0000;
 pub(crate) const CDRF_NEWFONT: LRESULT = 0x0000_0002;
 pub(crate) const CDRF_NOTIFYITEMDRAW: LRESULT = 0x0000_0020;
-pub(crate) const CDIS_SELECTED: UINT = 0x0001;
 
 // StatusBar / ProgressBar Messages
 pub(crate) const SB_SETTEXTW: UINT = WM_USER + 11;
@@ -264,3 +263,21 @@ pub(crate) const SEE_MASK_INVOKEIDLIST: DWORD = 0x0000_000C;
 pub(crate) const SND_ASYNC: DWORD = 0x0001;
 pub(crate) const SND_NODEFAULT: DWORD = 0x0002;
 pub(crate) const SND_MEMORY: DWORD = 0x0004;
+
+// Window / MinMax / Subclass
+pub(crate) const WM_GETMINMAXINFO: UINT = 0x0024;
+pub(crate) const WM_CHAR: UINT = 0x0102;
+pub(crate) const GWLP_WNDPROC: i32 = -4;
+
+// ListView / Header
+pub(crate) const LVM_GETCOLUMNWIDTH: UINT = LVM_FIRST + 29;
+pub(crate) const LVM_GETHEADER: UINT = LVM_FIRST + 31;
+pub(crate) const HDM_FIRST: UINT = 0x1200;
+pub(crate) const HDM_GETITEMW: UINT = HDM_FIRST + 11;
+pub(crate) const HDM_SETITEMW: UINT = HDM_FIRST + 12;
+pub(crate) const HDI_FORMAT: UINT = 0x0004;
+pub(crate) const HDF_SORTDOWN: i32 = 0x0200;
+pub(crate) const HDF_SORTUP: i32 = 0x0400;
+
+// Monitor
+pub(crate) const MONITOR_DEFAULTTONEAREST: DWORD = 0x0000_0002;

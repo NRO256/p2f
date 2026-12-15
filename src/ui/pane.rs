@@ -56,6 +56,7 @@ pub(crate) struct Pane {
     pub last_entered_dir_name: Option<String>,
     pub history_back: Vec<PathBuf>,
     pub history_forward: Vec<PathBuf>,
+    pub cached_disk_space: Option<(u64, u64)>,
 }
 
 impl Pane {
@@ -74,15 +75,28 @@ impl Pane {
             last_entered_dir_name: None,
             history_back: Vec::new(),
             history_forward: Vec::new(),
+            cached_disk_space: None,
         }
     }
 
     pub(crate) fn load_directory(&mut self, path: &Path) -> Result<(), String> {
-        self.load_directory_internal(path, true)
+        let entries = fs::list_directory(path)?;
+        let disk_space = if fs::is_virtual_network_path(path) {
+            None
+        } else {
+            fs::query_disk_space(path)
+        };
+        self.apply_loaded_directory(path, entries, disk_space, true);
+        Ok(())
     }
 
-    fn load_directory_internal(&mut self, path: &Path, record_history: bool) -> Result<(), String> {
-        let entries = fs::list_directory(path)?;
+    pub(crate) fn apply_loaded_directory(
+        &mut self,
+        path: &Path,
+        entries: Vec<FileEntry>,
+        disk_space: Option<(u64, u64)>,
+        record_history: bool,
+    ) {
         if !fs::paths_equal_ignore_case(&self.current_path, path) {
             if record_history {
                 push_history_capped(&mut self.history_back, self.current_path.clone());
@@ -92,14 +106,13 @@ impl Pane {
         }
         self.current_path = path.to_path_buf();
         self.all_entries = entries;
+        self.cached_disk_space = disk_space;
 
         // アドレスバーのテキストを更新
         set_window_text(self.hwnd_edit, &self.current_path.to_string_lossy());
 
         // フィルタを適用してListView項目を更新
         self.rebuild_visible_entries();
-
-        Ok(())
     }
 
     pub(crate) fn can_go_back(&self) -> bool {
@@ -110,32 +123,52 @@ impl Pane {
         !self.history_forward.is_empty()
     }
 
-    pub(crate) fn go_back(&mut self) -> Result<bool, String> {
-        let Some(target) = self.history_back.pop() else {
-            return Ok(false);
-        };
-        let current = self.current_path.clone();
-        if let Err(e) = self.load_directory_internal(&target, false) {
-            self.history_back.push(target);
-            return Err(e);
-        }
-        push_history_capped(&mut self.history_forward, current);
-        self.set_focus();
-        Ok(true)
+    pub(crate) fn peek_back_target(&self) -> Option<PathBuf> {
+        self.history_back.last().cloned()
     }
 
-    pub(crate) fn go_forward(&mut self) -> Result<bool, String> {
-        let Some(target) = self.history_forward.pop() else {
-            return Ok(false);
+    pub(crate) fn peek_forward_target(&self) -> Option<PathBuf> {
+        self.history_forward.last().cloned()
+    }
+
+    pub(crate) fn commit_go_back(
+        &mut self,
+        target: &Path,
+        entries: Vec<FileEntry>,
+        disk_space: Option<(u64, u64)>,
+    ) {
+        let Some(popped) = self.history_back.pop() else {
+            return;
         };
         let current = self.current_path.clone();
-        if let Err(e) = self.load_directory_internal(&target, false) {
-            self.history_forward.push(target);
-            return Err(e);
-        }
+        let dest = if fs::paths_equal_ignore_case(&popped, target) {
+            popped
+        } else {
+            target.to_path_buf()
+        };
+        self.apply_loaded_directory(&dest, entries, disk_space, false);
+        push_history_capped(&mut self.history_forward, current);
+        self.set_focus();
+    }
+
+    pub(crate) fn commit_go_forward(
+        &mut self,
+        target: &Path,
+        entries: Vec<FileEntry>,
+        disk_space: Option<(u64, u64)>,
+    ) {
+        let Some(popped) = self.history_forward.pop() else {
+            return;
+        };
+        let current = self.current_path.clone();
+        let dest = if fs::paths_equal_ignore_case(&popped, target) {
+            popped
+        } else {
+            target.to_path_buf()
+        };
+        self.apply_loaded_directory(&dest, entries, disk_space, false);
         push_history_capped(&mut self.history_back, current);
         self.set_focus();
-        Ok(true)
     }
 
     pub(crate) fn is_filtered(&self) -> bool {
@@ -148,6 +181,10 @@ impl Pane {
 
     pub(crate) fn is_in_archive(&self) -> bool {
         self.archive_location().is_some()
+    }
+
+    pub(crate) fn is_virtual_network(&self) -> bool {
+        fs::is_virtual_network_path(&self.current_path)
     }
 
     pub(crate) fn total_actionable_count(&self) -> usize {
@@ -194,22 +231,6 @@ impl Pane {
         self.load_directory(&path)
     }
 
-    pub(crate) fn go_parent(&mut self) -> Result<(), String> {
-        let Some(parent) = self.current_path.parent().map(Path::to_path_buf) else {
-            return Ok(());
-        };
-        self.last_entered_dir_name = self
-            .current_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned());
-        if let Err(e) = self.load_directory(&parent) {
-            self.last_entered_dir_name = None;
-            return Err(e);
-        }
-        self.set_focus();
-        Ok(())
-    }
-
     pub(crate) fn populate_listview(&mut self) {
         if self.hwnd_list == 0 {
             return;
@@ -248,18 +269,23 @@ impl Pane {
                 );
 
                 // サブアイテム1: サイズ（既存のStringバッファを再利用）
-                let size_str: &str = if entry.is_dir {
-                    if entry.name == ".." { "" } else { "<DIR>" }
+                let (size_str, attr_text): (&str, &str) = if entry.attr_str == "<PC>" {
+                    ("<PC>", "")
+                } else if entry.attr_str == "<共有>" {
+                    ("<共有>", if entry.is_hidden { "H" } else { "" })
+                } else if entry.is_dir {
+                    let attr = if entry.name == ".." {
+                        ""
+                    } else {
+                        entry.attr_str.as_str()
+                    };
+                    ("<DIR>", attr)
                 } else {
                     fs::format_size_into(entry.size, &mut size_buf);
-                    &size_buf
+                    (&size_buf, entry.attr_str.as_str())
                 };
 
-                let sub_texts = [
-                    size_str,
-                    entry.modified_str.as_str(),
-                    entry.attr_str.as_str(),
-                ];
+                let sub_texts = [size_str, entry.modified_str.as_str(), attr_text];
                 for (sub_offset, text) in sub_texts.iter().enumerate() {
                     let sub_ptr = encode_utf16_into(text, &mut buf);
                     let lv_sub = LVITEMW {
@@ -507,6 +533,42 @@ impl Pane {
                 SendMessageW(self.hwnd_list, LVM_ENSUREVISIBLE, next_idx, 0);
             }
             self.cursor_idx = next_idx;
+        }
+    }
+
+    pub(crate) fn sync_sort_header(&self) {
+        if self.hwnd_list == 0 {
+            return;
+        }
+        let hwnd_header = unsafe { SendMessageW(self.hwnd_list, LVM_GETHEADER, 0, 0) as HWND };
+        if hwnd_header == 0 {
+            return;
+        }
+        let sort_col: Option<usize> = match self.sort_key {
+            SortKey::Name => Some(0),
+            SortKey::Size => Some(1),
+            SortKey::Modified => Some(2),
+            SortKey::Extension => None,
+        };
+        let sort_flag = if self.sort_asc {
+            HDF_SORTUP
+        } else {
+            HDF_SORTDOWN
+        };
+        for col in 0..4usize {
+            let mut item = HDITEMW {
+                mask: HDI_FORMAT,
+                ..Default::default()
+            };
+            unsafe {
+                if SendMessageW(hwnd_header, HDM_GETITEMW, col, &raw mut item as LPARAM) != 0 {
+                    item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN);
+                    if sort_col == Some(col) {
+                        item.fmt |= sort_flag;
+                    }
+                    SendMessageW(hwnd_header, HDM_SETITEMW, col, &raw const item as LPARAM);
+                }
+            }
         }
     }
 

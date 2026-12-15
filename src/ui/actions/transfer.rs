@@ -220,6 +220,15 @@ fn validate_opposite_transfer_guards(
     is_move: bool,
     op_label: &str,
 ) -> bool {
+    if fs::is_virtual_network_path(src_dir) || fs::is_virtual_network_path(dst_dir) {
+        show_error_dialog(
+            &format!("{op_label}不可"),
+            &format!(
+                "ネットワーク一覧やサーバー一覧を転送元・転送先にして{op_label}はできません。共有フォルダを開いてから操作してください。"
+            ),
+        );
+        return false;
+    }
     if fs::is_under_archive_preview_root(dst_dir) {
         show_error_dialog(
             &format!("{op_label}不可"),

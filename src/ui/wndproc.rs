@@ -26,7 +26,11 @@ pub(crate) unsafe extern "system" fn wnd_proc(
             0
         }
         WM_SIZE => {
-            on_size(hwnd);
+            on_size(hwnd, false);
+            0
+        }
+        WM_GETMINMAXINFO => {
+            on_get_min_max_info(hwnd, lparam);
             0
         }
         WM_ACTIVATE => {
@@ -221,15 +225,13 @@ fn on_create(hwnd: HWND) {
 
         let _ = state.left_pane.load_directory(&left_dir);
         let _ = state.right_pane.load_directory(&right_dir);
-
-        state.update_title_and_status();
     });
 
     unsafe {
         DragAcceptFiles(hwnd, 1);
     }
 
-    // 初期レイアウト
+    // 初期レイアウト（SB_SETPARTSを先に設定してからステータスバーへテキストを反映する）
     layout::relayout(
         hwnd,
         h_left_edit,
@@ -237,7 +239,14 @@ fn on_create(hwnd: HWND) {
         h_right_edit,
         h_right_list,
         h_status,
+        true,
     );
+
+    with_state_mut(|state| {
+        state.left_pane.sync_sort_header();
+        state.right_pane.sync_sort_header();
+        state.update_title_and_status();
+    });
 }
 
 fn on_paint(hwnd: HWND) {
@@ -321,8 +330,9 @@ fn paint_pane_focus_frame(hwnd_main: HWND, hdc: HDC, hwnd_edit: HWND, hwnd_list:
             bottom: edit_rc.bottom.max(list_rc.bottom),
         };
         paint_rect_outline(hdc, &pane_rc, thickness, h_brush);
+    } else {
+        paint_rect_outline(hdc, &list_rc, thickness, h_brush);
     }
-    paint_rect_outline(hdc, &list_rc, thickness, h_brush);
 }
 
 fn capture_window_placement(hwnd: HWND, state: &mut super::state::AppState) {
@@ -346,7 +356,19 @@ fn capture_window_placement(hwnd: HWND, state: &mut super::state::AppState) {
     }
 }
 
-fn on_size(hwnd: HWND) {
+fn on_get_min_max_info(hwnd: HWND, lparam: LPARAM) {
+    if lparam == 0 {
+        return;
+    }
+    let dpi = get_window_dpi(hwnd);
+    let min_w = super::dialogs::scale_for_dpi(crate::config::MIN_WINDOW_WIDTH, dpi);
+    let min_h = super::dialogs::scale_for_dpi(crate::config::MIN_WINDOW_HEIGHT, dpi);
+    let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+    mmi.ptMinTrackSize.x = min_w;
+    mmi.ptMinTrackSize.y = min_h;
+}
+
+fn on_size(hwnd: HWND, reset_columns: bool) {
     with_state_mut(|state| {
         capture_window_placement(hwnd, state);
         layout::relayout(
@@ -356,6 +378,7 @@ fn on_size(hwnd: HWND) {
             state.right_pane.hwnd_edit,
             state.right_pane.hwnd_list,
             state.hwnd_status,
+            reset_columns,
         );
     });
     unsafe {
@@ -432,7 +455,7 @@ fn on_dpi_changed(hwnd: HWND, lparam: LPARAM) {
         });
     }
 
-    on_size(hwnd);
+    on_size(hwnd, true);
 }
 
 fn on_notify(_hwnd: HWND, lparam: LPARAM) -> LRESULT {
@@ -535,7 +558,17 @@ fn handle_custom_draw(side: PaneSide, lparam: LPARAM) -> LRESULT {
             let Some(pal) = CUSTOM_DRAW_PALETTE.with(std::cell::Cell::get) else {
                 return CDRF_DODEFAULT;
             };
-            let is_selected = (lvcd.nmcd.uItemState & CDIS_SELECTED) != 0;
+            // ComCtl32 v6 では uItemState の CDIS_SELECTED が全行に立つ場合があるため
+            // LVM_GETITEMSTATE で実選択状態を直接取得する
+            let item_state = unsafe {
+                SendMessageW(
+                    lvcd.nmcd.hdr.hwndFrom,
+                    LVM_GETITEMSTATE,
+                    lvcd.nmcd.dwItemSpec,
+                    LVIS_SELECTED as LPARAM,
+                ) as UINT
+            };
+            let is_selected = (item_state & LVIS_SELECTED) != 0;
             let (bg, fg) = match (pal.is_active, is_selected) {
                 (true, true) => (pal.colors.active_sel_bg, pal.colors.active_sel_fg),
                 (true, false) => (pal.colors.active_bg, pal.colors.active_fg),
@@ -553,68 +586,76 @@ fn handle_custom_draw(side: PaneSide, lparam: LPARAM) -> LRESULT {
 pub(crate) fn handle_item_activated(side: PaneSide) {
     enum ActivatedOutcome {
         None,
+        GoParent,
+        NavigateDir(std::path::PathBuf),
         OpenFile(std::path::PathBuf),
         OpenArchiveFile(crate::fs::ArchiveLocation, String),
-        NavError(String),
     }
 
     let outcome = with_state_mut(|state| {
         state.set_active_side_without_list_focus(side);
         state.status_notice = None;
-        let mut res = ActivatedOutcome::None;
 
         let target_info = {
             let pane = state.active_pane();
             let in_archive = pane.archive_location();
-            pane.get_selected_entry()
-                .map(|e| (e.name.clone(), e.path.clone(), e.is_dir, in_archive))
+            let current_path = pane.current_path.clone();
+            pane.get_selected_entry().map(|e| {
+                (
+                    e.name.clone(),
+                    e.path.clone(),
+                    e.is_dir,
+                    in_archive,
+                    current_path,
+                )
+            })
         };
 
-        if let Some((entry_name, entry_path, is_dir, in_archive)) = target_info {
-            let pane = state.active_pane_mut();
-            if is_dir && entry_name == ".." {
-                if let Err(e) = pane.go_parent() {
-                    res = ActivatedOutcome::NavError(e);
-                }
-            } else if let Some(loc) = in_archive {
-                if is_dir {
-                    if let Err(e) = pane.load_directory(&entry_path) {
-                        res = ActivatedOutcome::NavError(e);
-                    } else {
-                        pane.set_focus();
-                    }
-                } else {
-                    res = ActivatedOutcome::OpenArchiveFile(loc, entry_name);
-                }
-            } else if let Some(target_dir) = if is_dir
-                || (crate::fs::is_archive_file_name(&entry_name) && entry_path.is_file())
-            {
-                Some(entry_path.clone())
+        let Some((entry_name, entry_path, is_dir, in_archive, current_path)) = target_info else {
+            return ActivatedOutcome::None;
+        };
+
+        if is_dir && entry_name == ".." {
+            return ActivatedOutcome::GoParent;
+        }
+        if let Some(loc) = in_archive {
+            return if is_dir {
+                ActivatedOutcome::NavigateDir(entry_path)
             } else {
-                // フォルダや書庫へのショートカット（.lnk）はExplorerではなくP2F内で開く
-                resolve_shortcut_target(&entry_path).filter(|p| crate::fs::is_navigable_path(p))
-            } {
-                if let Err(e) = pane.load_directory(&target_dir) {
-                    res = ActivatedOutcome::NavError(e);
-                } else {
-                    pane.set_focus();
-                }
-            } else {
-                res = ActivatedOutcome::OpenFile(entry_path);
+                ActivatedOutcome::OpenArchiveFile(loc, entry_name)
+            };
+        }
+        if is_dir || (crate::fs::is_archive_file_name(&entry_name) && entry_path.is_file()) {
+            return ActivatedOutcome::NavigateDir(entry_path);
+        }
+
+        // フォルダや書庫へのショートカット（.lnk）はExplorerではなくP2F内で開く
+        // ただし、UNC共有上の.lnkが別ホストのUNCを指す場合は自動接続を避けOS既定へ委譲する
+        if let Some(resolved) = resolve_shortcut_target(&entry_path) {
+            let cross_host_unc = crate::fs::is_unc_share_path(&current_path)
+                && crate::fs::is_network_path(&resolved)
+                && crate::fs::network_server_name(&current_path)
+                    .zip(crate::fs::network_server_name(&resolved))
+                    .is_some_and(|(cur_srv, dst_srv)| !cur_srv.eq_ignore_ascii_case(&dst_srv));
+            if !cross_host_unc && crate::fs::is_navigable_path(&resolved) {
+                return ActivatedOutcome::NavigateDir(resolved);
             }
         }
-        state.update_title_and_status();
-        res
+
+        ActivatedOutcome::OpenFile(entry_path)
     })
     .unwrap_or(ActivatedOutcome::None);
 
     match outcome {
         ActivatedOutcome::None => {}
+        ActivatedOutcome::GoParent => actions::action_go_parent(),
+        ActivatedOutcome::NavigateDir(target_dir) => {
+            let _ = actions::navigate_pane_to(side, &target_dir, "フォルダ移動エラー", None, true);
+        }
         ActivatedOutcome::OpenFile(path) => open_file_with_default_app(&path),
         ActivatedOutcome::OpenArchiveFile(loc, name) => {
             actions::action_open_archive_file(&loc, &name);
         }
-        ActivatedOutcome::NavError(err) => show_error_dialog("フォルダ移動エラー", &err),
     }
 }
 

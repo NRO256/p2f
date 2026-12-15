@@ -3,6 +3,7 @@ mod filter;
 mod input;
 mod overwrite;
 mod progress;
+mod wait;
 
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -16,6 +17,7 @@ pub(crate) use about::show_about_dialog;
 pub(crate) use filter::prompt_filter_keyword;
 pub(crate) use input::prompt_input;
 pub(crate) use progress::{ProgressReporter, run_with_progress_dialog};
+pub(crate) use wait::run_cancellable_wait_dialog;
 
 thread_local! {
     static DIALOG_DEF_ID: RefCell<usize> = const { RefCell::new(IDOK) };
@@ -84,6 +86,36 @@ pub(super) fn create_dialog_child(
     }
 }
 
+fn clamp_dialog_pos_to_work_area(
+    px: i32,
+    py: i32,
+    dlg_w: i32,
+    dlg_h: i32,
+    work: RECT,
+) -> (i32, i32) {
+    let max_x = (work.right - dlg_w).max(work.left);
+    let max_y = (work.bottom - dlg_h).max(work.top);
+    (px.clamp(work.left, max_x), py.clamp(work.top, max_y))
+}
+
+fn clamp_pos_to_parent_monitor(
+    hwnd_parent: HWND,
+    px: i32,
+    py: i32,
+    dlg_w: i32,
+    dlg_h: i32,
+) -> (i32, i32) {
+    let hmon = unsafe { MonitorFromWindow(hwnd_parent, MONITOR_DEFAULTTONEAREST) };
+    if hmon == 0 {
+        return (px, py);
+    }
+    let mut mi = MONITORINFO::default();
+    if unsafe { GetMonitorInfoW(hmon, &raw mut mi) } == 0 {
+        return (px, py);
+    }
+    clamp_dialog_pos_to_work_area(px, py, dlg_w, dlg_h, mi.rcWork)
+}
+
 pub(super) fn create_modal_dialog_window(
     hwnd_parent: HWND,
     class_name_str: &str,
@@ -120,9 +152,12 @@ pub(super) fn create_modal_dialog_window(
     let (px, py) = if has_parent_rect {
         let pw = parent_rect.right - parent_rect.left;
         let ph = parent_rect.bottom - parent_rect.top;
-        (
+        clamp_pos_to_parent_monitor(
+            hwnd_parent,
             parent_rect.left + (pw - dlg_w) / 2,
             parent_rect.top + (ph - dlg_h) / 2,
+            dlg_w,
+            dlg_h,
         )
     } else {
         (CW_USEDEFAULT, CW_USEDEFAULT)
@@ -257,8 +292,30 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::super::ffi::{WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME};
-    use super::{calc_window_size, scale_for_dpi};
+    use super::super::ffi::{RECT, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME};
+    use super::{calc_window_size, clamp_dialog_pos_to_work_area, scale_for_dpi};
+
+    #[test]
+    fn test_clamp_dialog_pos_to_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(
+            clamp_dialog_pos_to_work_area(-50, -20, 400, 200, work),
+            (0, 0)
+        );
+        assert_eq!(
+            clamp_dialog_pos_to_work_area(1700, 950, 400, 200, work),
+            (1520, 840)
+        );
+        assert_eq!(
+            clamp_dialog_pos_to_work_area(500, 300, 400, 200, work),
+            (500, 300)
+        );
+    }
 
     #[test]
     fn test_scale_for_dpi() {

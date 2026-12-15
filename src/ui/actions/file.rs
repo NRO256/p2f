@@ -9,6 +9,13 @@ use super::{ProgressTotals, refresh_both_if_same, selected_single_entry};
 use crate::fs;
 
 fn ensure_writable_target(path: &std::path::Path, err_title: &str) -> bool {
+    if fs::is_virtual_network_path(path) {
+        show_error_dialog(
+            err_title,
+            "ネットワーク一覧やサーバー一覧ではこの操作は実行できません。共有フォルダを開いてから操作してください。",
+        );
+        return false;
+    }
     if fs::is_under_archive_preview_root(path) {
         show_error_dialog(
             err_title,
@@ -20,6 +27,14 @@ fn ensure_writable_target(path: &std::path::Path, err_title: &str) -> bool {
 }
 
 pub(crate) fn action_rename() {
+    let cur_dir = with_state(|state| state.active_pane().current_path.clone());
+    if cur_dir.as_deref().is_some_and(fs::is_virtual_network_path) {
+        show_error_dialog(
+            "名前の変更に失敗しました",
+            "ネットワーク一覧やサーバー一覧では名前を変更できません。",
+        );
+        return;
+    }
     let Some((hwnd_main, old_path, old_name, is_dir)) = selected_single_entry(false) else {
         return;
     };
@@ -281,17 +296,24 @@ fn delete_targets_to_recycle_bin(
 }
 
 fn execute_local_delete(hwnd_main: HWND, targets: Vec<(PathBuf, String, bool)>, permanently: bool) {
-    let confirm_msg = build_delete_confirm_message(&targets, false, permanently);
-    let title = if permanently {
+    let has_unc = targets.iter().any(|(p, _, _)| fs::is_unc_share_path(p));
+    let effective_permanently = permanently || has_unc;
+    let confirm_msg = if !permanently && has_unc {
+        let base = build_delete_confirm_message(&targets, false, true);
+        format!("ネットワーク共有フォルダ上の項目はごみ箱へ移動できません。\n{base}")
+    } else {
+        build_delete_confirm_message(&targets, false, effective_permanently)
+    };
+    let title = if effective_permanently {
         "完全削除の確認"
     } else {
         "ごみ箱へ移動の確認"
     };
-    if !ask_confirm_default_no_dialog(hwnd_main, title, &confirm_msg, permanently) {
+    if !ask_confirm_default_no_dialog(hwnd_main, title, &confirm_msg, effective_permanently) {
         return;
     }
 
-    let progress_title = if permanently {
+    let progress_title = if effective_permanently {
         "完全削除を実行中"
     } else {
         "ごみ箱へ移動中"
@@ -306,7 +328,7 @@ fn execute_local_delete(hwnd_main: HWND, targets: Vec<(PathBuf, String, bool)>, 
                 cancelled: false,
                 first_error: None,
             };
-            if permanently {
+            if effective_permanently {
                 delete_targets_permanently(&targets, &reporter, &mut rep);
             } else {
                 delete_targets_to_recycle_bin(&targets, &reporter, &mut rep);
@@ -341,6 +363,14 @@ fn execute_local_delete(hwnd_main: HWND, targets: Vec<(PathBuf, String, bool)>, 
 }
 
 pub(crate) fn action_delete(permanently: bool) {
+    let cur_dir = with_state(|state| state.active_pane().current_path.clone());
+    if cur_dir.as_deref().is_some_and(fs::is_virtual_network_path) {
+        show_error_dialog(
+            "削除不可",
+            "ネットワーク一覧やサーバー一覧の項目は削除できません。",
+        );
+        return;
+    }
     let (hwnd_main, archive_loc, targets): (
         HWND,
         Option<fs::ArchiveLocation>,
@@ -446,6 +476,14 @@ fn format_selection_info_message(
 pub(crate) fn action_show_selection_info() {
     const MAX_SCAN_ITEMS: usize = 50_000;
 
+    if with_state(|state| state.active_pane().is_virtual_network()).unwrap_or(false) {
+        show_info_dialog(
+            "選択項目の詳細・合計サイズ",
+            "ネットワーク一覧やサーバー一覧では詳細・合計サイズを集計できません。",
+        );
+        return;
+    }
+
     let info = with_state(|state| {
         let pane = state.active_pane();
         let selected = pane.get_actionable_selected_entries();
@@ -499,6 +537,9 @@ pub(crate) fn action_show_selection_info() {
 }
 
 pub(crate) fn action_properties() {
+    if with_state(|state| state.active_pane().is_virtual_network()).unwrap_or(false) {
+        return;
+    }
     let Some((hwnd, path, _, _)) = selected_single_entry(false) else {
         return;
     };
@@ -522,6 +563,9 @@ pub(crate) fn action_properties() {
 }
 
 pub(crate) fn action_run_as_admin() {
+    if with_state(|state| state.active_pane().is_virtual_network()).unwrap_or(false) {
+        return;
+    }
     let Some((hwnd, path, _, _)) = selected_single_entry(true) else {
         return;
     };

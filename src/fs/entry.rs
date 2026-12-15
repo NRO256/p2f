@@ -33,7 +33,7 @@ impl FileEntry {
             modified_ms: 0,
             ext_lower: String::new(),
             is_hidden: false,
-            attr_str: "<DIR>".to_string(),
+            attr_str: String::new(),
         }
     }
 

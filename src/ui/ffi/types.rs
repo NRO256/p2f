@@ -353,3 +353,70 @@ impl Default for SHELLEXECUTEINFOW {
         }
     }
 }
+
+#[repr(C)]
+#[derive(Default)]
+#[allow(dead_code)]
+pub(crate) struct MINMAXINFO {
+    pub ptReserved: POINT,
+    pub ptMaxSize: POINT,
+    pub ptMaxPosition: POINT,
+    pub ptMinTrackSize: POINT,
+    pub ptMaxTrackSize: POINT,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+pub(crate) struct MONITORINFO {
+    pub cbSize: DWORD,
+    pub rcMonitor: RECT,
+    pub rcWork: RECT,
+    pub dwFlags: DWORD,
+}
+
+impl Default for MONITORINFO {
+    fn default() -> Self {
+        Self {
+            cbSize: std::mem::size_of::<Self>() as DWORD,
+            rcMonitor: RECT::default(),
+            rcWork: RECT::default(),
+            dwFlags: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+pub(crate) struct HDITEMW {
+    pub mask: UINT,
+    pub cxy: i32,
+    pub pszText: *mut u16,
+    pub hbm: HANDLE,
+    pub cchTextMax: i32,
+    pub fmt: i32,
+    pub lParam: LPARAM,
+    pub iImage: i32,
+    pub iOrder: i32,
+    pub type_: UINT,
+    pub pvFilter: *mut std::ffi::c_void,
+    pub state: UINT,
+}
+
+impl Default for HDITEMW {
+    fn default() -> Self {
+        Self {
+            mask: 0,
+            cxy: 0,
+            pszText: null_mut(),
+            hbm: 0,
+            cchTextMax: 0,
+            fmt: 0,
+            lParam: 0,
+            iImage: 0,
+            iOrder: 0,
+            type_: 0,
+            pvFilter: null_mut(),
+            state: 0,
+        }
+    }
+}

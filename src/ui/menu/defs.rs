@@ -43,6 +43,7 @@ pub(super) const IDM_VIEW_SORT_DESC: usize = 2218;
 pub(super) const IDM_VIEW_SHOW_HIDDEN: usize = 2219;
 pub(super) const IDM_VIEW_BACK: usize = 2220;
 pub(super) const IDM_VIEW_FORWARD: usize = 2221;
+pub(super) const IDM_VIEW_NETWORK: usize = 2222;
 
 pub(super) const IDM_HELP_SHORTCUTS: usize = 2301;
 pub(super) const IDM_HELP_ABOUT: usize = 2302;
@@ -193,6 +194,10 @@ pub(super) const VIEW_MENU_ITEMS: &[MenuItemDef] = &[
     MenuItemDef {
         id: IDM_VIEW_USER_PROFILE,
         label: "ユーザーフォルダ(&P)",
+    },
+    MenuItemDef {
+        id: IDM_VIEW_NETWORK,
+        label: "ネットワーク(&K)",
     },
     MenuItemDef { id: 0, label: "" },
     MenuItemDef {

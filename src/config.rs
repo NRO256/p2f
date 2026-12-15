@@ -82,10 +82,7 @@ fn sort_key_to_str(key: SortKey) -> &'static str {
 }
 
 pub fn default_bookmark_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+    crate::fs::logical_entry_name(path).unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
 pub const MAX_BOOKMARKS: usize = 30;
@@ -166,9 +163,16 @@ fn parse_window_dim(val: &str, min_val: i32) -> Option<i32> {
 
 fn apply_pane_path(target: &mut PathBuf, val: &str, verify_panes_exist: bool) {
     let target_dir = PathBuf::from(val);
-    if !verify_panes_exist || crate::fs::is_navigable_path(&target_dir) {
-        *target = target_dir;
+    if verify_panes_exist {
+        // 起動時遅延防止のため、仮想ネットワークおよび実UNC共有は復元せず既定フォルダへフォールバックする
+        if crate::fs::is_network_path(&target_dir) {
+            return;
+        }
+        if !crate::fs::is_navigable_path(&target_dir) {
+            return;
+        }
     }
+    *target = target_dir;
 }
 
 fn apply_bookmark_entry(bookmarks: &mut Vec<Bookmark>, val: &str) {
@@ -538,5 +542,19 @@ window_maximized=yes
         }
         let cfg = AppConfig::parse_from_str(&ini, false);
         assert_eq!(cfg.bookmarks.len(), MAX_BOOKMARKS);
+    }
+
+    #[test]
+    fn test_startup_skips_network_paths_when_verifying() {
+        let ini = "left_path=\\\\\nright_path=\\\\NAS01\\Share\nbookmark=\\\\NAS01\\Docs\n";
+        let cfg = AppConfig::parse_from_str(ini, true);
+        assert!(!crate::fs::is_network_path(&cfg.left_path));
+        assert!(!crate::fs::is_network_path(&cfg.right_path));
+        assert_eq!(cfg.bookmarks.len(), 1);
+        assert_eq!(cfg.bookmarks[0].name, "Docs");
+        assert_eq!(cfg.bookmarks[0].path, PathBuf::from(r"\\NAS01\Docs"));
+
+        assert_eq!(default_bookmark_name(Path::new(r"\\NAS01")), "NAS01");
+        assert_eq!(default_bookmark_name(Path::new(r"\\NAS01\Share")), "Share");
     }
 }

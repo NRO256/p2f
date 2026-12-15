@@ -36,6 +36,7 @@ pub(crate) fn handle_menu_command(hwnd_main: HWND, cmd_id: usize) {
         IDM_VIEW_FORWARD => actions::action_go_forward(),
         IDM_VIEW_DESKTOP => actions::action_go_desktop(),
         IDM_VIEW_USER_PROFILE => actions::action_go_user_profile(),
+        IDM_VIEW_NETWORK => actions::action_go_network(),
         IDM_VIEW_FILTER => actions::action_filter_folder(),
         IDM_VIEW_CLEAR_FILTER => {
             let _ = actions::action_clear_filter_if_active();

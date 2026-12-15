@@ -13,6 +13,8 @@ pub(crate) fn show_context_menu(hwnd_main: HWND, side: PaneSide, x: i32, y: i32)
         is_single_file,
         is_single_archive,
         in_archive,
+        in_virtual_net,
+        opp_virtual_net,
         is_parent_dotdot,
         has_clipboard,
     )) = with_state(|state| {
@@ -20,6 +22,8 @@ pub(crate) fn show_context_menu(hwnd_main: HWND, side: PaneSide, x: i32, y: i32)
         let (actionable_count, is_single_file, is_single_archive) =
             pane.actionable_selection_info();
         let in_archive = pane.is_in_archive();
+        let in_virtual_net = pane.is_virtual_network();
+        let opp_virtual_net = state.pane(side.opposite()).is_virtual_network();
         let is_parent_dotdot = actionable_count == 0
             && pane
                 .get_selected_entry()
@@ -30,6 +34,8 @@ pub(crate) fn show_context_menu(hwnd_main: HWND, side: PaneSide, x: i32, y: i32)
             is_single_file,
             is_single_archive,
             in_archive,
+            in_virtual_net,
+            opp_virtual_net,
             is_parent_dotdot,
             has_clipboard,
         )
@@ -44,14 +50,31 @@ pub(crate) fn show_context_menu(hwnd_main: HWND, side: PaneSide, x: i32, y: i32)
             return;
         }
 
-        let paste_flag = menu_flag(has_clipboard);
-
-        if actionable_count > 0 {
+        if in_virtual_net {
+            if actionable_count > 0 || is_parent_dotdot {
+                append_flagged_items(
+                    h_popup,
+                    &[
+                        (IDM_FILE_OPEN, "開く(&O)", MF_STRING),
+                        (0, "", MF_SEPARATOR),
+                    ],
+                );
+            }
+            append_flagged_items(
+                h_popup,
+                &[
+                    (IDM_EDIT_COPY_PATH, "フルパスをコピー(&L)", MF_STRING),
+                    (IDM_VIEW_REFRESH, "最新の情報に更新(&R)", MF_STRING),
+                ],
+            );
+        } else if actionable_count > 0 {
+            let paste_flag = menu_flag(has_clipboard);
             let single_flag = menu_flag(actionable_count == 1);
             let admin_flag = menu_flag(is_single_file && !in_archive);
             let prop_flag = menu_flag(actionable_count == 1 && !in_archive);
             let compress_flag = menu_flag(!in_archive);
             let extract_flag = menu_flag(is_single_archive && !in_archive);
+            let opp_transfer_flag = menu_flag(!opp_virtual_net);
             append_flagged_items(
                 h_popup,
                 &[
@@ -63,8 +86,16 @@ pub(crate) fn show_context_menu(hwnd_main: HWND, side: PaneSide, x: i32, y: i32)
                     (IDM_EDIT_PASTE, "貼り付け(&P)", paste_flag),
                     (IDM_EDIT_COPY_PATH, "フルパスをコピー(&L)", MF_STRING),
                     (0, "", MF_SEPARATOR),
-                    (IDM_FILE_COPY_OPPOSITE, "反対ペインへコピー(&K)", MF_STRING),
-                    (IDM_FILE_MOVE_OPPOSITE, "反対ペインへ移動(&M)", MF_STRING),
+                    (
+                        IDM_FILE_COPY_OPPOSITE,
+                        "反対ペインへコピー(&K)",
+                        opp_transfer_flag,
+                    ),
+                    (
+                        IDM_FILE_MOVE_OPPOSITE,
+                        "反対ペインへ移動(&M)",
+                        opp_transfer_flag,
+                    ),
                     (0, "", MF_SEPARATOR),
                     (
                         IDM_TOOL_ZIP_COMPRESS,
@@ -82,6 +113,7 @@ pub(crate) fn show_context_menu(hwnd_main: HWND, side: PaneSide, x: i32, y: i32)
                 ],
             );
         } else {
+            let paste_flag = menu_flag(has_clipboard);
             if is_parent_dotdot {
                 append_flagged_items(
                     h_popup,

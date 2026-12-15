@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::ptr::null_mut;
 
 use ffi::*;
-use helpers::{focus_and_select_all, get_window_text, show_error_dialog, to_pcwstr};
+use helpers::{focus_and_select_all, get_window_text, to_pcwstr};
 use pane::PaneSide;
 use state::{APP_STATE, AppState, with_state, with_state_mut};
 
@@ -219,23 +219,7 @@ fn handle_address_edit_key(
         let input_path_str = get_window_text(hwnd_edit);
         if !input_path_str.trim().is_empty() {
             let target_path = parse_user_path(&input_path_str);
-            let nav_err = with_state_mut(|state| {
-                state.status_notice = None;
-                let res = {
-                    let pane = state.pane_mut(side);
-                    let r = pane.load_directory(&target_path);
-                    if r.is_ok() {
-                        pane.set_focus();
-                    }
-                    r
-                };
-                state.update_title_and_status();
-                res.err()
-            })
-            .flatten();
-            if let Some(e) = nav_err {
-                show_error_dialog("パス移動エラー", &e);
-            }
+            let _ = actions::navigate_pane_to(side, &target_path, "パス移動エラー", None, true);
         }
         return true;
     }
@@ -295,35 +279,8 @@ fn handle_listview_shortcut(vkey: usize, is_ctrl: bool, is_alt: bool, is_shift: 
     true
 }
 
-fn normalize_lexical_path(path: &std::path::Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_)) | None
-                ) {
-                    out.pop();
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 fn parse_user_path(input: &str) -> PathBuf {
-    let trimmed = input.trim();
-    // "c:" または "d:" の場合はルート "C:\" に正規化
-    if trimmed.len() == 2 && trimmed.ends_with(':') && trimmed.as_bytes()[0].is_ascii_alphabetic() {
-        let drive = (trimmed.as_bytes()[0] as char).to_ascii_uppercase();
-        return PathBuf::from(format!("{drive}:\\"));
-    }
-    let raw = PathBuf::from(trimmed);
-    normalize_lexical_path(&raw)
+    crate::fs::normalize_user_path(input)
 }
 
 #[cfg(test)]
@@ -343,6 +300,12 @@ mod tests {
         assert_eq!(
             parse_user_path("C:\\Windows\\.\\Fonts"),
             PathBuf::from("C:\\Windows\\Fonts")
+        );
+        assert_eq!(parse_user_path(r"\\"), PathBuf::from(r"\\"));
+        assert_eq!(parse_user_path(r"\\NAS01\"), PathBuf::from(r"\\NAS01"));
+        assert_eq!(
+            parse_user_path(r"\\NAS01\Share\Sub\.."),
+            PathBuf::from(r"\\NAS01\Share")
         );
     }
 }

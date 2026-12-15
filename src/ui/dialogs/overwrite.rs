@@ -33,7 +33,7 @@ pub(super) fn prompt_overwrite_confirm(
         overwrite_wnd_proc,
         "ファイルの上書き確認",
         480,
-        182,
+        214,
     ) else {
         return ConflictAction::Cancel;
     };
@@ -64,7 +64,7 @@ pub(super) fn prompt_overwrite_confirm(
             x: 16,
             y: 14,
             w: 448,
-            h: 112,
+            h: 144,
             id: 0,
         },
     );
@@ -77,7 +77,7 @@ pub(super) fn prompt_overwrite_confirm(
             text: "上書き(&O)",
             style: WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             x: 16,
-            y: 138,
+            y: 170,
             w: 102,
             h: 30,
             id: ID_OVERWRITE,
@@ -92,7 +92,7 @@ pub(super) fn prompt_overwrite_confirm(
             text: "すべて上書き(&A)",
             style: WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             x: 126,
-            y: 138,
+            y: 170,
             w: 122,
             h: 30,
             id: ID_OVERWRITE_ALL,
@@ -107,7 +107,7 @@ pub(super) fn prompt_overwrite_confirm(
             text: "スキップ(&S)",
             style: WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
             x: 256,
-            y: 138,
+            y: 170,
             w: 104,
             h: 30,
             id: ID_SKIP,
@@ -122,7 +122,7 @@ pub(super) fn prompt_overwrite_confirm(
             text: "キャンセル",
             style: WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             x: 368,
-            y: 138,
+            y: 170,
             w: 96,
             h: 30,
             id: IDCANCEL,

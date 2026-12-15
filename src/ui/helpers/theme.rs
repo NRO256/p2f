@@ -50,7 +50,7 @@ pub(crate) fn compute_pane_theme_colors(
 ) -> PaneThemeColors {
     let base_gray = blend_colorref(btn_face, shadow_3d, 35);
     let inactive_bg = blend_colorref(window_bg, base_gray, 85);
-    let inactive_fg = blend_colorref(window_fg, inactive_bg, 50);
+    let inactive_fg = blend_colorref(window_fg, inactive_bg, 35);
     let inactive_sel_bg = blend_colorref(inactive_bg, shadow_3d, 35);
     let inactive_sel_fg = blend_colorref(window_fg, inactive_sel_bg, 35);
     PaneThemeColors {
@@ -65,20 +65,16 @@ pub(crate) fn compute_pane_theme_colors(
     }
 }
 
-const RGB_WHITE: COLORREF = 0x00FF_FFFF;
-
 pub(crate) fn current_pane_theme_colors() -> PaneThemeColors {
     unsafe {
-        let mut colors = compute_pane_theme_colors(
+        compute_pane_theme_colors(
             GetSysColor(COLOR_WINDOW),
             GetSysColor(COLOR_WINDOWTEXT),
             GetSysColor(COLOR_HIGHLIGHT),
             GetSysColor(COLOR_HIGHLIGHTTEXT),
             GetSysColor(COLOR_BTNFACE),
             GetSysColor(COLOR_3DSHADOW),
-        );
-        colors.active_bg = RGB_WHITE;
-        colors
+        )
     }
 }
 
@@ -91,6 +87,25 @@ mod tests {
         assert_eq!(blend_colorref(0x0000_0000, 0x0064_6464, 0), 0x0000_0000);
         assert_eq!(blend_colorref(0x0000_0000, 0x0064_6464, 100), 0x0064_6464);
         assert_eq!(blend_colorref(0x0000_0000, 0x0064_6464, 50), 0x0032_3232);
+    }
+
+    fn relative_luminance(c: crate::ui::ffi::COLORREF) -> f64 {
+        let chan = |v: u32| {
+            let s = (v & 0xFF) as f64 / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * chan(c) + 0.7152 * chan(c >> 8) + 0.0722 * chan(c >> 16)
+    }
+
+    fn contrast_ratio(c1: crate::ui::ffi::COLORREF, c2: crate::ui::ffi::COLORREF) -> f64 {
+        let l1 = relative_luminance(c1);
+        let l2 = relative_luminance(c2);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
     }
 
     #[test]
@@ -109,5 +124,8 @@ mod tests {
         assert_ne!(pal.inactive_bg, pal.active_bg);
         assert_ne!(pal.inactive_fg, pal.active_fg);
         assert_ne!(pal.inactive_sel_bg, pal.active_sel_bg);
+        // WCAG 2.2 AA (4.5:1) 以上を満たすこと
+        assert!(contrast_ratio(pal.inactive_bg, pal.inactive_fg) >= 4.5);
+        assert!(contrast_ratio(pal.inactive_sel_bg, pal.inactive_sel_fg) >= 4.5);
     }
 }

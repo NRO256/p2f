@@ -337,6 +337,8 @@ impl AppState {
         let side_str = self.active_side.name_ja();
         let archive_tag = if active.is_in_archive() {
             " (書庫)"
+        } else if active.is_virtual_network() {
+            " (ネットワーク)"
         } else {
             ""
         };
@@ -355,6 +357,8 @@ impl AppState {
         let side_str = self.active_side.name_ja();
         let archive_tag = if active.is_in_archive() {
             " (書庫)"
+        } else if active.is_virtual_network() {
+            " (ネットワーク)"
         } else {
             ""
         };
@@ -410,7 +414,7 @@ impl AppState {
                 }
             };
 
-            let disk_info = match crate::fs::query_disk_space(&active.current_path) {
+            let disk_info = match active.cached_disk_space {
                 Some((free_bytes, _)) => {
                     format!(" | 空き: {}", crate::fs::format_size(free_bytes))
                 }

@@ -195,6 +195,9 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn paths_equal_ignore_case(a: &Path, b: &Path) -> bool {
+    if let Some(eq) = super::network::virtual_network_paths_equal(a, b) {
+        return eq;
+    }
     let a_norm = strip_verbatim_prefix(a);
     let b_norm = strip_verbatim_prefix(b);
     let mut a_it = a_norm.components();

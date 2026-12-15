@@ -118,6 +118,16 @@ unsafe extern "system" {
     pub(crate) fn IsClipboardFormatAvailable(format: UINT) -> BOOL;
     pub(crate) fn RegisterClipboardFormatW(lpszFormat: *const u16) -> UINT;
     pub(crate) fn CheckMenuItem(hMenu: HMENU, uIDCheckItem: UINT, uCheck: UINT) -> DWORD;
+    pub(crate) fn GetNextDlgTabItem(hDlg: HWND, hCtl: HWND, bPrevious: BOOL) -> HWND;
+    pub(crate) fn CallWindowProcW(
+        lpPrevWndFunc: isize,
+        hWnd: HWND,
+        Msg: UINT,
+        wParam: WPARAM,
+        lParam: LPARAM,
+    ) -> LRESULT;
+    pub(crate) fn MonitorFromWindow(hwnd: HWND, dwFlags: DWORD) -> HANDLE;
+    pub(crate) fn GetMonitorInfoW(hMonitor: HANDLE, lpmi: *mut MONITORINFO) -> BOOL;
 }
 
 #[link(name = "shell32")]

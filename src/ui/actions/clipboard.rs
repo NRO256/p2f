@@ -43,6 +43,9 @@ fn cleanup_prev_clip_stage(prev_paths: &[PathBuf], new_stage: Option<&Path>) {
 pub(crate) fn action_clipboard_copy(is_cut: bool) {
     let copy_req = with_state(|state| {
         let pane = state.active_pane();
+        if pane.is_virtual_network() {
+            return None;
+        }
         let entries = pane.get_actionable_selected_entries();
         if entries.is_empty() {
             None
@@ -207,6 +210,14 @@ pub(crate) fn action_paste() {
         return;
     };
 
+    if fs::is_virtual_network_path(&dst_dir) {
+        show_error_dialog(
+            "貼り付け不可",
+            "ネットワーク一覧やサーバー一覧へは貼り付けできません。共有フォルダを開いてから操作してください。",
+        );
+        return;
+    }
+
     if fs::is_under_archive_preview_root(&dst_dir) {
         show_error_dialog(
             "貼り付け不可",
@@ -344,6 +355,14 @@ pub(crate) fn action_accept_dropped_files(src_paths: Vec<PathBuf>) {
     let Some((hwnd_main, dst_dir)) = target_info else {
         return;
     };
+
+    if fs::is_virtual_network_path(&dst_dir) {
+        show_error_dialog(
+            "ドロップ不可",
+            "ネットワーク一覧やサーバー一覧へはドロップできません。共有フォルダを開いてから操作してください。",
+        );
+        return;
+    }
 
     if fs::is_under_archive_preview_root(&dst_dir) {
         show_error_dialog(

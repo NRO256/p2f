@@ -12,7 +12,18 @@ pub(crate) fn compute_listview_column_widths(list_client_w: i32, dpi: u32) -> [i
     [name_w, size_w, date_w, attr_w]
 }
 
-fn update_listview_columns(hwnd_list: HWND, dpi: u32) {
+pub(crate) fn compute_name_column_width(
+    list_client_w: i32,
+    other_cols_total: i32,
+    dpi: u32,
+) -> i32 {
+    let scale = |px: i32| ((px as i64 * dpi as i64 + 48) / 96) as i32;
+    let min_name_w = scale(140);
+    let pad = scale(6);
+    (list_client_w - other_cols_total - pad).max(min_name_w)
+}
+
+fn update_listview_columns(hwnd_list: HWND, dpi: u32, reset_all: bool) {
     if hwnd_list == 0 {
         return;
     }
@@ -20,10 +31,23 @@ fn update_listview_columns(hwnd_list: HWND, dpi: u32) {
     if unsafe { GetClientRect(hwnd_list, &raw mut client_rc) } == 0 {
         return;
     }
-    let widths = compute_listview_column_widths(client_rc.right - client_rc.left, dpi);
-    for (idx, w) in widths.into_iter().enumerate() {
+    let client_w = client_rc.right - client_rc.left;
+    if reset_all {
+        let widths = compute_listview_column_widths(client_w, dpi);
+        for (idx, w) in widths.into_iter().enumerate() {
+            unsafe {
+                SendMessageW(hwnd_list, LVM_SETCOLUMNWIDTH, idx, w as LPARAM);
+            }
+        }
+    } else {
+        let mut other_total = 0i32;
+        for idx in 1..4 {
+            let w = unsafe { SendMessageW(hwnd_list, LVM_GETCOLUMNWIDTH, idx, 0) as i32 };
+            other_total += w.max(0);
+        }
+        let name_w = compute_name_column_width(client_w, other_total, dpi);
         unsafe {
-            SendMessageW(hwnd_list, LVM_SETCOLUMNWIDTH, idx, w as LPARAM);
+            SendMessageW(hwnd_list, LVM_SETCOLUMNWIDTH, 0, name_w as LPARAM);
         }
     }
 }
@@ -44,6 +68,7 @@ pub(crate) fn relayout(
     hwnd_right_edit: HWND,
     hwnd_right_list: HWND,
     hwnd_status: HWND,
+    reset_columns: bool,
 ) {
     if hwnd_main == 0 {
         return;
@@ -64,7 +89,7 @@ pub(crate) fn relayout(
     let dpi = get_window_dpi(hwnd_main);
     let scale = (dpi as f32) / 96.0;
 
-    let margin = (4.0 * scale) as i32;
+    let margin = (6.0 * scale) as i32;
     let edit_h = (26.0 * scale) as i32;
     let status_h = (24.0 * scale) as i32;
 
@@ -90,7 +115,7 @@ pub(crate) fn relayout(
         }
         if hwnd_left_list != 0 {
             MoveWindow(hwnd_left_list, left_x, list_y, half_w, list_h, 1);
-            update_listview_columns(hwnd_left_list, dpi);
+            update_listview_columns(hwnd_left_list, dpi, reset_columns);
         }
 
         // 右ペイン
@@ -99,7 +124,7 @@ pub(crate) fn relayout(
         }
         if hwnd_right_list != 0 {
             MoveWindow(hwnd_right_list, right_x, list_y, half_w, list_h, 1);
-            update_listview_columns(hwnd_right_list, dpi);
+            update_listview_columns(hwnd_right_list, dpi, reset_columns);
         }
 
         // ステータスバー
@@ -119,7 +144,15 @@ pub(crate) fn relayout(
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_listview_column_widths, compute_statusbar_parts};
+    use super::{
+        compute_listview_column_widths, compute_name_column_width, compute_statusbar_parts,
+    };
+
+    #[test]
+    fn test_compute_name_column_width_preserves_manual_other_cols() {
+        assert_eq!(compute_name_column_width(600, 350, 96), 600 - 350 - 6);
+        assert_eq!(compute_name_column_width(300, 350, 96), 140);
+    }
 
     #[test]
     fn test_compute_listview_column_widths_scaling_and_clamp() {

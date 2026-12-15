@@ -9,11 +9,19 @@ use super::super::helpers::{
 use super::super::state::{with_state, with_state_mut};
 use crate::fs;
 
-fn launch_shell_in_current_dir(exe_path: &Path, display_name: &str) {
+fn launch_shell_in_current_dir(exe_path: &Path, display_name: &str, reject_unc: bool) {
     let info = with_state(|state| (state.hwnd_main, state.active_pane().current_path.clone()));
     let Some((hwnd_main, raw_dir)) = info else {
         return;
     };
+
+    if fs::is_virtual_network_path(&raw_dir) {
+        show_error_dialog(
+            &format!("{display_name} 起動不可"),
+            "ネットワーク一覧やサーバー一覧ではシェルを起動できません。共有フォルダを開いてから操作してください。",
+        );
+        return;
+    }
 
     if !exe_path.is_file() {
         show_error_dialog(
@@ -31,6 +39,14 @@ fn launch_shell_in_current_dir(exe_path: &Path, display_name: &str) {
     } else {
         raw_dir
     };
+
+    if reject_unc && fs::is_unc_share_path(&current_dir) {
+        show_info_dialog(
+            &format!("{display_name} 起動不可"),
+            "コマンドプロンプトはネットワーク共有フォルダ（UNC パス）を作業フォルダとして開けません。\n代わりに PowerShell（Ctrl+T）をご利用ください。",
+        );
+        return;
+    }
 
     if !current_dir.is_dir() {
         show_error_dialog(
@@ -74,12 +90,12 @@ pub(crate) fn action_open_powershell() {
         .join("WindowsPowerShell")
         .join("v1.0")
         .join("powershell.exe");
-    launch_shell_in_current_dir(&ps_path, "PowerShell");
+    launch_shell_in_current_dir(&ps_path, "PowerShell", false);
 }
 
 pub(crate) fn action_open_cmd() {
     let cmd_path = fs::system_root_dir().join("System32").join("cmd.exe");
-    launch_shell_in_current_dir(&cmd_path, "コマンドプロンプト");
+    launch_shell_in_current_dir(&cmd_path, "コマンドプロンプト", true);
 }
 
 pub(crate) fn action_toggle_completion_sound() {
