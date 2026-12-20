@@ -11,8 +11,83 @@ use super::super::state::{with_state, with_state_mut};
 use super::{refresh_both_if_same, selected_single_entry};
 use crate::fs;
 
+const DANGEROUS_ARCHIVE_EXTENSIONS: &[&str] = &[
+    "exe",
+    "com",
+    "bat",
+    "cmd",
+    "msi",
+    "msp",
+    "mst",
+    "ps1",
+    "psm1",
+    "psd1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "hta",
+    "scr",
+    "pif",
+    "lnk",
+    "reg",
+    "msc",
+    "cpl",
+    "jar",
+    "dll",
+    "ocx",
+    "sys",
+    "drv",
+    "inf",
+    "url",
+    "appref-ms",
+    "chm",
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
+];
+
+pub(crate) fn is_potentially_dangerous_archive_entry(name: &str) -> bool {
+    let cleaned = name.trim().trim_end_matches('.');
+    let Some(ext) = Path::new(cleaned).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    DANGEROUS_ARCHIVE_EXTENSIONS
+        .iter()
+        .any(|d| ext.eq_ignore_ascii_case(d))
+}
+
+fn propagate_zone_identifier(src_archive: &Path, dst_file: &Path) -> bool {
+    let mut src_ads = src_archive.as_os_str().to_os_string();
+    src_ads.push(":Zone.Identifier");
+    let Ok(data) = std::fs::read(Path::new(&src_ads)) else {
+        return false;
+    };
+    if data.is_empty() {
+        return false;
+    }
+    let mut dst_ads = dst_file.as_os_str().to_os_string();
+    dst_ads.push(":Zone.Identifier");
+    std::fs::write(Path::new(&dst_ads), &data).is_ok()
+}
+
 pub(crate) fn action_open_archive_file(loc: &fs::ArchiveLocation, entry_name: &str) {
     let hwnd_main = with_state(|state| state.hwnd_main).unwrap_or(0);
+    if !fs::is_archive_file_name(entry_name) && is_potentially_dangerous_archive_entry(entry_name) {
+        let msg = format!(
+            "書庫内のファイル「{entry_name}」はプログラムまたはスクリプトとして実行される可能性があります。\n信頼できる提供元の書庫である場合のみ開いてください。\n\n本当に開きますか？"
+        );
+        if !ask_confirm_default_no_dialog(hwnd_main, "危険なファイル形式の確認", &msg, true)
+        {
+            with_state_mut(|state| {
+                state.set_status_notice("書庫内ファイルを開く操作をキャンセルしました");
+            });
+            return;
+        }
+    }
     let inner_rel = loc.join_inner(entry_name);
 
     let mut hasher = DefaultHasher::new();
@@ -66,6 +141,8 @@ pub(crate) fn action_open_archive_file(loc: &fs::ArchiveLocation, entry_name: &s
                 );
                 return;
             }
+            // 元書庫に Mark-of-the-Web (Zone.Identifier ADS) がある場合は展開先へ伝播する
+            let _ = propagate_zone_identifier(&loc.archive_path, &extracted);
             if fs::is_archive_file_name(entry_name) && extracted.is_file() {
                 let nav_err = with_state_mut(|state| {
                     state.status_notice = None;
@@ -410,7 +487,10 @@ pub(crate) fn action_zip_extract() {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_archive_name, is_self_compress_target, validate_extract_destination};
+    use super::{
+        default_archive_name, is_potentially_dangerous_archive_entry, is_self_compress_target,
+        propagate_zone_identifier, validate_extract_destination,
+    };
     use crate::fs::{
         NETWORK_ROOT_STR, archive_preview_root, is_archive_file_name, normalize_archive_filename,
     };
@@ -459,5 +539,81 @@ mod tests {
             validate_extract_destination(&archive_preview_root().join("nested").join("out"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_dangerous_archive_entry_detection() {
+        for dangerous in [
+            "setup.exe",
+            "INSTALL.MSI",
+            "run.bat",
+            "script.CMD",
+            "payload.ps1",
+            "macro.vbs",
+            "loader.js",
+            "dropper.hta",
+            "invoice.pdf.exe",
+            "shortcut.lnk",
+            "settings.reg",
+            "screen.scr",
+            "helper.dll",
+            "app.jar",
+            "spoof.exe ",
+        ] {
+            assert!(
+                is_potentially_dangerous_archive_entry(dangerous),
+                "should flag {dangerous:?} as dangerous"
+            );
+        }
+
+        for safe in [
+            "readme.txt",
+            "manual.pdf",
+            "photo.jpg",
+            "nested.zip",
+            "report.docx",
+            "Makefile",
+            "data.csv",
+        ] {
+            assert!(
+                !is_potentially_dangerous_archive_entry(safe),
+                "should treat {safe:?} as non-executable"
+            );
+        }
+    }
+
+    #[test]
+    fn test_propagate_zone_identifier_ads() {
+        let base = std::env::temp_dir().join("p2f_phase4_motw_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let src_with_motw = base.join("downloaded.zip");
+        let dst_with_motw = base.join("extracted_motw.txt");
+        let src_clean = base.join("local.zip");
+        let dst_clean = base.join("extracted_clean.txt");
+        std::fs::write(&src_with_motw, b"zip1").unwrap();
+        std::fs::write(&dst_with_motw, b"body1").unwrap();
+        std::fs::write(&src_clean, b"zip2").unwrap();
+        std::fs::write(&dst_clean, b"body2").unwrap();
+
+        // 元書庫に Zone.Identifier が無い場合は作成しない
+        assert!(!propagate_zone_identifier(&src_clean, &dst_clean));
+        let mut clean_ads = dst_clean.as_os_str().to_os_string();
+        clean_ads.push(":Zone.Identifier");
+        assert!(std::fs::read(Path::new(&clean_ads)).is_err());
+
+        // 元書庫に Zone.Identifier がある場合は同じ内容を伝播する（NTFS 環境）
+        let motw_body = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        let mut src_ads = src_with_motw.as_os_str().to_os_string();
+        src_ads.push(":Zone.Identifier");
+        if std::fs::write(Path::new(&src_ads), motw_body).is_ok() {
+            assert!(propagate_zone_identifier(&src_with_motw, &dst_with_motw));
+            let mut dst_ads = dst_with_motw.as_os_str().to_os_string();
+            dst_ads.push(":Zone.Identifier");
+            assert_eq!(std::fs::read(Path::new(&dst_ads)).unwrap(), motw_body);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

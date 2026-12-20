@@ -537,7 +537,12 @@ pub(crate) fn action_show_selection_info() {
 }
 
 pub(crate) fn action_properties() {
-    if with_state(|state| state.active_pane().is_virtual_network()).unwrap_or(false) {
+    if with_state(|state| {
+        let pane = state.active_pane();
+        pane.is_virtual_network() || pane.is_in_archive()
+    })
+    .unwrap_or(false)
+    {
         return;
     }
     let Some((hwnd, path, _, _)) = selected_single_entry(false) else {
@@ -563,7 +568,12 @@ pub(crate) fn action_properties() {
 }
 
 pub(crate) fn action_run_as_admin() {
-    if with_state(|state| state.active_pane().is_virtual_network()).unwrap_or(false) {
+    if with_state(|state| {
+        let pane = state.active_pane();
+        pane.is_virtual_network() || pane.is_in_archive()
+    })
+    .unwrap_or(false)
+    {
         return;
     }
     let Some((hwnd, path, _, _)) = selected_single_entry(true) else {
@@ -572,7 +582,8 @@ pub(crate) fn action_run_as_admin() {
 
     let verb = to_pcwstr("runas");
     let file = to_pcwstr(&path.to_string_lossy());
-    let dir_w = path.parent().map(|p| to_pcwstr(&p.to_string_lossy()));
+    let dir_w = super::super::wndproc::safe_shell_execute_dir(&path)
+        .map(|p| to_pcwstr(&p.to_string_lossy()));
     let dir_ptr = dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
 
     let mut sei = SHELLEXECUTEINFOW {

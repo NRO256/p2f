@@ -583,18 +583,43 @@ fn handle_custom_draw(side: PaneSide, lparam: LPARAM) -> LRESULT {
     }
 }
 
+pub(crate) fn should_auto_probe_shortcut_target(current_path: &Path, resolved: &Path) -> bool {
+    if !crate::fs::is_network_path(resolved) {
+        return true;
+    }
+    if !crate::fs::is_unc_share_path(current_path) {
+        return false;
+    }
+    crate::fs::network_server_name(current_path)
+        .zip(crate::fs::network_server_name(resolved))
+        .is_some_and(|(cur_srv, dst_srv)| cur_srv.eq_ignore_ascii_case(&dst_srv))
+}
+
+pub(crate) fn safe_shell_execute_dir(path: &Path) -> Option<&Path> {
+    if crate::fs::is_under_archive_preview_root(path) || crate::fs::is_network_path(path) {
+        return None;
+    }
+    path.parent()
+}
+
 pub(crate) fn handle_item_activated(side: PaneSide) {
     enum ActivatedOutcome {
         None,
         GoParent,
         NavigateDir(std::path::PathBuf),
         OpenFile(std::path::PathBuf),
+        ConfirmNetworkShortcut {
+            hwnd_main: HWND,
+            shortcut_path: std::path::PathBuf,
+            resolved_target: std::path::PathBuf,
+        },
         OpenArchiveFile(crate::fs::ArchiveLocation, String),
     }
 
     let outcome = with_state_mut(|state| {
         state.set_active_side_without_list_focus(side);
         state.status_notice = None;
+        let hwnd_main = state.hwnd_main;
 
         let target_info = {
             let pane = state.active_pane();
@@ -630,14 +655,16 @@ pub(crate) fn handle_item_activated(side: PaneSide) {
         }
 
         // フォルダや書庫へのショートカット（.lnk）はExplorerではなくP2F内で開く
-        // ただし、UNC共有上の.lnkが別ホストのUNCを指す場合は自動接続を避けOS既定へ委譲する
+        // ただし、ローカルまたは別ホストからネットワークパス（UNC）を指す .lnk は無確認自動 SMB 接続を防ぐため確認を挟む
         if let Some(resolved) = resolve_shortcut_target(&entry_path) {
-            let cross_host_unc = crate::fs::is_unc_share_path(&current_path)
-                && crate::fs::is_network_path(&resolved)
-                && crate::fs::network_server_name(&current_path)
-                    .zip(crate::fs::network_server_name(&resolved))
-                    .is_some_and(|(cur_srv, dst_srv)| !cur_srv.eq_ignore_ascii_case(&dst_srv));
-            if !cross_host_unc && crate::fs::is_navigable_path(&resolved) {
+            if !should_auto_probe_shortcut_target(&current_path, &resolved) {
+                return ActivatedOutcome::ConfirmNetworkShortcut {
+                    hwnd_main,
+                    shortcut_path: entry_path,
+                    resolved_target: resolved,
+                };
+            }
+            if crate::fs::is_navigable_path(&resolved) {
                 return ActivatedOutcome::NavigateDir(resolved);
             }
         }
@@ -653,6 +680,40 @@ pub(crate) fn handle_item_activated(side: PaneSide) {
             let _ = actions::navigate_pane_to(side, &target_dir, "フォルダ移動エラー", None, true);
         }
         ActivatedOutcome::OpenFile(path) => open_file_with_default_app(&path),
+        ActivatedOutcome::ConfirmNetworkShortcut {
+            hwnd_main,
+            shortcut_path,
+            resolved_target,
+        } => {
+            let msg = format!(
+                "ショートカットのリンク先がネットワークパスです。\n\nリンク先: {}\n\nこのネットワーク先へ接続して開きますか？",
+                resolved_target.display()
+            );
+            if !ask_confirm_default_no_dialog(
+                hwnd_main,
+                "ネットワークショートカットの確認",
+                &msg,
+                true,
+            ) {
+                with_state_mut(|state| {
+                    state.set_status_notice(
+                        "ネットワークショートカットを開く操作をキャンセルしました",
+                    );
+                });
+                return;
+            }
+            if crate::fs::is_virtual_network_path(&resolved_target) {
+                let _ = actions::navigate_pane_to(
+                    side,
+                    &resolved_target,
+                    "フォルダ移動エラー",
+                    None,
+                    true,
+                );
+            } else {
+                open_file_with_default_app(&shortcut_path);
+            }
+        }
         ActivatedOutcome::OpenArchiveFile(loc, name) => {
             actions::action_open_archive_file(&loc, &name);
         }
@@ -742,7 +803,7 @@ fn on_context_menu(hwnd_main: HWND, hwnd_target: HWND, lparam: LPARAM) -> bool {
 
 pub(crate) fn open_file_with_default_app(path: &Path) {
     let file_w = to_pcwstr(&path.to_string_lossy());
-    let dir_w = path.parent().map(|p| to_pcwstr(&p.to_string_lossy()));
+    let dir_w = safe_shell_execute_dir(path).map(|p| to_pcwstr(&p.to_string_lossy()));
     let dir_ptr = dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
 
     let res = unsafe {
@@ -769,6 +830,55 @@ pub(crate) fn open_file_with_default_app(path: &Path) {
         show_error_dialog(
             "ファイルの実行エラー",
             &format!("{detail}\n(コード: {res})"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{safe_shell_execute_dir, should_auto_probe_shortcut_target};
+    use crate::fs::archive_preview_root;
+    use std::path::Path;
+
+    #[test]
+    fn test_shortcut_network_auto_probe_and_safe_shell_dir() {
+        // ローカル→ローカルは自動探索可
+        assert!(should_auto_probe_shortcut_target(
+            Path::new(r"C:\Users\demo\Downloads"),
+            Path::new(r"C:\Work\Docs")
+        ));
+        // ローカル→UNC は無確認自動接続を禁止
+        assert!(!should_auto_probe_shortcut_target(
+            Path::new(r"C:\Users\demo\Downloads"),
+            Path::new(r"\\evil.example\share\dir")
+        ));
+        assert!(!should_auto_probe_shortcut_target(
+            Path::new(r"C:\Users\demo\Downloads"),
+            Path::new(r"\\SERVER01")
+        ));
+        // UNC→別ホスト UNC は禁止
+        assert!(!should_auto_probe_shortcut_target(
+            Path::new(r"\\NAS01\Share"),
+            Path::new(r"\\NAS02\Share\Sub")
+        ));
+        // 同一ホスト UNC→同一ホスト UNC は許可
+        assert!(should_auto_probe_shortcut_target(
+            Path::new(r"\\NAS01\Share"),
+            Path::new(r"\\nas01\Share\Sub")
+        ));
+
+        // ShellExecuteW の lpDirectory 安全化: 通常ローカルは親ディレクトリ、書庫一時展開と UNC は None
+        assert_eq!(
+            safe_shell_execute_dir(Path::new(r"C:\Work\doc.txt")),
+            Some(Path::new(r"C:\Work"))
+        );
+        assert_eq!(
+            safe_shell_execute_dir(Path::new(r"\\NAS01\Share\doc.txt")),
+            None
+        );
+        assert_eq!(
+            safe_shell_execute_dir(&archive_preview_root().join("abc").join("doc.txt")),
+            None
         );
     }
 }
