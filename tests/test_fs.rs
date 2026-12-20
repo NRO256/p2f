@@ -1406,4 +1406,101 @@ Modified = 2026-11-28 11:あ
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_overwrite_copy_cancel_preserves_existing_file() {
+        use p2f_lib::fs::{ConflictAction, TransferSession, copy_entry_with_progress};
+        use std::env::temp_dir;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let base = temp_dir().join("p2f_overwrite_cancel_preserve_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_file = src_dir.join("target.bin");
+        let dst_file = dst_dir.join("target.bin");
+        std::fs::write(&src_file, vec![0xAAu8; 1024 * 1024 + 128]).unwrap();
+        std::fs::write(&dst_file, b"original-important-data").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut session = TransferSession::new();
+        let mut chunks_seen = 0usize;
+        let stats = copy_entry_with_progress(
+            &src_file,
+            &dst_dir,
+            &mut session,
+            &cancel,
+            &mut |_, _| ConflictAction::Overwrite,
+            &mut |_, db, _| {
+                if db > 0 {
+                    chunks_seen += 1;
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .unwrap();
+
+        assert!(stats.cancelled);
+        assert_eq!(chunks_seen, 1);
+        assert_eq!(
+            std::fs::read(&dst_file).unwrap(),
+            b"original-important-data"
+        );
+        // 一時ファイルが残留していないことも確認
+        let leftovers: Vec<_> = std::fs::read_dir(&dst_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(leftovers.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_readonly_permanent_delete_and_reserved_name_spaces() {
+        use p2f_lib::fs::{
+            create_empty_file, delete_permanently_with_progress, validate_archive_entry_name,
+            validate_local_entry_name,
+        };
+        use std::env::temp_dir;
+        use std::sync::atomic::AtomicBool;
+
+        let base = temp_dir().join("p2f_phase1_ops_security_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 読み取り専用ファイルの完全削除が成功する
+        let ro_file = base.join("readonly.txt");
+        std::fs::write(&ro_file, b"protected").unwrap();
+        let mut perms = std::fs::metadata(&ro_file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_file, perms).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        assert!(delete_permanently_with_progress(&ro_file, &cancel, &mut |_, _, _| {}).unwrap());
+        assert!(!ro_file.exists());
+
+        // create_empty_file は既存ファイルを破壊せずエラーを返す
+        let existing = base.join("keep.txt");
+        std::fs::write(&existing, b"keep-body").unwrap();
+        assert!(create_empty_file(&base, "keep.txt").is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-body");
+
+        // ドット前空白付き Windows 予約名を拒否する
+        for bad in ["CON .txt", "nul   .log", "COM1 .dat", "LPT9  .bin"] {
+            assert!(
+                validate_local_entry_name(bad).is_err(),
+                "local should reject {bad:?}"
+            );
+            assert!(
+                validate_archive_entry_name(bad).is_err(),
+                "archive should reject {bad:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

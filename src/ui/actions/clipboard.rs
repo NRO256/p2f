@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::dialogs::run_with_progress_dialog;
+use super::super::ffi::HWND;
 use super::super::helpers::*;
 use super::super::state::{with_state, with_state_mut};
 use super::archive_transfer::{execute_local_to_archive_transfer, run_archive_extract_step};
@@ -203,6 +204,41 @@ fn classify_archive_cut_delete_result(
     }
 }
 
+fn check_archive_cut_to_archive_guard(
+    src_archive_path: &Path,
+    src_inner_paths: &[String],
+    dst_loc: &fs::ArchiveLocation,
+) -> Result<(), &'static str> {
+    if !fs::paths_equal_ignore_case(src_archive_path, &dst_loc.archive_path) {
+        return Ok(());
+    }
+    let dst_inner_norm = dst_loc.inner_dir.trim_matches('/');
+    for rel in src_inner_paths {
+        let rel_norm = rel.trim_matches('/');
+        let src_parent = rel_norm.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        if fs::components_equal_ignore_case(src_parent, dst_inner_norm) {
+            return Err("同一フォルダへの移動はできません。");
+        }
+        if !rel_norm.is_empty() && fs::archive_rel_is_same_or_descendant(rel_norm, dst_inner_norm) {
+            return Err("自分自身またはそのサブフォルダへ移動することはできません。");
+        }
+    }
+    Ok(())
+}
+
+fn clear_cut_clipboard_state(hwnd_main: HWND, clear_os_clipboard: bool) {
+    let mut prev_paths = Vec::new();
+    with_state_mut(|state| {
+        prev_paths = std::mem::take(&mut state.clipboard_paths);
+        state.is_cut_operation = false;
+        state.archive_cut_source = None;
+    });
+    cleanup_prev_clip_stage(&prev_paths, None);
+    if clear_os_clipboard {
+        clear_clipboard(hwnd_main);
+    }
+}
+
 pub(crate) fn action_paste() {
     let target_info =
         with_state(|state| (state.hwnd_main, state.active_pane().current_path.clone()));
@@ -267,8 +303,18 @@ pub(crate) fn action_paste() {
         None
     };
 
-    let report = if let Some(dst_loc) = fs::parse_archive_location(&dst_dir) {
+    let dst_archive_loc = fs::parse_archive_location(&dst_dir);
+    let dst_is_archive = dst_archive_loc.is_some();
+
+    let report = if let Some(dst_loc) = dst_archive_loc {
         if !guard_local_to_archive_add(&items, &dst_loc, "貼り付けエラー") {
+            return;
+        }
+        if let Some((ref src_arc_path, ref inner_paths)) = matching_archive_cut
+            && let Err(msg) =
+                check_archive_cut_to_archive_guard(src_arc_path, inner_paths, &dst_loc)
+        {
+            show_error_dialog("貼り付けエラー", msg);
             return;
         }
         let local_move = is_cut && matching_archive_cut.is_none();
@@ -290,10 +336,17 @@ pub(crate) fn action_paste() {
     };
 
     if report.first_error.is_some() || report.cancelled {
+        if matching_archive_cut.is_some()
+            && !dst_is_archive
+            && src_paths.iter().any(|p| !p.exists())
+        {
+            clear_cut_clipboard_state(hwnd_main, from_os_clipboard);
+        }
         finalize_transfer_report(&report, &paste_labels);
         return;
     }
 
+    let has_matching_archive_cut = matching_archive_cut.is_some();
     if let Some((src_arc_path, inner_paths)) = matching_archive_cut
         && report.total_skipped == 0
     {
@@ -318,6 +371,7 @@ pub(crate) fn action_paste() {
         match classify_archive_cut_delete_result(del_res) {
             ArchiveCutDeleteStatus::Completed => {}
             ArchiveCutDeleteStatus::Cancelled => {
+                clear_cut_clipboard_state(hwnd_main, from_os_clipboard);
                 with_state_mut(|state| {
                     state.set_status_notice(
                         "貼り付けは完了しましたが、元書庫からの削除をキャンセルしました",
@@ -326,6 +380,7 @@ pub(crate) fn action_paste() {
                 return;
             }
             ArchiveCutDeleteStatus::Failed(e) => {
+                clear_cut_clipboard_state(hwnd_main, from_os_clipboard);
                 show_error_dialog("切り取り元書庫の更新エラー", &e);
                 return;
             }
@@ -334,18 +389,14 @@ pub(crate) fn action_paste() {
 
     finalize_transfer_report(&report, &paste_labels);
 
-    // 切り取りが全件完了（スキップ・キャンセル・元書庫削除エラーなし）の場合のみクリップボードをクリア
-    if is_cut && report.total_skipped == 0 {
-        let mut prev_paths = Vec::new();
-        with_state_mut(|state| {
-            prev_paths = std::mem::take(&mut state.clipboard_paths);
-            state.is_cut_operation = false;
-            state.archive_cut_source = None;
-        });
-        cleanup_prev_clip_stage(&prev_paths, None);
-        if from_os_clipboard {
-            clear_clipboard(hwnd_main);
-        }
+    // 切り取りが全件完了、またはローカル貼り付けで一時ステージングファイルが移動済みになった場合はクリップボードをクリア
+    if is_cut
+        && (report.total_skipped == 0
+            || (has_matching_archive_cut
+                && !dst_is_archive
+                && src_paths.iter().any(|p| !p.exists())))
+    {
+        clear_cut_clipboard_state(hwnd_main, from_os_clipboard);
     }
 }
 
@@ -444,8 +495,12 @@ pub(crate) fn action_copy_full_paths() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArchiveCutDeleteStatus, classify_archive_cut_delete_result, find_clip_stage_root};
-    use crate::fs::ArchiveOutcome;
+    use super::{
+        ArchiveCutDeleteStatus, check_archive_cut_to_archive_guard,
+        classify_archive_cut_delete_result, find_clip_stage_root,
+    };
+    use crate::fs::{ArchiveLocation, ArchiveOutcome};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn test_archive_cut_delete_classification_and_stage_root() {
@@ -470,8 +525,63 @@ mod tests {
         let nested = stage.join("sub").join("a.txt");
         assert_eq!(find_clip_stage_root(&[nested]), Some(stage));
         assert_eq!(
-            find_clip_stage_root(&[std::path::PathBuf::from("C:\\work\\a.txt")]),
+            find_clip_stage_root(&[PathBuf::from("C:\\work\\a.txt")]),
             None
+        );
+    }
+
+    #[test]
+    fn test_check_archive_cut_to_archive_guard() {
+        let arc = Path::new("C:\\work\\data.zip");
+        let other_arc = Path::new("C:\\work\\other.zip");
+
+        // 同一書庫の同階層（ルート）は拒否
+        let dst_root = ArchiveLocation {
+            archive_path: PathBuf::from("c:\\WORK\\DATA.ZIP"),
+            inner_dir: String::new(),
+        };
+        assert!(
+            check_archive_cut_to_archive_guard(arc, &["a.txt".to_string()], &dst_root).is_err()
+        );
+
+        // 同一書庫の同階層（サブフォルダ・大文字小文字無視）は拒否
+        let dst_sub = ArchiveLocation {
+            archive_path: arc.to_path_buf(),
+            inner_dir: "Docs/Sub".to_string(),
+        };
+        assert!(
+            check_archive_cut_to_archive_guard(arc, &["docs/sub/note.txt".to_string()], &dst_sub)
+                .is_err()
+        );
+
+        // 同一書庫の切り取り元フォルダ自身および配下サブフォルダは拒否
+        let dst_self = ArchiveLocation {
+            archive_path: arc.to_path_buf(),
+            inner_dir: "docs".to_string(),
+        };
+        assert!(check_archive_cut_to_archive_guard(arc, &["Docs".to_string()], &dst_self).is_err());
+        assert!(check_archive_cut_to_archive_guard(arc, &["Docs".to_string()], &dst_sub).is_err());
+
+        // 同一書庫の別階層への移動は許可
+        let dst_other_dir = ArchiveLocation {
+            archive_path: arc.to_path_buf(),
+            inner_dir: "archive".to_string(),
+        };
+        assert!(
+            check_archive_cut_to_archive_guard(arc, &["Docs/note.txt".to_string()], &dst_other_dir)
+                .is_ok()
+        );
+        assert!(
+            check_archive_cut_to_archive_guard(arc, &["Docs/Sub".to_string()], &dst_root).is_ok()
+        );
+
+        // 別書庫への移動は同階層名でも許可
+        let dst_diff_arc = ArchiveLocation {
+            archive_path: other_arc.to_path_buf(),
+            inner_dir: String::new(),
+        };
+        assert!(
+            check_archive_cut_to_archive_guard(arc, &["a.txt".to_string()], &dst_diff_arc).is_ok()
         );
     }
 }

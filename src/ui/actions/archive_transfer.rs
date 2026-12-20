@@ -21,12 +21,19 @@ fn build_archive_existing_map(raw_entries: &[fs::RawArchiveEntry]) -> HashMap<St
     map
 }
 
-struct ArchiveStageCollector<'a> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StageOutcome {
+    staged_any: bool,
+    all_staged: bool,
+}
+
+struct ArchiveStageCollector<'a, FC, FP> {
     session: &'a mut fs::TransferSession,
-    reporter: &'a ProgressReporter,
+    cancel: &'a std::sync::atomic::AtomicBool,
     dst_loc: &'a fs::ArchiveLocation,
     existing_map: &'a HashMap<String, bool>,
-    is_move: bool,
+    on_conflict: FC,
+    on_progress: FP,
     completed_items: usize,
     skipped_items: usize,
     cancelled: bool,
@@ -34,16 +41,26 @@ struct ArchiveStageCollector<'a> {
     dirs_to_remove_if_empty: Vec<PathBuf>,
 }
 
-impl ArchiveStageCollector<'_> {
+impl<FC, FP> ArchiveStageCollector<'_, FC, FP>
+where
+    FC: FnMut(&Path, &Path) -> fs::ConflictAction,
+    FP: FnMut(&str),
+{
     fn collect_entry(
         &mut self,
         src: &Path,
         stage_dst: &Path,
         archive_rel: &str,
-    ) -> Result<bool, String> {
-        if self.cancelled || self.session.is_cancelled() || self.reporter.is_cancelled() {
+    ) -> Result<StageOutcome, String> {
+        if self.cancelled
+            || self.session.is_cancelled()
+            || self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+        {
             self.cancelled = true;
-            return Ok(false);
+            return Ok(StageOutcome {
+                staged_any: false,
+                all_staged: false,
+            });
         }
 
         let meta = std::fs::symlink_metadata(src).map_err(|e| format!("操作元の参照失敗: {e}"))?;
@@ -73,22 +90,24 @@ impl ArchiveStageCollector<'_> {
         stage_dst: &Path,
         archive_rel: &str,
         rel_lower: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<StageOutcome, String> {
         if self.existing_map.get(rel_lower) == Some(&false) {
             return Err(format!(
                 "書庫内に同名のファイルが存在するためフォルダを統合できません: {archive_rel}"
             ));
         }
-        std::fs::create_dir_all(stage_dst)
-            .map_err(|e| format!("ステージングフォルダ作成失敗: {e}"))?;
 
         let entries = std::fs::read_dir(src).map_err(|e| format!("フォルダ読み込み失敗: {e}"))?;
         let mut child_count = 0usize;
+        let mut staged_any = false;
         let mut had_child_skip = false;
         for entry_res in entries {
-            if self.cancelled || self.reporter.is_cancelled() {
+            if self.cancelled || self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 self.cancelled = true;
-                return Ok(false);
+                return Ok(StageOutcome {
+                    staged_any,
+                    all_staged: false,
+                });
             }
             let entry = entry_res.map_err(|e| format!("項目読み込み失敗: {e}"))?;
             child_count += 1;
@@ -96,18 +115,35 @@ impl ArchiveStageCollector<'_> {
             let child_name = entry.file_name();
             let child_stage = stage_dst.join(&child_name);
             let child_rel = format!("{archive_rel}/{}", child_name.to_string_lossy());
-            let staged_child = self.collect_entry(&child_src, &child_stage, &child_rel)?;
-            if !staged_child {
+            let child_out = self.collect_entry(&child_src, &child_stage, &child_rel)?;
+            staged_any |= child_out.staged_any;
+            if !child_out.all_staged {
                 had_child_skip = true;
+            }
+            if self.cancelled {
+                return Ok(StageOutcome {
+                    staged_any,
+                    all_staged: false,
+                });
             }
         }
         if child_count == 0 {
+            std::fs::create_dir_all(stage_dst)
+                .map_err(|e| format!("ステージングフォルダ作成失敗: {e}"))?;
             self.completed_items += 1;
+            self.dirs_to_remove_if_empty.push(src.to_path_buf());
+            return Ok(StageOutcome {
+                staged_any: true,
+                all_staged: true,
+            });
         }
         if !had_child_skip {
             self.dirs_to_remove_if_empty.push(src.to_path_buf());
         }
-        Ok(child_count == 0 || !had_child_skip)
+        Ok(StageOutcome {
+            staged_any,
+            all_staged: !had_child_skip,
+        })
     }
 
     fn collect_file(
@@ -117,7 +153,7 @@ impl ArchiveStageCollector<'_> {
         archive_rel: &str,
         name: &str,
         rel_lower: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<StageOutcome, String> {
         if let Some(&existing_is_dir) = self.existing_map.get(rel_lower) {
             if existing_is_dir {
                 return Err(format!(
@@ -130,19 +166,22 @@ impl ArchiveStageCollector<'_> {
                 .join(archive_rel.replace('/', "\\"));
             let action = self
                 .session
-                .resolve_conflict(src, &virtual_dst, &mut |s, d| {
-                    self.reporter
-                        .ask_overwrite(s.to_path_buf(), d.to_path_buf(), self.is_move)
-                });
+                .resolve_conflict(src, &virtual_dst, &mut self.on_conflict);
             match action {
                 fs::ConflictAction::Overwrite | fs::ConflictAction::OverwriteAll => {}
                 fs::ConflictAction::Skip => {
                     self.skipped_items += 1;
-                    return Ok(false);
+                    return Ok(StageOutcome {
+                        staged_any: false,
+                        all_staged: false,
+                    });
                 }
                 fs::ConflictAction::Cancel => {
                     self.cancelled = true;
-                    return Ok(false);
+                    return Ok(StageOutcome {
+                        staged_any: false,
+                        all_staged: false,
+                    });
                 }
             }
         }
@@ -151,16 +190,14 @@ impl ArchiveStageCollector<'_> {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("ステージングフォルダ作成失敗: {e}"))?;
         }
-        self.reporter.update(
-            &format!("準備中: {name}"),
-            "書庫追加用に準備しています...",
-            250,
-            1000,
-        );
+        (self.on_progress)(name);
         std::fs::copy(src, stage_dst).map_err(|e| format!("一時コピー失敗: {e}"))?;
         self.completed_items += 1;
         self.files_to_remove.push(src.to_path_buf());
-        Ok(true)
+        Ok(StageOutcome {
+            staged_any: true,
+            all_staged: true,
+        })
     }
 }
 
@@ -209,10 +246,20 @@ fn stage_and_add_to_archive(
     let mut session = fs::TransferSession::new();
     let mut collector = ArchiveStageCollector {
         session: &mut session,
-        reporter,
+        cancel: reporter.cancel_flag(),
         dst_loc,
         existing_map: &existing_map,
-        is_move,
+        on_conflict: |s: &Path, d: &Path| {
+            reporter.ask_overwrite(s.to_path_buf(), d.to_path_buf(), is_move)
+        },
+        on_progress: |name: &str| {
+            reporter.update(
+                &format!("準備中: {name}"),
+                "書庫追加用に準備しています...",
+                250,
+                1000,
+            );
+        },
         completed_items: 0,
         skipped_items: 0,
         cancelled: false,
@@ -225,8 +272,8 @@ fn stage_and_add_to_archive(
         let stage_dst = stage.path().join(name);
         let arc_rel = dst_loc.join_inner(name);
         match collector.collect_entry(src_path, &stage_dst, &arc_rel) {
-            Ok(_) => {
-                if stage_dst.exists() {
+            Ok(outcome) => {
+                if outcome.staged_any && stage_dst.exists() {
                     staged_top_items.push(stage_dst);
                     report.last_completed_name = Some(name.clone());
                 }
@@ -598,4 +645,86 @@ pub(super) fn execute_archive_to_archive_transfer(
         },
     )
     .unwrap_or_else(BatchTransferReport::cancelled_default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ArchiveStageCollector, StageOutcome, build_archive_existing_map};
+    use crate::fs::{ArchiveLocation, ConflictAction, RawArchiveEntry, TransferSession};
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn test_archive_stage_collector_skips_empty_dir_creation_when_all_children_skipped() {
+        let base = std::env::temp_dir().join("p2f_stage_collector_skip_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_pack = base.join("src").join("pack");
+        let src_empty = base.join("src").join("empty_dir");
+        let stage_root = base.join("stage");
+        std::fs::create_dir_all(&src_pack).unwrap();
+        std::fs::create_dir_all(&src_empty).unwrap();
+        std::fs::create_dir_all(&stage_root).unwrap();
+        std::fs::write(src_pack.join("dup.txt"), b"new").unwrap();
+
+        let existing = build_archive_existing_map(&[RawArchiveEntry {
+            path: "pack/dup.txt".to_string(),
+            is_dir: false,
+            size: 3,
+            modified_str: String::new(),
+            modified_ms: 0,
+            is_hidden: false,
+            attr_str: String::new(),
+        }]);
+        let dst_loc = ArchiveLocation {
+            archive_path: base.join("target.zip"),
+            inner_dir: String::new(),
+        };
+        let cancel = AtomicBool::new(false);
+        let mut session = TransferSession::new();
+        let mut collector = ArchiveStageCollector {
+            session: &mut session,
+            cancel: &cancel,
+            dst_loc: &dst_loc,
+            existing_map: &existing,
+            on_conflict: |_: &Path, _: &Path| ConflictAction::Skip,
+            on_progress: |_: &str| {},
+            completed_items: 0,
+            skipped_items: 0,
+            cancelled: false,
+            files_to_remove: Vec::new(),
+            dirs_to_remove_if_empty: Vec::new(),
+        };
+
+        // 全子ファイルスキップ時はステージングフォルダ自体を作成しない
+        let stage_pack = stage_root.join("pack");
+        let out_pack = collector
+            .collect_entry(&src_pack, &stage_pack, "pack")
+            .unwrap();
+        assert_eq!(
+            out_pack,
+            StageOutcome {
+                staged_any: false,
+                all_staged: false,
+            }
+        );
+        assert!(!stage_pack.exists());
+        assert_eq!(collector.skipped_items, 1);
+
+        // 元が空フォルダの場合はステージングフォルダを作成する
+        let stage_empty = stage_root.join("empty_dir");
+        let out_empty = collector
+            .collect_entry(&src_empty, &stage_empty, "empty_dir")
+            .unwrap();
+        assert_eq!(
+            out_empty,
+            StageOutcome {
+                staged_any: true,
+                all_staged: true,
+            }
+        );
+        assert!(stage_empty.is_dir());
+        assert_eq!(collector.completed_items, 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

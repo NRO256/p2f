@@ -180,6 +180,30 @@ where
     }
 }
 
+fn is_self_compress_target(item_names: &[String], archive_name: &str) -> bool {
+    item_names
+        .iter()
+        .any(|name| fs::components_equal_ignore_case(name, archive_name))
+}
+
+fn validate_extract_destination(dst_dir: &Path) -> Result<(), &'static str> {
+    if fs::is_virtual_network_path(dst_dir) {
+        return Err(
+            "ネットワーク一覧やサーバー一覧へは展開できません。共有フォルダを指定してください。",
+        );
+    }
+    if fs::is_under_archive_preview_root(dst_dir) {
+        return Err("入れ子書庫（一時展開先）配下へは展開できません。");
+    }
+    if fs::parse_archive_location(dst_dir).is_some() {
+        return Err("書庫ファイル内へ直接展開することはできません。");
+    }
+    if dst_dir.is_file() {
+        return Err("展開先に同名のファイルが存在するためフォルダを作成できません。");
+    }
+    Ok(())
+}
+
 pub(crate) fn action_zip_compress() {
     let info = with_state(|state| {
         let pane = state.active_pane();
@@ -225,6 +249,13 @@ pub(crate) fn action_zip_compress() {
     let archive_name = fs::normalize_archive_filename(&input_name);
     if let Err(e) = fs::validate_archive_entry_name(&archive_name) {
         show_error_dialog("書庫圧縮エラー", &e);
+        return;
+    }
+    if is_self_compress_target(&item_names, &archive_name) {
+        show_error_dialog(
+            "書庫圧縮エラー",
+            "選択した項目自身と同じ名前の書庫へ圧縮することはできません。",
+        );
         return;
     }
     let dst_archive = current_dir.join(&archive_name);
@@ -350,11 +381,8 @@ pub(crate) fn action_zip_extract() {
         current_dir.join(raw_target)
     };
 
-    if dst_dir.is_file() {
-        show_error_dialog(
-            "書庫展開エラー",
-            "展開先に同名のファイルが存在するためフォルダを作成できません。",
-        );
+    if let Err(msg) = validate_extract_destination(&dst_dir) {
+        show_error_dialog("書庫展開エラー", msg);
         return;
     }
 
@@ -382,8 +410,10 @@ pub(crate) fn action_zip_extract() {
 
 #[cfg(test)]
 mod tests {
-    use super::default_archive_name;
-    use crate::fs::{is_archive_file_name, normalize_archive_filename};
+    use super::{default_archive_name, is_self_compress_target, validate_extract_destination};
+    use crate::fs::{
+        NETWORK_ROOT_STR, archive_preview_root, is_archive_file_name, normalize_archive_filename,
+    };
     use std::path::Path;
 
     #[test]
@@ -409,6 +439,25 @@ mod tests {
                 Path::new("C:\\Work")
             ),
             "Work.zip"
+        );
+    }
+
+    #[test]
+    fn test_self_compress_and_extract_destination_guards() {
+        assert!(is_self_compress_target(
+            &["Data.zip".to_string(), "note.txt".to_string()],
+            "data.zip"
+        ));
+        assert!(!is_self_compress_target(
+            &["note.txt".to_string()],
+            "data.zip"
+        ));
+
+        assert!(validate_extract_destination(Path::new(NETWORK_ROOT_STR)).is_err());
+        assert!(validate_extract_destination(Path::new(r"\\SERVER01")).is_err());
+        assert!(
+            validate_extract_destination(&archive_preview_root().join("nested").join("out"))
+                .is_err()
         );
     }
 }

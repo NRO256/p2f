@@ -163,8 +163,8 @@ pub fn format_size(bytes: u64) -> String {
     buf
 }
 
-fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
+pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -239,7 +239,17 @@ pub fn create_empty_file(parent: &Path, name: &str) -> Result<PathBuf, String> {
     let valid_name = validate_local_entry_name(name)?;
     let target = parent.join(valid_name);
     ensure_target_absent(&target)?;
-    fs::File::create(&target).map_err(|e| format!("ファイル作成失敗: {e}"))?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                "同名のファイルまたはフォルダが既に存在します".to_string()
+            } else {
+                format!("ファイル作成失敗: {e}")
+            }
+        })?;
     Ok(target)
 }
 
@@ -378,7 +388,21 @@ where
         on_progress(&name, 0, 1);
     } else {
         let size = meta.len();
-        fs::remove_file(path).map_err(|e| format!("ファイル削除失敗: {e}"))?;
+        if let Err(e) = fs::remove_file(path) {
+            const FILE_ATTRIBUTE_READONLY: u32 = 0x01;
+            let is_readonly_regular =
+                !ft.is_symlink() && (meta.file_attributes() & FILE_ATTRIBUTE_READONLY) != 0;
+            if e.kind() == std::io::ErrorKind::PermissionDenied && is_readonly_regular {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                fs::set_permissions(path, perms)
+                    .map_err(|pe| format!("読み取り専用属性の解除失敗: {pe}"))?;
+                fs::remove_file(path).map_err(|re| format!("ファイル削除失敗: {re}"))?;
+            } else {
+                return Err(format!("ファイル削除失敗: {e}"));
+            }
+        }
         on_progress(&name, size, 1);
     }
 

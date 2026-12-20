@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub fn estimate_operation_totals(
     paths: &[PathBuf],
@@ -272,6 +272,56 @@ struct TransferCtx<'a, F, P> {
     on_progress: &'a mut P,
 }
 
+struct TempCopyFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempCopyFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn defuse(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempCopyFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn create_temp_copy_file(dst: &Path) -> Result<(TempCopyFileGuard, fs::File), String> {
+    static COPY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = COPY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".p2f_copy_{pid}_{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((TempCopyFileGuard::new(tmp_path), file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("コピー先を作成できません: {e}")),
+        }
+    }
+    Err("コピー先の一時ファイルを作成できませんでした".to_string())
+}
+
 fn copy_file_chunked<P>(
     src: &Path,
     dst: &Path,
@@ -288,15 +338,13 @@ where
     }
     let mut src_file = fs::File::open(src).map_err(|e| format!("コピー元を開けません: {e}"))?;
     let mtime = src_file.metadata().ok().and_then(|m| m.modified().ok());
-    let mut dst_file =
-        fs::File::create(dst).map_err(|e| format!("コピー先を作成できません: {e}"))?;
+    let (mut tmp_guard, mut dst_file) = create_temp_copy_file(dst)?;
 
     on_progress(display_name, 0, 0);
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             drop(dst_file);
-            let _ = fs::remove_file(dst);
             return Ok(false);
         }
 
@@ -307,17 +355,25 @@ where
             break;
         }
 
-        if let Err(e) = dst_file.write_all(&buf[..read_len]) {
-            drop(dst_file);
-            let _ = fs::remove_file(dst);
-            return Err(format!("書き込み失敗: {e}"));
-        }
+        dst_file
+            .write_all(&buf[..read_len])
+            .map_err(|e| format!("書き込み失敗: {e}"))?;
         on_progress(display_name, read_len as u64, 0);
     }
 
+    dst_file.flush().map_err(|e| format!("書き込み失敗: {e}"))?;
     if let Some(time) = mtime {
         let _ = dst_file.set_modified(time);
     }
+    drop(dst_file);
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+
+    super::move_file_replace_existing(tmp_guard.path(), dst)
+        .map_err(|e| format!("コピー先の置換失敗: {e}"))?;
+    tmp_guard.defuse();
 
     Ok(true)
 }
@@ -387,6 +443,38 @@ where
     Ok(stats)
 }
 
+fn try_fast_move_dir_with<E, P>(
+    src: &Path,
+    dst: &Path,
+    name: &str,
+    cancel: &AtomicBool,
+    estimate_fn: E,
+    on_progress: &mut P,
+) -> Option<TransferStats>
+where
+    E: FnOnce(&Path, &AtomicBool) -> (usize, u64),
+    P: FnMut(&str, u64, usize),
+{
+    let (est_items, est_bytes) = estimate_fn(src, cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return Some(TransferStats {
+            completed_items: 0,
+            skipped_items: 0,
+            cancelled: true,
+        });
+    }
+    if fs::rename(src, dst).is_ok() {
+        let count = est_items.max(1);
+        on_progress(name, est_bytes, count);
+        return Some(TransferStats {
+            completed_items: count,
+            skipped_items: 0,
+            cancelled: false,
+        });
+    }
+    None
+}
+
 fn transfer_dir_with<F, P>(
     src: &Path,
     dst: &Path,
@@ -419,15 +507,20 @@ where
             }
         }
         Err(_) => {
-            if is_move {
-                let (est_items, est_bytes) =
-                    estimate_operation_totals(&[src.to_path_buf()], ctx.cancel, 10_000);
-                if fs::rename(src, dst).is_ok() {
-                    let count = est_items.max(1);
-                    (ctx.on_progress)(&name, est_bytes, count);
-                    stats.completed_items = count;
-                    return Ok(stats);
+            if is_move
+                && let Some(fast_stats) = try_fast_move_dir_with(
+                    src,
+                    dst,
+                    &name,
+                    ctx.cancel,
+                    |p, c| estimate_operation_totals(&[p.to_path_buf()], c, 10_000),
+                    ctx.on_progress,
+                )
+            {
+                if fast_stats.cancelled {
+                    ctx.session.cancelled = true;
                 }
+                return Ok(fast_stats);
             }
             fs::create_dir_all(dst).map_err(|e| format!("フォルダ作成失敗: {e}"))?;
         }
@@ -605,5 +698,41 @@ mod tests {
             Path::new("C:\\Work"),
             Path::new("C:\\Work\\Docs")
         ));
+    }
+
+    #[test]
+    fn test_fast_move_dir_aborts_when_cancelled_during_estimate() {
+        let base = std::env::temp_dir().join("p2f_fast_move_cancel_test");
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src_dir");
+        let dst = base.join("dst_dir");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"keep").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut progress_called = false;
+        let stats = try_fast_move_dir_with(
+            &src,
+            &dst,
+            "src_dir",
+            &cancel,
+            |_, c| {
+                // 見積もり中にキャンセルが立ったケースを再現
+                c.store(true, Ordering::SeqCst);
+                (2, 4)
+            },
+            &mut |_, _, _| {
+                progress_called = true;
+            },
+        )
+        .expect("cancelled fast move should return Some(stats)");
+
+        assert!(stats.cancelled);
+        assert_eq!(stats.completed_items, 0);
+        assert!(!progress_called);
+        assert!(src.exists(), "src must remain intact when cancelled");
+        assert!(!dst.exists(), "dst must not be created by rename");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
