@@ -238,6 +238,7 @@ impl AppConfig {
     }
 
     pub fn parse_from_str(content: &str, verify_panes_exist: bool) -> Self {
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
         let mut config = Self::default();
         let mut sort = PendingSortSettings::default();
 
@@ -556,5 +557,14 @@ window_maximized=yes
 
         assert_eq!(default_bookmark_name(Path::new(r"\\NAS01")), "NAS01");
         assert_eq!(default_bookmark_name(Path::new(r"\\NAS01\Share")), "Share");
+    }
+
+    #[test]
+    fn test_config_parse_with_utf8_bom() {
+        let bom_ini = "\u{feff}left_path=C:\\BomLeft\nright_path=D:\\BomRight\nshow_hidden=false\n";
+        let cfg = AppConfig::parse_from_str(bom_ini, false);
+        assert_eq!(cfg.left_path, PathBuf::from(r"C:\BomLeft"));
+        assert_eq!(cfg.right_path, PathBuf::from(r"D:\BomRight"));
+        assert!(!cfg.show_hidden);
     }
 }

@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use super::super::controls::apply_font_to_controls;
 use super::super::ffi::*;
@@ -12,7 +12,34 @@ use super::{
 struct WaitDialogState {
     closed: Arc<AtomicBool>,
     done_flag: Arc<AtomicBool>,
+    target_hwnd: Arc<Mutex<Option<HWND>>>,
     cancelled: bool,
+}
+
+fn clear_target_hwnd(target_hwnd: &Mutex<Option<HWND>>) {
+    let mut guard = target_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+struct WaitFinishGuard {
+    closed: Arc<AtomicBool>,
+    done_flag: Arc<AtomicBool>,
+    target_hwnd: Arc<Mutex<Option<HWND>>>,
+}
+
+impl Drop for WaitFinishGuard {
+    fn drop(&mut self) {
+        self.done_flag.store(true, Ordering::Release);
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let guard = self.target_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hwnd) = *guard {
+            unsafe {
+                PostMessageW(hwnd, WM_APP_WORKER_WAKEUP, 0, 0);
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -36,6 +63,7 @@ unsafe extern "system" fn wait_dlg_wnd_proc(
                 WAIT_DLG_STATE.with(|s| {
                     if let Some(st) = s.borrow().as_ref() {
                         st.closed.store(true, Ordering::Release);
+                        clear_target_hwnd(&st.target_hwnd);
                     }
                 });
                 close_dialog(hwnd);
@@ -49,6 +77,7 @@ unsafe extern "system" fn wait_dlg_wnd_proc(
                     if let Some(st) = s.borrow_mut().as_mut() {
                         st.cancelled = true;
                         st.closed.store(true, Ordering::Release);
+                        clear_target_hwnd(&st.target_hwnd);
                     }
                 });
                 close_dialog(hwnd);
@@ -61,6 +90,7 @@ unsafe extern "system" fn wait_dlg_wnd_proc(
                 if let Some(st) = s.borrow_mut().as_mut() {
                     st.cancelled = true;
                     st.closed.store(true, Ordering::Release);
+                    clear_target_hwnd(&st.target_hwnd);
                 }
             });
             close_dialog(hwnd);
@@ -70,6 +100,7 @@ unsafe extern "system" fn wait_dlg_wnd_proc(
             WAIT_DLG_STATE.with(|s| {
                 if let Some(st) = s.borrow().as_ref() {
                     st.closed.store(true, Ordering::Release);
+                    clear_target_hwnd(&st.target_hwnd);
                 }
             });
             0
@@ -140,33 +171,38 @@ where
 
     let closed = Arc::new(AtomicBool::new(false));
     let done_flag = Arc::new(AtomicBool::new(false));
+    let target_hwnd = Arc::new(Mutex::new(Some(hwnd_dlg)));
     let (tx, rx) = mpsc::channel::<T>();
 
     WAIT_DLG_STATE.with(|s| {
         *s.borrow_mut() = Some(WaitDialogState {
             closed: Arc::clone(&closed),
             done_flag: Arc::clone(&done_flag),
+            target_hwnd: Arc::clone(&target_hwnd),
             cancelled: false,
         });
     });
 
     let worker_closed = Arc::clone(&closed);
     let worker_done = Arc::clone(&done_flag);
+    let worker_target = Arc::clone(&target_hwnd);
     std::thread::spawn(move || {
+        let _finish_guard = WaitFinishGuard {
+            closed: Arc::clone(&worker_closed),
+            done_flag: worker_done,
+            target_hwnd: worker_target,
+        };
         let result = worker(&worker_closed);
         if !worker_closed.load(Ordering::Acquire) {
             let _ = tx.send(result);
-            worker_done.store(true, Ordering::Release);
-            if !worker_closed.load(Ordering::Acquire) {
-                unsafe {
-                    PostMessageW(hwnd_dlg, WM_APP_WORKER_WAKEUP, 0, 0);
-                }
-            }
         }
     });
 
     set_dialog_def_id(IDCANCEL);
     run_modal_message_loop(hwnd_dlg, hwnd_parent, hfont, h_cancel, prev_focus);
+
+    closed.store(true, Ordering::Release);
+    clear_target_hwnd(&target_hwnd);
 
     let cancelled = WAIT_DLG_STATE.with(|s| s.borrow_mut().take().is_some_and(|st| st.cancelled));
 

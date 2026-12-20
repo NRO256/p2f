@@ -218,7 +218,17 @@ pub(super) fn run_modal_message_loop(
         |dlg: HWND| unsafe { IsWindow(dlg) != 0 && GetWindowLongPtrW(dlg, GWLP_USERDATA) == 0 };
 
     let mut msg = MSG::default();
-    while is_open(hwnd_dlg) && unsafe { GetMessageW(&mut msg, 0, 0, 0) } > 0 {
+    let mut quit_code: Option<i32> = None;
+    while is_open(hwnd_dlg) {
+        let ret = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
+        if ret == 0 {
+            quit_code = Some(msg.wParam as i32);
+            break;
+        }
+        if ret < 0 {
+            break;
+        }
+
         if unsafe { IsDialogMessageW(hwnd_dlg, &raw const msg) } != 0 {
             if !is_open(hwnd_dlg) {
                 break;
@@ -252,6 +262,9 @@ pub(super) fn run_modal_message_loop(
             SetFocus(prev_focus);
         } else if hwnd_parent != 0 {
             SetFocus(hwnd_parent);
+        }
+        if let Some(code) = quit_code {
+            PostQuitMessage(code);
         }
     }
 }

@@ -56,20 +56,21 @@ pub(crate) fn action_rename() {
         &old_name,
         !is_dir, // ファイルの場合は拡張子を除いた部分を初期選択
     ) {
-        if new_name == old_name {
+        let trimmed_name = new_name.trim();
+        if trimmed_name == old_name {
             return;
         }
 
         let res = if let Some(loc) = archive_loc {
-            fs::rename_in_archive(&loc, &old_name, &new_name)
+            fs::rename_in_archive(&loc, &old_name, trimmed_name)
         } else {
-            fs::rename_entry(&old_path, &new_name).map(|_| ())
+            fs::rename_entry(&old_path, trimmed_name).map(|_| ())
         };
         match res {
             Ok(()) => {
-                refresh_both_if_same(Some(&new_name));
+                refresh_both_if_same(Some(trimmed_name));
                 with_state_mut(|state| {
-                    state.set_status_notice(format!("名前を「{new_name}」に変更しました"));
+                    state.set_status_notice(format!("名前を「{trimmed_name}」に変更しました"));
                 });
                 play_completion_sound();
             }
@@ -99,29 +100,30 @@ fn create_new_entry(
     let Some(name) = prompt_input(hwnd_main, title, label, default_name, select_name_only) else {
         return;
     };
+    let trimmed_name = name.trim();
 
     let res = if let Some(loc) = fs::parse_archive_location(&cur_dir) {
         if is_folder {
-            fs::create_folder_in_archive(&loc, &name)
+            fs::create_folder_in_archive(&loc, trimmed_name)
         } else {
-            fs::create_empty_file_in_archive(&loc, &name)
+            fs::create_empty_file_in_archive(&loc, trimmed_name)
         }
     } else if is_folder {
-        fs::create_folder(&cur_dir, &name)
+        fs::create_folder(&cur_dir, trimmed_name)
     } else {
-        fs::create_empty_file(&cur_dir, &name)
+        fs::create_empty_file(&cur_dir, trimmed_name)
     };
 
     match res {
         Ok(_) => {
-            refresh_both_if_same(Some(&name));
+            refresh_both_if_same(Some(trimmed_name));
             let kind = if is_folder {
                 "フォルダ"
             } else {
                 "ファイル"
             };
             with_state_mut(|state| {
-                state.set_status_notice(format!("{kind}「{name}」を作成しました"));
+                state.set_status_notice(format!("{kind}「{trimmed_name}」を作成しました"));
             });
             play_completion_sound();
         }

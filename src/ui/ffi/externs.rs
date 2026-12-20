@@ -53,7 +53,14 @@ unsafe extern "system" {
     pub(crate) fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     pub(crate) fn IsWindow(hWnd: HWND) -> BOOL;
     pub(crate) fn IsChild(hWndParent: HWND, hWnd: HWND) -> BOOL;
-    pub(crate) fn IsZoomed(hWnd: HWND) -> BOOL;
+    pub(crate) fn GetWindowPlacement(hWnd: HWND, lpwndpl: *mut WINDOWPLACEMENT) -> BOOL;
+    pub(crate) fn SetTimer(
+        hWnd: HWND,
+        nIDEvent: usize,
+        uElapse: UINT,
+        lpTimerFunc: *mut std::ffi::c_void,
+    ) -> usize;
+    pub(crate) fn KillTimer(hWnd: HWND, uIDEvent: usize) -> BOOL;
     pub(crate) fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub(crate) fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub(crate) fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;

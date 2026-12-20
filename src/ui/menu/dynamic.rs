@@ -9,6 +9,14 @@ use super::defs::{
     append_flagged_items, drive_letter_to_cmd_id, menu_flag,
 };
 
+fn escape_menu_ampersands(text: &str) -> String {
+    if text.contains('&') {
+        text.replace('&', "&&")
+    } else {
+        text.to_string()
+    }
+}
+
 fn current_drive_letter(path: &Path) -> Option<char> {
     let s = path.to_string_lossy();
     let mut chars = s.chars();
@@ -61,9 +69,10 @@ pub(super) fn rebuild_drive_menu(h_popup: HMENU) {
         let label = if drive.label.is_empty() {
             format!("&{}: ({}){size_suffix}", drive.letter, drive.kind_label)
         } else {
+            let safe_label = escape_menu_ampersands(&drive.label);
             format!(
                 "&{}: {} ({}){size_suffix}",
-                drive.letter, drive.label, drive.kind_label
+                drive.letter, safe_label, drive.kind_label
             )
         };
         let flags = if current_letter == Some(drive.letter) {
@@ -126,16 +135,18 @@ pub(super) fn rebuild_bookmark_menu(h_popup: HMENU) {
         .take(crate::config::MAX_BOOKMARKS)
         .enumerate()
     {
+        let safe_name = escape_menu_ampersands(&bm.name);
+        let safe_path = escape_menu_ampersands(&bm.path.to_string_lossy());
         let label = if idx < 9 {
             format!(
                 "&{}: {} ({})\tCtrl+{}",
                 idx + 1,
-                bm.name,
-                bm.path.to_string_lossy(),
+                safe_name,
+                safe_path,
                 idx + 1
             )
         } else {
-            format!("{}. {} ({})", idx + 1, bm.name, bm.path.to_string_lossy())
+            format!("{}. {} ({})", idx + 1, safe_name, safe_path)
         };
         let label_w = to_pcwstr(&label);
         unsafe {
@@ -157,7 +168,9 @@ pub(super) fn rebuild_bookmark_menu(h_popup: HMENU) {
                 .take(crate::config::MAX_BOOKMARKS)
                 .enumerate()
             {
-                let label = format!("{} ({})", bm.name, bm.path.to_string_lossy());
+                let safe_name = escape_menu_ampersands(&bm.name);
+                let safe_path = escape_menu_ampersands(&bm.path.to_string_lossy());
+                let label = format!("{safe_name} ({safe_path})");
                 let label_w = to_pcwstr(&label);
                 AppendMenuW(
                     h_del_menu,
@@ -169,5 +182,18 @@ pub(super) fn rebuild_bookmark_menu(h_popup: HMENU) {
             let del_title = to_pcwstr("個別削除(&D)");
             AppendMenuW(h_popup, MF_POPUP, h_del_menu as usize, del_title.as_ptr());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_menu_ampersands;
+
+    #[test]
+    fn test_escape_menu_ampersands() {
+        assert_eq!(escape_menu_ampersands("Normal"), "Normal");
+        assert_eq!(escape_menu_ampersands("R&D"), "R&&D");
+        assert_eq!(escape_menu_ampersands(r"C:\A&B\C&D"), r"C:\A&&B\C&&D");
+        assert_eq!(escape_menu_ampersands("&&"), "&&&&");
     }
 }

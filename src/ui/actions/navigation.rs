@@ -221,7 +221,13 @@ pub(crate) fn action_go_back() {
         LoadOutcome::Cancelled(notice) => {
             with_state_mut(|state| state.set_status_notice(notice));
         }
-        LoadOutcome::Failed(e) => show_error_dialog("履歴移動エラー", &e),
+        LoadOutcome::Failed(e) => {
+            with_state_mut(|state| {
+                state.pane_mut(side).discard_back_target(&target);
+                state.update_title_and_status();
+            });
+            show_error_dialog("履歴移動エラー", &e);
+        }
     }
 }
 
@@ -251,7 +257,13 @@ pub(crate) fn action_go_forward() {
         LoadOutcome::Cancelled(notice) => {
             with_state_mut(|state| state.set_status_notice(notice));
         }
-        LoadOutcome::Failed(e) => show_error_dialog("履歴移動エラー", &e),
+        LoadOutcome::Failed(e) => {
+            with_state_mut(|state| {
+                state.pane_mut(side).discard_forward_target(&target);
+                state.update_title_and_status();
+            });
+            show_error_dialog("履歴移動エラー", &e);
+        }
     }
 }
 

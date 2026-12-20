@@ -335,23 +335,33 @@ fn paint_pane_focus_frame(hwnd_main: HWND, hdc: HDC, hwnd_edit: HWND, hwnd_list:
     }
 }
 
+fn extract_window_placement_dims(wp: &WINDOWPLACEMENT) -> (bool, Option<i32>, Option<i32>) {
+    let maximized = wp.showCmd == SW_SHOWMAXIMIZED
+        || (wp.showCmd == SW_SHOWMINIMIZED && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
+    let w = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+    let h = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+    let width = (crate::config::MIN_WINDOW_WIDTH..=crate::config::MAX_WINDOW_DIM)
+        .contains(&w)
+        .then_some(w);
+    let height = (crate::config::MIN_WINDOW_HEIGHT..=crate::config::MAX_WINDOW_DIM)
+        .contains(&h)
+        .then_some(h);
+    (maximized, width, height)
+}
+
 fn capture_window_placement(hwnd: HWND, state: &mut super::state::AppState) {
     if hwnd == 0 {
         return;
     }
-    let zoomed = unsafe { IsZoomed(hwnd) != 0 };
-    state.window_maximized = zoomed;
-    if !zoomed {
-        let mut rc = RECT::default();
-        if unsafe { GetWindowRect(hwnd, &raw mut rc) } != 0 {
-            let w = rc.right - rc.left;
-            let h = rc.bottom - rc.top;
-            if (crate::config::MIN_WINDOW_WIDTH..=crate::config::MAX_WINDOW_DIM).contains(&w) {
-                state.window_width = w;
-            }
-            if (crate::config::MIN_WINDOW_HEIGHT..=crate::config::MAX_WINDOW_DIM).contains(&h) {
-                state.window_height = h;
-            }
+    let mut wp = WINDOWPLACEMENT::default();
+    if unsafe { GetWindowPlacement(hwnd, &raw mut wp) } != 0 {
+        let (maximized, width, height) = extract_window_placement_dims(&wp);
+        state.window_maximized = maximized;
+        if let Some(w) = width {
+            state.window_width = w;
+        }
+        if let Some(h) = height {
+            state.window_height = h;
         }
     }
 }
@@ -501,14 +511,15 @@ fn on_notify(_hwnd: HWND, lparam: LPARAM) -> LRESULT {
             0
         }
         LVN_ITEMCHANGED => {
-            // 選択変更（フォーカス移動時はステータスバーのみ更新し、スクリーンリーダーの読み上げ競合を防ぐためタイトルは変更しない）
+            // 選択変更・解除（フォーカス移動時はステータスバーのみ更新し、スクリーンリーダーの読み上げ競合を防ぐためタイトルは変更しない）
             let nmlv = unsafe { &*(lparam as *const NMLISTVIEW) };
             if (nmlv.uChanged & LVIF_STATE) != 0
-                && (nmlv.uNewState & (LVIS_SELECTED | LVIS_FOCUSED)) != 0
+                && ((nmlv.uNewState ^ nmlv.uOldState) & (LVIS_SELECTED | LVIS_FOCUSED)) != 0
             {
                 with_state_mut(|state| {
                     if state.active_side == side {
-                        if nmlv.iItem >= 0 {
+                        if nmlv.iItem >= 0 && (nmlv.uNewState & (LVIS_SELECTED | LVIS_FOCUSED)) != 0
+                        {
                             state.active_pane_mut().cursor_idx = nmlv.iItem as usize;
                         }
                         state.status_notice = None;
@@ -836,9 +847,84 @@ pub(crate) fn open_file_with_default_app(path: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{safe_shell_execute_dir, should_auto_probe_shortcut_target};
+    use super::super::ffi::{
+        RECT, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT,
+        WPF_RESTORETOMAXIMIZED,
+    };
+    use super::{
+        extract_window_placement_dims, safe_shell_execute_dir, should_auto_probe_shortcut_target,
+    };
     use crate::fs::archive_preview_root;
     use std::path::Path;
+
+    #[test]
+    fn test_window_placement_dims_and_minimized_maximized_preservation() {
+        assert_eq!(std::mem::size_of::<WINDOWPLACEMENT>(), 44);
+
+        let normal = WINDOWPLACEMENT {
+            showCmd: SW_SHOWNORMAL as u32,
+            rcNormalPosition: RECT {
+                left: 100,
+                top: 80,
+                right: 1200,
+                bottom: 800,
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_window_placement_dims(&normal),
+            (false, Some(1100), Some(720))
+        );
+
+        let maximized = WINDOWPLACEMENT {
+            showCmd: SW_SHOWMAXIMIZED,
+            rcNormalPosition: RECT {
+                left: 50,
+                top: 50,
+                right: 1050,
+                bottom: 700,
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_window_placement_dims(&maximized),
+            (true, Some(1000), Some(650))
+        );
+
+        // 最大化状態から最小化した場合も maximized = true と通常サイズを保持する
+        let minimized_from_max = WINDOWPLACEMENT {
+            showCmd: SW_SHOWMINIMIZED,
+            flags: WPF_RESTORETOMAXIMIZED,
+            rcNormalPosition: RECT {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 760,
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_window_placement_dims(&minimized_from_max),
+            (true, Some(1280), Some(760))
+        );
+
+        // 通常状態から最小化した場合は maximized = false
+        let minimized_from_normal = WINDOWPLACEMENT {
+            showCmd: SW_SHOWMINIMIZED,
+            flags: 0,
+            rcNormalPosition: RECT {
+                left: 0,
+                top: 0,
+                right: 900,
+                bottom: 600,
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_window_placement_dims(&minimized_from_normal),
+            (false, Some(900), Some(600))
+        );
+    }
 
     #[test]
     fn test_shortcut_network_auto_probe_and_safe_shell_dir() {

@@ -131,6 +131,30 @@ impl Pane {
         self.history_forward.last().cloned()
     }
 
+    pub(crate) fn discard_back_target(&mut self, target: &Path) -> bool {
+        if self
+            .history_back
+            .last()
+            .is_some_and(|p| fs::paths_equal_ignore_case(p, target))
+        {
+            self.history_back.pop();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn discard_forward_target(&mut self, target: &Path) -> bool {
+        if self
+            .history_forward
+            .last()
+            .is_some_and(|p| fs::paths_equal_ignore_case(p, target))
+        {
+            self.history_forward.pop();
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn commit_go_back(
         &mut self,
         target: &Path,
@@ -629,5 +653,32 @@ mod tests {
 
         pane.apply_filter(Some("alpha".to_string()));
         assert_eq!(pane.visible_actionable_count(), 1);
+    }
+
+    #[test]
+    fn test_discard_invalid_history_targets() {
+        use super::Pane;
+        use std::path::Path;
+
+        let mut pane = Pane::new(PathBuf::from(r"C:\Current"));
+        pane.history_back = vec![PathBuf::from(r"C:\Valid"), PathBuf::from(r"C:\Deleted")];
+        pane.history_forward = vec![
+            PathBuf::from(r"C:\NextValid"),
+            PathBuf::from(r"C:\MissingFwd"),
+        ];
+
+        // 一致しないパスは除去しない
+        assert!(!pane.discard_back_target(Path::new(r"C:\Other")));
+        assert_eq!(pane.history_back.len(), 2);
+
+        // 大文字小文字を無視して末尾の無効パスを除去し、次の有効パスへ進める
+        assert!(pane.discard_back_target(Path::new(r"c:\deleted")));
+        assert_eq!(pane.peek_back_target(), Some(PathBuf::from(r"C:\Valid")));
+
+        assert!(pane.discard_forward_target(Path::new(r"C:\MISSINGFWD")));
+        assert_eq!(
+            pane.peek_forward_target(),
+            Some(PathBuf::from(r"C:\NextValid"))
+        );
     }
 }

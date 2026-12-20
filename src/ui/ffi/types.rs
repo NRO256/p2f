@@ -367,6 +367,30 @@ pub(crate) struct MINMAXINFO {
 
 #[repr(C)]
 #[allow(dead_code)]
+pub(crate) struct WINDOWPLACEMENT {
+    pub length: UINT,
+    pub flags: UINT,
+    pub showCmd: UINT,
+    pub ptMinPosition: POINT,
+    pub ptMaxPosition: POINT,
+    pub rcNormalPosition: RECT,
+}
+
+impl Default for WINDOWPLACEMENT {
+    fn default() -> Self {
+        Self {
+            length: std::mem::size_of::<Self>() as UINT,
+            flags: 0,
+            showCmd: 0,
+            ptMinPosition: POINT::default(),
+            ptMaxPosition: POINT::default(),
+            rcNormalPosition: RECT::default(),
+        }
+    }
+}
+
+#[repr(C)]
+#[allow(dead_code)]
 pub(crate) struct MONITORINFO {
     pub cbSize: DWORD,
     pub rcMonitor: RECT,

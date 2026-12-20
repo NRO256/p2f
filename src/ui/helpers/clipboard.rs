@@ -32,6 +32,28 @@ impl Drop for ClipboardGuard {
     }
 }
 
+fn retry_open_clipboard_with<F>(mut open_fn: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    const MAX_ATTEMPTS: usize = 3;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(15);
+
+    for attempt in 0..MAX_ATTEMPTS {
+        if open_fn() {
+            return true;
+        }
+        if attempt + 1 < MAX_ATTEMPTS {
+            std::thread::sleep(RETRY_DELAY);
+        }
+    }
+    false
+}
+
+fn open_clipboard_with_retry(hwnd: HWND) -> bool {
+    retry_open_clipboard_with(|| unsafe { OpenClipboard(hwnd) != 0 })
+}
+
 unsafe fn alloc_global_from_slice<T: Copy>(
     slice: &[T],
     flags: UINT,
@@ -62,7 +84,7 @@ pub(crate) fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> Result<(), Strin
     let wide = to_pcwstr(text);
     let mem_guard = unsafe { alloc_global_from_slice(&wide, GMEM_MOVEABLE)? };
 
-    if unsafe { OpenClipboard(hwnd) } == 0 {
+    if !open_clipboard_with_retry(hwnd) {
         return Err("クリップボードを開けませんでした。".to_string());
     }
     let _clip_guard = ClipboardGuard;
@@ -138,7 +160,7 @@ pub(crate) fn copy_files_to_clipboard(
         alloc_global_from_slice(&effect.to_le_bytes(), GMEM_MOVEABLE | GMEM_ZEROINIT).ok()
     };
 
-    if unsafe { OpenClipboard(hwnd) } == 0 {
+    if !open_clipboard_with_retry(hwnd) {
         return Err("クリップボードを開けませんでした。".to_string());
     }
     let _clip_guard = ClipboardGuard;
@@ -196,7 +218,7 @@ pub(crate) fn read_files_from_clipboard(hwnd: HWND) -> Option<(Vec<PathBuf>, boo
     if !has_clipboard_files() {
         return None;
     }
-    if unsafe { OpenClipboard(hwnd) } == 0 {
+    if !open_clipboard_with_retry(hwnd) {
         return None;
     }
     let _clip_guard = ClipboardGuard;
@@ -231,7 +253,7 @@ pub(crate) fn read_files_from_clipboard(hwnd: HWND) -> Option<(Vec<PathBuf>, boo
 }
 
 pub(crate) fn clear_clipboard(hwnd: HWND) {
-    if unsafe { OpenClipboard(hwnd) } != 0 {
+    if open_clipboard_with_retry(hwnd) {
         let _clip_guard = ClipboardGuard;
         unsafe {
             EmptyClipboard();
@@ -258,8 +280,25 @@ pub(crate) fn format_paths_for_clipboard(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_dropfiles_payload, format_paths_for_clipboard};
+    use super::{build_dropfiles_payload, format_paths_for_clipboard, retry_open_clipboard_with};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn test_retry_open_clipboard_with() {
+        let mut attempts = 0usize;
+        assert!(retry_open_clipboard_with(|| {
+            attempts += 1;
+            attempts == 3
+        }));
+        assert_eq!(attempts, 3);
+
+        let mut fail_attempts = 0usize;
+        assert!(!retry_open_clipboard_with(|| {
+            fail_attempts += 1;
+            false
+        }));
+        assert_eq!(fail_attempts, 3);
+    }
 
     #[test]
     fn test_format_paths_for_clipboard() {

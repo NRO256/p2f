@@ -36,6 +36,9 @@ enum ProgressWorkerEvent {
     Finished,
 }
 
+const TIMER_PROGRESS_FLUSH: usize = 1;
+const PROGRESS_TEXT_THROTTLE_MS: u64 = 120;
+
 struct ProgressUiState {
     hwnd_detail: HWND,
     hwnd_summary: HWND,
@@ -47,6 +50,8 @@ struct ProgressUiState {
     finished: bool,
     last_text_update: Instant,
     has_drawn_initial_text: bool,
+    deferred_text: Option<(String, String)>,
+    timer_armed: bool,
 }
 
 #[derive(Clone)]
@@ -253,6 +258,8 @@ where
             finished: false,
             last_text_update: Instant::now(),
             has_drawn_initial_text: false,
+            deferred_text: None,
+            timer_armed: false,
         });
     });
 
@@ -274,6 +281,7 @@ where
     });
 
     run_modal_message_loop(hwnd_dlg, hwnd_parent, hfont, h_cancel, prev_focus);
+    cancel_flag.store(true, Ordering::Release);
     PROGRESS_UI_STATE.with(|s| *s.borrow_mut() = None);
 
     let _ = join_handle.join();
@@ -283,6 +291,23 @@ where
 fn apply_progress_text_update(ui: &ProgressUiState, detail: &str, summary: &str) {
     set_window_text(ui.hwnd_detail, detail);
     set_window_text(ui.hwnd_summary, summary);
+}
+
+fn disarm_progress_flush_timer(hwnd: HWND, ui: &mut ProgressUiState) {
+    if ui.timer_armed {
+        unsafe {
+            KillTimer(hwnd, TIMER_PROGRESS_FLUSH);
+        }
+        ui.timer_armed = false;
+    }
+}
+
+fn flush_progress_text(hwnd: HWND, ui: &mut ProgressUiState, detail: &str, summary: &str) {
+    disarm_progress_flush_timer(hwnd, ui);
+    ui.deferred_text = None;
+    apply_progress_text_update(ui, detail, summary);
+    ui.last_text_update = Instant::now();
+    ui.has_drawn_initial_text = true;
 }
 
 fn request_progress_cancel(hwnd_dlg: HWND, ui: &ProgressUiState) {
@@ -370,6 +395,34 @@ unsafe extern "system" fn progress_wnd_proc(
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_TIMER => {
+            if wparam == TIMER_PROGRESS_FLUSH {
+                PROGRESS_UI_STATE.with(|s| {
+                    if let Ok(mut guard) = s.try_borrow_mut()
+                        && let Some(ui) = guard.as_mut()
+                    {
+                        disarm_progress_flush_timer(hwnd, ui);
+                        if let Some((detail, summary)) = ui.deferred_text.take() {
+                            apply_progress_text_update(ui, &detail, &summary);
+                            ui.last_text_update = Instant::now();
+                            ui.has_drawn_initial_text = true;
+                        }
+                    }
+                });
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_DESTROY => {
+            PROGRESS_UI_STATE.with(|s| {
+                if let Ok(mut guard) = s.try_borrow_mut()
+                    && let Some(ui) = guard.as_mut()
+                {
+                    disarm_progress_flush_timer(hwnd, ui);
+                }
+            });
+            0
+        }
         WM_APP_WORKER_WAKEUP => {
             let Some(mut ui) = PROGRESS_UI_STATE.with(|s| s.borrow_mut().take()) else {
                 return 0;
@@ -397,9 +450,9 @@ unsafe extern "system" fn progress_wnd_proc(
                             unsafe {
                                 SendMessageW(ui.hwnd_progress, PBM_SETPOS, px as WPARAM, 0);
                             }
-                            apply_progress_text_update(&ui, &d, &sum);
-                            ui.last_text_update = Instant::now();
-                            ui.has_drawn_initial_text = true;
+                            flush_progress_text(hwnd, &mut ui, &d, &sum);
+                        } else if let Some((d, sum)) = ui.deferred_text.take() {
+                            flush_progress_text(hwnd, &mut ui, &d, &sum);
                         }
                         let act = prompt_overwrite_confirm(hwnd, &src, &dst, is_move);
                         if act == ConflictAction::Cancel {
@@ -424,13 +477,30 @@ unsafe extern "system" fn progress_wnd_proc(
                     SendMessageW(ui.hwnd_progress, PBM_SETPOS, percent_x10 as WPARAM, 0);
                 }
                 let now = Instant::now();
-                if !ui.has_drawn_initial_text
-                    || now.duration_since(ui.last_text_update) >= Duration::from_millis(120)
+                if ui.finished
+                    || !ui.has_drawn_initial_text
+                    || now.duration_since(ui.last_text_update)
+                        >= Duration::from_millis(PROGRESS_TEXT_THROTTLE_MS)
                 {
-                    apply_progress_text_update(&ui, &detail, &summary);
-                    ui.last_text_update = now;
-                    ui.has_drawn_initial_text = true;
+                    flush_progress_text(hwnd, &mut ui, &detail, &summary);
+                } else {
+                    ui.deferred_text = Some((detail, summary));
+                    if !ui.timer_armed {
+                        let armed = unsafe {
+                            SetTimer(
+                                hwnd,
+                                TIMER_PROGRESS_FLUSH,
+                                PROGRESS_TEXT_THROTTLE_MS as UINT,
+                                std::ptr::null_mut(),
+                            )
+                        };
+                        ui.timer_armed = armed != 0;
+                    }
                 }
+            } else if ui.finished
+                && let Some((detail, summary)) = ui.deferred_text.take()
+            {
+                flush_progress_text(hwnd, &mut ui, &detail, &summary);
             }
 
             let should_destroy = ui.finished;

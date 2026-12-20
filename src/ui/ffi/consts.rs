@@ -91,6 +91,7 @@ pub(crate) const WM_NOTIFY: UINT = 0x004E;
 pub(crate) const WM_KEYDOWN: UINT = 0x0100;
 pub(crate) const WM_SYSKEYDOWN: UINT = 0x0104;
 pub(crate) const WM_COMMAND: UINT = 0x0111;
+pub(crate) const WM_TIMER: UINT = 0x0113;
 pub(crate) const WM_INITMENUPOPUP: UINT = 0x0117;
 pub(crate) const WM_CTLCOLOREDIT: UINT = 0x0133;
 pub(crate) const WM_DROPFILES: UINT = 0x0233;
@@ -104,8 +105,11 @@ pub(crate) const DM_SETDEFID: UINT = WM_USER + 1;
 pub(crate) const DC_HASDEFID: usize = 0x534B;
 
 pub(crate) const SW_SHOWNORMAL: i32 = 1;
+pub(crate) const SW_SHOWMINIMIZED: UINT = 2;
+pub(crate) const SW_SHOWMAXIMIZED: UINT = 3;
 pub(crate) const SW_MAXIMIZE: i32 = 3;
 pub(crate) const SW_SHOW: i32 = 5;
+pub(crate) const WPF_RESTORETOMAXIMIZED: UINT = 0x0002;
 pub(crate) const CW_USEDEFAULT: i32 = 0x8000_0000_u32 as i32;
 
 pub(crate) const COLOR_WINDOW: i32 = 5;
