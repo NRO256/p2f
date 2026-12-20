@@ -34,15 +34,32 @@ unsafe extern "system" {
         lpTotalNumberOfBytes: *mut u64,
         lpTotalNumberOfFreeBytes: *mut u64,
     ) -> i32;
-    fn SetErrorMode(uMode: u32) -> u32;
+    fn SetThreadErrorMode(dwNewMode: u32, lpOldMode: *mut u32) -> i32;
 }
 
-struct ErrorModeGuard(u32);
+struct ThreadErrorModeGuard {
+    prev_mode: u32,
+    active: bool,
+}
 
-impl Drop for ErrorModeGuard {
+impl ThreadErrorModeGuard {
+    fn new(new_mode: u32) -> Self {
+        let mut prev_mode: u32 = 0;
+        let ok = unsafe { SetThreadErrorMode(new_mode, &raw mut prev_mode) };
+        Self {
+            prev_mode,
+            active: ok != 0,
+        }
+    }
+}
+
+impl Drop for ThreadErrorModeGuard {
     fn drop(&mut self) {
-        unsafe {
-            SetErrorMode(self.0);
+        if self.active {
+            let mut ignored: u32 = 0;
+            unsafe {
+                SetThreadErrorMode(self.prev_mode, &raw mut ignored);
+            }
         }
     }
 }
@@ -97,8 +114,7 @@ pub fn query_disk_space(path: &Path) -> Option<(u64, u64)> {
         }
     };
 
-    let prev_mode = unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
-    let _guard = ErrorModeGuard(prev_mode);
+    let _guard = ThreadErrorModeGuard::new(SEM_FAILCRITICALERRORS);
     with_wide_z(&target.to_string_lossy(), query_disk_space_wide)
 }
 
@@ -114,8 +130,7 @@ pub(crate) fn drive_type_label(drive_type: u32) -> &'static str {
 }
 
 pub(crate) fn list_drives() -> Vec<DriveInfo> {
-    let prev_mode = unsafe { SetErrorMode(SEM_FAILCRITICALERRORS) };
-    let _guard = ErrorModeGuard(prev_mode);
+    let _guard = ThreadErrorModeGuard::new(SEM_FAILCRITICALERRORS);
 
     let mask = unsafe { GetLogicalDrives() };
     let mut drives = Vec::new();
@@ -195,5 +210,8 @@ mod tests {
             assert!(total > 0);
             assert!(free <= total);
         }
+        let drives = list_drives();
+        assert!(!drives.is_empty());
+        assert!(drives.iter().any(|d| d.letter.is_ascii_uppercase()));
     }
 }

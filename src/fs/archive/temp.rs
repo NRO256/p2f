@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const STILL_ACTIVE: u32 = 259;
@@ -14,18 +15,71 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
 }
 
+fn next_temp_dir_token() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    // PID と組み合わせた 64bit 数値トークン（cleanup_stale_p2f_temp_dirs の u64 判定と互換）
+    (nanos.wrapping_mul(1_000_003) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_add(seq)
+}
+
+fn remove_temp_dir_safely(path: &Path) {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            let _ = fs::remove_dir(path);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+        return;
+    }
+    if ft.is_dir() {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
 pub struct TempDirGuard {
     path: PathBuf,
 }
 
 impl TempDirGuard {
     pub fn new(prefix: &str) -> Result<Self, String> {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        Self::new_in(&std::env::temp_dir(), prefix)
+    }
+
+    pub fn new_in(base_dir: &Path, prefix: &str) -> Result<Self, String> {
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("{prefix}_{pid}_{id}"));
-        fs::create_dir_all(&path).map_err(|e| format!("一時作業フォルダを作成できません: {e}"))?;
-        Ok(Self { path })
+        Self::new_in_with_tokens(base_dir, prefix, pid, next_temp_dir_token)
+    }
+
+    fn new_in_with_tokens<F>(
+        base_dir: &Path,
+        prefix: &str,
+        pid: u32,
+        mut token_gen: F,
+    ) -> Result<Self, String>
+    where
+        F: FnMut() -> u64,
+    {
+        for _ in 0..64 {
+            let token = token_gen();
+            let path = base_dir.join(format!("{prefix}_{pid}_{token}"));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("一時作業フォルダを作成できません: {e}")),
+            }
+        }
+        Err("一時作業フォルダの作成に失敗しました（名前衝突上限超過）".to_string())
     }
 
     pub fn path(&self) -> &Path {
@@ -35,7 +89,7 @@ impl TempDirGuard {
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        remove_temp_dir_safely(&self.path);
     }
 }
 
@@ -46,6 +100,7 @@ const STALE_TEMP_PREFIXES_WITH_SEQ: &[&str] = &[
     "p2f_tar_add_stage_",
     "p2f_tar_del_stage_",
     "p2f_tar_rn_stage_",
+    "p2f_7z_rn_cwd_",
     "p2f_arc_mkdir_",
     "p2f_arc_mkfile_",
     "p2f_arc_stage_",
@@ -95,19 +150,14 @@ fn is_process_alive(pid: u32) -> bool {
 
 pub fn cleanup_p2f_temp_dirs_in(base_temp_dir: &Path, pid: u32) {
     let preview_dir = archive_preview_root_in(base_temp_dir, pid);
-    if preview_dir.exists() {
-        let _ = fs::remove_dir_all(&preview_dir);
-    }
+    remove_temp_dir_safely(&preview_dir);
 
     let clip_prefix = format!("p2f_clip_{pid}_");
     if let Ok(entries) = fs::read_dir(base_temp_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             if name.to_string_lossy().starts_with(&clip_prefix) {
-                let p = entry.path();
-                if p.is_dir() {
-                    let _ = fs::remove_dir_all(&p);
-                }
+                remove_temp_dir_safely(&entry.path());
             }
         }
     }
@@ -118,9 +168,7 @@ where
     F: FnMut(u32) -> bool,
 {
     let legacy_preview = base_temp_dir.join("p2f_archive_preview");
-    if legacy_preview.is_dir() {
-        let _ = fs::remove_dir_all(&legacy_preview);
-    }
+    remove_temp_dir_safely(&legacy_preview);
 
     let Ok(entries) = fs::read_dir(base_temp_dir) else {
         return;
@@ -132,10 +180,7 @@ where
             continue;
         };
         if !is_pid_alive(pid) {
-            let p = entry.path();
-            if p.is_dir() {
-                let _ = fs::remove_dir_all(&p);
-            }
+            remove_temp_dir_safely(&entry.path());
         }
     }
 }
@@ -164,5 +209,33 @@ mod tests {
         );
         assert_eq!(extract_pid_from_temp_dir_name("p2f_archive_preview"), None);
         assert_eq!(extract_pid_from_temp_dir_name("p2f_unrelated_dir"), None);
+    }
+
+    #[test]
+    fn test_temp_dir_guard_avoids_existing_collision() {
+        let base = std::env::temp_dir().join("p2f_temp_guard_collision_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let pre_existing = base.join("p2f_add_stage_777_1");
+        fs::create_dir(&pre_existing).unwrap();
+        fs::write(pre_existing.join("keep.txt"), b"keep").unwrap();
+
+        let mut seq = 0u64;
+        let guard = TempDirGuard::new_in_with_tokens(&base, "p2f_add_stage", 777, || {
+            seq += 1;
+            seq
+        })
+        .expect("should skip colliding name 1 and create 2");
+
+        assert_eq!(guard.path(), base.join("p2f_add_stage_777_2"));
+        assert!(guard.path().is_dir());
+        assert_eq!(fs::read(pre_existing.join("keep.txt")).unwrap(), b"keep");
+        let created_path = guard.path().to_path_buf();
+        drop(guard);
+        assert!(!created_path.exists());
+        assert!(pre_existing.exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

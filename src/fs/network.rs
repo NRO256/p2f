@@ -262,6 +262,16 @@ pub(crate) fn is_hidden_share(name: &str, share_type: u32) -> bool {
     name.ends_with('$') || (share_type & STYPE_SPECIAL) != 0
 }
 
+pub(crate) fn is_safe_share_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if name.contains(['\\', '/', '\0']) || name.chars().any(char::is_control) {
+        return false;
+    }
+    true
+}
+
 fn merge_unique_server_names(sources: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut result: Vec<String> = Vec::new();
@@ -555,10 +565,19 @@ fn to_wide_z(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain([0]).collect()
 }
 
-fn collect_wnet_servers_for_scope(scope: u32, out: &mut Vec<String>) {
+fn collect_wnet_servers_for_scope(scope: u32, cancel: &AtomicBool, out: &mut Vec<String>) {
     const RESOURCETYPE_DISK: u32 = 0x0000_0001;
     const NO_ERROR: u32 = 0;
     const ERROR_MORE_DATA: u32 = 234;
+    const MAX_WNET_BUF_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_WNET_ITERS: usize = 1024;
+    const WORD_SIZE: usize = std::mem::size_of::<u64>();
+    const NR_SIZE: usize = std::mem::size_of::<NETRESOURCEW>();
+    const _: () = assert!(std::mem::align_of::<u64>() >= std::mem::align_of::<NETRESOURCEW>());
+
+    if cancel.load(Ordering::Acquire) {
+        return;
+    }
 
     let mut h_enum: isize = 0;
     let open_ret = unsafe { WNetOpenEnumW(scope, RESOURCETYPE_DISK, 0, null(), &raw mut h_enum) };
@@ -567,10 +586,15 @@ fn collect_wnet_servers_for_scope(scope: u32, out: &mut Vec<String>) {
     }
     let _guard = WNetEnumGuard(h_enum);
 
-    let mut buf = vec![0u8; 16 * 1024];
-    loop {
+    // NETRESOURCEW (8バイト整列) のアライメント要件を満たすため u64 スライスをバッファに使用
+    let mut buf = vec![0u64; (16 * 1024) / WORD_SIZE];
+    for _ in 0..MAX_WNET_ITERS {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        let cur_byte_len = buf.len() * WORD_SIZE;
         let mut count: u32 = u32::MAX;
-        let mut buf_size: u32 = buf.len() as u32;
+        let mut buf_size: u32 = cur_byte_len as u32;
         let ret = unsafe {
             WNetEnumResourceW(
                 h_enum,
@@ -579,15 +603,21 @@ fn collect_wnet_servers_for_scope(scope: u32, out: &mut Vec<String>) {
                 &raw mut buf_size,
             )
         };
-        if ret == ERROR_MORE_DATA && (buf_size as usize) > buf.len() {
-            buf.resize(buf_size as usize, 0);
+        if ret == ERROR_MORE_DATA {
+            let req_bytes = buf_size as usize;
+            if req_bytes <= cur_byte_len || req_bytes > MAX_WNET_BUF_BYTES {
+                break;
+            }
+            buf.resize(req_bytes.div_ceil(WORD_SIZE), 0);
             continue;
         }
         if ret != NO_ERROR || count == 0 {
             break;
         }
-        let items_ptr = buf.as_ptr() as *const NETRESOURCEW;
-        for i in 0..(count as usize) {
+        let max_items = cur_byte_len / NR_SIZE;
+        let item_count = (count as usize).min(max_items);
+        let items_ptr = buf.as_ptr().cast::<NETRESOURCEW>();
+        for i in 0..item_count {
             let item = unsafe { &*items_ptr.add(i) };
             let remote = unsafe { wide_ptr_to_string(item.lpRemoteName) };
             if let Some(server) = network_server_name(Path::new(&remote)) {
@@ -797,8 +827,8 @@ pub fn list_network_computers_cancellable(
     const RESOURCE_REMEMBERED: u32 = 0x0000_0003;
 
     let mut raw_servers: Vec<String> = Vec::new();
-    collect_wnet_servers_for_scope(RESOURCE_CONNECTED, &mut raw_servers);
-    collect_wnet_servers_for_scope(RESOURCE_REMEMBERED, &mut raw_servers);
+    collect_wnet_servers_for_scope(RESOURCE_CONNECTED, cancel, &mut raw_servers);
+    collect_wnet_servers_for_scope(RESOURCE_REMEMBERED, cancel, &mut raw_servers);
     collect_shell_network_computers(cancel, &mut raw_servers);
 
     let servers = merge_unique_server_names(raw_servers);
@@ -819,10 +849,14 @@ pub fn list_network_computers_cancellable(
     Ok(entries)
 }
 
-pub fn list_server_shares(server: &str) -> Result<Vec<FileEntry>, DirectoryLoadError> {
+pub fn list_server_shares(
+    server: &str,
+    cancel: &AtomicBool,
+) -> Result<Vec<FileEntry>, DirectoryLoadError> {
     const NERR_SUCCESS: u32 = 0;
     const ERROR_MORE_DATA: u32 = 234;
     const MAX_PREFERRED_LENGTH: u32 = u32::MAX;
+    const MAX_SHARE_ENUM_ITERS: usize = 1024;
 
     let server_unc = format!(r"\\{server}");
     let server_w = to_wide_z(&server_unc);
@@ -831,7 +865,12 @@ pub fn list_server_shares(server: &str) -> Result<Vec<FileEntry>, DirectoryLoadE
         vec![FileEntry::new_parent_dir(PathBuf::from(NETWORK_ROOT_STR))];
     let mut resume_handle: u32 = 0;
 
-    loop {
+    for _ in 0..MAX_SHARE_ENUM_ITERS {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+
+        let prev_resume = resume_handle;
         let mut buf_ptr: *mut u8 = null_mut();
         let mut entries_read: u32 = 0;
         let mut total_entries: u32 = 0;
@@ -864,7 +903,7 @@ pub fn list_server_shares(server: &str) -> Result<Vec<FileEntry>, DirectoryLoadE
                     continue;
                 }
                 let share_name = unsafe { wide_ptr_to_string(info.shi1_netname) };
-                if share_name.is_empty() {
+                if !is_safe_share_name(&share_name) {
                     continue;
                 }
                 let hidden = is_hidden_share(&share_name, info.shi1_type);
@@ -883,6 +922,9 @@ pub fn list_server_shares(server: &str) -> Result<Vec<FileEntry>, DirectoryLoadE
         }
 
         if ret != ERROR_MORE_DATA {
+            break;
+        }
+        if entries_read == 0 && resume_handle == prev_resume {
             break;
         }
     }
@@ -1056,6 +1098,17 @@ mod tests {
         assert!(is_hidden_share("ADMIN$", 0x8000_0000));
         assert!(is_hidden_share("HiddenShare$", 0));
         assert!(is_hidden_share("Special", 0x8000_0000));
+
+        assert!(is_safe_share_name("SharedDocs"));
+        assert!(is_safe_share_name("Share$"));
+        assert!(is_safe_share_name("日本語 共有"));
+        assert!(!is_safe_share_name(""));
+        assert!(!is_safe_share_name("."));
+        assert!(!is_safe_share_name(".."));
+        assert!(!is_safe_share_name("../x"));
+        assert!(!is_safe_share_name(r"a\b"));
+        assert!(!is_safe_share_name("bad\x00share"));
+        assert!(!is_safe_share_name("bad\nshare"));
     }
 
     #[test]

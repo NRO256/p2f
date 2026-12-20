@@ -1636,4 +1636,138 @@ Modified = 2026-11-28 11:あ
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_phase3_dst_junction_rejected_and_temp_cleanup_safe_on_junction() {
+        use p2f_lib::fs::{ConflictAction, TransferSession, cleanup_p2f_temp_dirs_in};
+        use std::env::temp_dir;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let base = temp_dir().join("p2f_phase3_dst_junction_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        let victim_dir = base.join("victim");
+        let temp_sim = base.join("temp_sim");
+        std::fs::create_dir_all(src_dir.join("pack")).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        std::fs::create_dir_all(&temp_sim).unwrap();
+
+        std::fs::write(src_dir.join("pack").join("injected.txt"), b"attack").unwrap();
+        std::fs::write(src_dir.join("solo.txt"), b"solo").unwrap();
+        std::fs::write(victim_dir.join("keep.txt"), b"victim-intact").unwrap();
+
+        // 転送先にジャンクション "pack" と "solo.txt"（ディレクトリジャンクション）を作成
+        let dst_pack_junc = dst_dir.join("pack");
+        let st1 = Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &dst_pack_junc.to_string_lossy(),
+                &victim_dir.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(st1.success());
+
+        let dst_file_junc = dst_dir.join("solo.txt");
+        let st2 = Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &dst_file_junc.to_string_lossy(),
+                &victim_dir.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(st2.success());
+
+        // フォルダコピー・移動ともに既存ジャンクションへの統合を拒否する
+        let mut session = TransferSession::new();
+        assert!(
+            copy_entry_for_test(
+                &src_dir.join("pack"),
+                &dst_dir,
+                &mut session,
+                &mut |_, _| { ConflictAction::Overwrite }
+            )
+            .is_err()
+        );
+        assert!(
+            move_entry_for_test(
+                &src_dir.join("pack"),
+                &dst_dir,
+                &mut session,
+                &mut |_, _| { ConflictAction::Overwrite }
+            )
+            .is_err()
+        );
+        // ファイルコピー・移動ともに既存ジャンクションへの上書きを拒否する
+        assert!(
+            copy_entry_for_test(
+                &src_dir.join("solo.txt"),
+                &dst_dir,
+                &mut session,
+                &mut |_, _| ConflictAction::Overwrite
+            )
+            .is_err()
+        );
+        assert!(
+            move_entry_for_test(
+                &src_dir.join("solo.txt"),
+                &dst_dir,
+                &mut session,
+                &mut |_, _| ConflictAction::Overwrite
+            )
+            .is_err()
+        );
+
+        // victim_dir に一切書き込まれていないことを確認
+        assert!(!victim_dir.join("injected.txt").exists());
+        assert_eq!(
+            std::fs::read(victim_dir.join("keep.txt")).unwrap(),
+            b"victim-intact"
+        );
+        assert!(src_dir.join("pack").exists());
+        assert!(src_dir.join("solo.txt").exists());
+
+        // 一時フォルダ清掃でジャンクションがあってもリンク先の中身を削除しない
+        let preview_junc = temp_sim.join("p2f_archive_preview_8888");
+        let st3 = Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &preview_junc.to_string_lossy(),
+                &victim_dir.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(st3.success());
+
+        cleanup_p2f_temp_dirs_in(&temp_sim, 8888);
+        assert!(std::fs::symlink_metadata(&preview_junc).is_err());
+        assert_eq!(
+            std::fs::read(victim_dir.join("keep.txt")).unwrap(),
+            b"victim-intact"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -401,6 +401,12 @@ where
         .unwrap_or_default();
 
     if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+        if dst_meta.file_type().is_symlink() {
+            return Err(format!(
+                "操作先がシンボリックリンクのため上書きできません: {}",
+                dst.display()
+            ));
+        }
         if dst_meta.is_dir() {
             return Err(format!(
                 "操作先に同名のフォルダが存在するため上書きできません: {}",
@@ -499,6 +505,12 @@ where
 
     match fs::symlink_metadata(dst) {
         Ok(dst_meta) => {
+            if dst_meta.file_type().is_symlink() {
+                return Err(format!(
+                    "操作先がシンボリックリンクまたはジャンクションのためフォルダを統合できません: {}",
+                    dst.display()
+                ));
+            }
             if !dst_meta.is_dir() {
                 return Err(format!(
                     "操作先に同名のファイルが存在するためフォルダを統合できません: {}",

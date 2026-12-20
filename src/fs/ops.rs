@@ -26,7 +26,7 @@ pub fn list_directory_detailed_cancellable(
             return super::network::list_network_computers_cancellable(cancel);
         }
         super::NetworkPathKind::Server(server) => {
-            return super::network::list_server_shares(&server);
+            return super::network::list_server_shares(&server, cancel);
         }
         super::NetworkPathKind::SharePath { .. } | super::NetworkPathKind::Local => {}
     }
@@ -382,7 +382,7 @@ where
         }
         fs::remove_dir(path).map_err(|e| format!("フォルダ削除失敗: {e}"))?;
         on_progress(&name, 0, 1);
-    } else if ft.is_dir() {
+    } else if ft.is_dir() || (ft.is_symlink() && (meta.file_attributes() & 0x10) != 0) {
         // ジャンクション・ディレクトリシンボリックリンクは中身へ潜らずリンクのみ削除
         fs::remove_dir(path).map_err(|e| format!("リンク削除失敗: {e}"))?;
         on_progress(&name, 0, 1);
