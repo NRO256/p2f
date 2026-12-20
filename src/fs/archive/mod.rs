@@ -13,8 +13,10 @@ pub use ops::{
     rename_in_archive, replace_file_safely,
 };
 pub use parse::{
-    RawArchiveEntry, calculate_archive_selection_stats, format_archive_entry_brief,
-    list_archive_directory, list_archive_raw_entries, parse_7z_slt_output, parse_tar_list_output,
+    MAX_ARCHIVE_EXTRACT_ENTRIES, MAX_ARCHIVE_EXTRACT_TOTAL_BYTES, RawArchiveEntry,
+    calculate_archive_selection_stats, format_archive_entry_brief, list_archive_directory,
+    list_archive_raw_entries, parse_7z_slt_output, parse_tar_list_output,
+    validate_archive_extract_limits,
 };
 pub use temp::{
     TempDirGuard, archive_preview_root, archive_preview_root_in, cleanup_p2f_temp_dirs_in,
@@ -184,12 +186,25 @@ pub fn is_safe_archive_rel_path(rel: &str) -> bool {
     if norm.starts_with('/') {
         return false;
     }
-    let trimmed = norm.trim_end_matches('/');
+    let mut s = norm.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    let trimmed = s.trim_end_matches('/');
     if trimmed.is_empty() {
         return false;
     }
     for part in trimmed.split('/') {
-        if part.is_empty() || part == ".." {
+        if part.is_empty() || part == "." || part == ".." {
+            return false;
+        }
+        if part.ends_with('.') || part.ends_with(char::is_whitespace) {
+            return false;
+        }
+        if part.chars().any(char::is_control) {
+            return false;
+        }
+        if super::ops::is_windows_reserved_name(part) {
             return false;
         }
     }

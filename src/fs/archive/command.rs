@@ -7,42 +7,64 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use super::super::{ArchiveOutcome, paths_equal_ignore_case, system_root_dir};
+use super::super::{ArchiveOutcome, paths_equal_ignore_case, system32_dir};
 
 pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub(super) const NON_INTERACTIVE_7Z_PASS_ARG: &str = "-p__P2F_NO_PASSWORD__";
 const MAX_STDERR_BYTES: usize = 256 * 1024;
+const MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) fn find_tar_exe() -> &'static Path {
     static CACHE: OnceLock<PathBuf> = OnceLock::new();
     CACHE
-        .get_or_init(|| system_root_dir().join("System32").join("tar.exe"))
+        .get_or_init(|| system32_dir().join("tar.exe"))
         .as_path()
+}
+
+fn trusted_7z_candidates() -> Vec<PathBuf> {
+    use std::path::Component;
+
+    let mut sys_drive_root = PathBuf::new();
+    let sys32 = system32_dir();
+    for comp in sys32.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => sys_drive_root.push(comp),
+            _ => break,
+        }
+    }
+    if sys_drive_root.as_os_str().is_empty() {
+        sys_drive_root = PathBuf::from(r"C:\");
+    }
+
+    let mut candidates = vec![
+        sys_drive_root
+            .join("Program Files")
+            .join("7-Zip")
+            .join("7z.exe"),
+        sys_drive_root
+            .join("Program Files (x86)")
+            .join("7-Zip")
+            .join("7z.exe"),
+    ];
+    for fallback in [
+        PathBuf::from(r"C:\Program Files\7-Zip\7z.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\7-Zip\7z.exe"),
+    ] {
+        if !candidates
+            .iter()
+            .any(|existing| paths_equal_ignore_case(existing, &fallback))
+        {
+            candidates.push(fallback);
+        }
+    }
+    candidates
 }
 
 pub(super) fn find_7z_exe() -> Option<&'static Path> {
     static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
-            let mut candidates = vec![
-                PathBuf::from(r"C:\Program Files\7-Zip\7z.exe"),
-                PathBuf::from(r"C:\Program Files (x86)\7-Zip\7z.exe"),
-            ];
-            if let Some(path_env) = std::env::var_os("PATH") {
-                for dir in std::env::split_paths(&path_env) {
-                    if !dir.is_absolute() {
-                        continue;
-                    }
-                    let cand = dir.join("7z.exe");
-                    if !candidates
-                        .iter()
-                        .any(|existing| paths_equal_ignore_case(existing, &cand))
-                    {
-                        candidates.push(cand);
-                    }
-                }
-            }
-            for cand in candidates {
+            for cand in trusted_7z_candidates() {
                 if !cand.is_absolute() || !cand.is_file() {
                     continue;
                 }
@@ -163,20 +185,75 @@ pub(crate) fn run_command_with_cancel(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PipeReadError {
+    LimitExceeded,
+    Io(String),
+}
+
+fn read_pipe_with_limit<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PipeReadError> {
+    let mut collected = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(collected),
+            Ok(n) => {
+                if collected.len().saturating_add(n) > max_bytes {
+                    return Err(PipeReadError::LimitExceeded);
+                }
+                collected.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) => return Err(PipeReadError::Io(e.to_string())),
+        }
+    }
+}
+
 pub(super) fn run_output_command(cmd: &mut Command, err_prefix: &str) -> Result<Vec<u8>, String> {
-    let out = cmd
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .spawn()
         .map_err(|e| format!("{err_prefix}: コマンドを起動できませんでした: {e}"))?;
 
-    if out.status.success() {
-        return Ok(out.stdout);
+    let stderr_handle = spawn_stderr_drain(child.stderr.take());
+    let stdout_res = match child.stdout.take() {
+        Some(stdout_pipe) => read_pipe_with_limit(stdout_pipe, MAX_STDOUT_BYTES),
+        None => Ok(Vec::new()),
+    };
+
+    let stdout_bytes = match stdout_res {
+        Ok(bytes) => bytes,
+        Err(PipeReadError::LimitExceeded) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_handle.join();
+            return Err(format!(
+                "{err_prefix}: コマンド出力が上限（{} MB）を超過したため中止しました",
+                MAX_STDOUT_BYTES / (1024 * 1024)
+            ));
+        }
+        Err(PipeReadError::Io(e)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_handle.join();
+            return Err(format!("{err_prefix}: 出力の読み込みに失敗しました: {e}"));
+        }
+    };
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("{err_prefix}: 待機に失敗しました: {e}"))?;
+    let stderr_msg = stderr_handle.join().unwrap_or_default();
+
+    if status.success() {
+        return Ok(stdout_bytes);
     }
-    let stderr_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let stdout_msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stdout_msg = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     let detail = if !stderr_msg.is_empty() {
         stderr_msg
     } else if !stdout_msg.is_empty() {
@@ -184,7 +261,7 @@ pub(super) fn run_output_command(cmd: &mut Command, err_prefix: &str) -> Result<
     } else {
         format!(
             "終了コード: {}",
-            out.status
+            status
                 .code()
                 .map_or_else(|| "不明".to_string(), |c| c.to_string())
         )
@@ -212,6 +289,15 @@ pub(super) fn escape_tar_rel_arg(rel: &str) -> String {
     } else {
         norm
     }
+}
+
+pub(super) fn normalize_tar_extract_arg(rel: &str) -> String {
+    let norm = rel.replace('\\', "/");
+    let mut s = norm.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.to_string()
 }
 
 pub(super) fn push_7z_archive_item_args<'a, I>(cmd: &mut Command, abs_archive: &Path, inner_args: I)
@@ -260,6 +346,32 @@ mod tests {
         assert_eq!(
             tar_exe.file_name().and_then(|n| n.to_str()),
             Some("tar.exe")
+        );
+
+        let sys32 = system32_dir();
+        assert!(sys32.is_absolute());
+        assert!(tar_exe.starts_with(&sys32));
+
+        assert_eq!(normalize_tar_extract_arg("-dash.txt"), "-dash.txt");
+        assert_eq!(normalize_tar_extract_arg("@at.txt"), "@at.txt");
+        assert_eq!(normalize_tar_extract_arg("./-dash.txt"), "-dash.txt");
+        assert_eq!(normalize_tar_extract_arg("sub\\-dash.txt"), "sub/-dash.txt");
+
+        let candidates = trusted_7z_candidates();
+        assert!(!candidates.is_empty());
+        assert!(candidates.iter().all(|p| p.is_absolute()));
+        assert!(
+            candidates
+                .iter()
+                .all(|p| p.ends_with(Path::new("7-Zip").join("7z.exe")))
+        );
+
+        // パイプ上限読み込みテスト
+        let ok_data = read_pipe_with_limit(std::io::Cursor::new(b"hello".to_vec()), 5).unwrap();
+        assert_eq!(ok_data, b"hello");
+        assert_eq!(
+            read_pipe_with_limit(std::io::Cursor::new(b"hello!".to_vec()), 5),
+            Err(PipeReadError::LimitExceeded)
         );
     }
 }

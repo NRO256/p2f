@@ -85,8 +85,7 @@ fn launch_shell_in_current_dir(exe_path: &Path, display_name: &str, reject_unc: 
 }
 
 pub(crate) fn action_open_powershell() {
-    let ps_path = fs::system_root_dir()
-        .join("System32")
+    let ps_path = fs::system32_dir()
         .join("WindowsPowerShell")
         .join("v1.0")
         .join("powershell.exe");
@@ -94,7 +93,7 @@ pub(crate) fn action_open_powershell() {
 }
 
 pub(crate) fn action_open_cmd() {
-    let cmd_path = fs::system_root_dir().join("System32").join("cmd.exe");
+    let cmd_path = fs::system32_dir().join("cmd.exe");
     launch_shell_in_current_dir(&cmd_path, "コマンドプロンプト", true);
 }
 

@@ -1503,4 +1503,137 @@ Modified = 2026-11-28 11:あ
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_phase2_tar_special_item_extract_rename_at_and_system32() {
+        use p2f_lib::fs::{
+            ArchiveLocation, ArchiveOutcome, compress_to_archive, extract_archive_items_to_temp,
+            list_archive_raw_entries, rename_in_archive, system32_dir,
+        };
+        use std::env::temp_dir;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::AtomicBool;
+
+        // system32_dir が絶対パスで tar.exe を指す
+        let sys32 = system32_dir();
+        assert!(sys32.is_absolute());
+        assert!(sys32.join("tar.exe").is_file());
+
+        let base = temp_dir().join("p2f_phase2_tar_and_at_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let out_tgz_partial = base.join("out_tgz_partial");
+        let out_nodot_partial = base.join("out_nodot_partial");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("-dash.txt"), b"dash-tar").unwrap();
+        std::fs::write(src_dir.join("@at.txt"), b"at-tar").unwrap();
+        std::fs::write(src_dir.join("normal.txt"), b"normal-body").unwrap();
+
+        let cancel = AtomicBool::new(false);
+
+        // .tar.gz 経路（tar.exe）で -dash.txt / @at.txt の個別抽出が成功する
+        let tgz_path = base.join("special.tar.gz");
+        assert_eq!(
+            compress_to_archive(
+                &src_dir,
+                &["-dash.txt".to_string(), "@at.txt".to_string()],
+                &tgz_path,
+                &cancel,
+                &mut |_| {}
+            )
+            .unwrap(),
+            ArchiveOutcome::Completed
+        );
+        assert_eq!(
+            extract_archive_items_to_temp(
+                &tgz_path,
+                &["-dash.txt".to_string(), "@at.txt".to_string()],
+                &out_tgz_partial,
+                &cancel,
+                &mut |_| {}
+            )
+            .unwrap(),
+            ArchiveOutcome::Completed
+        );
+        assert_eq!(
+            std::fs::read(out_tgz_partial.join("-dash.txt")).unwrap(),
+            b"dash-tar"
+        );
+        assert_eq!(
+            std::fs::read(out_tgz_partial.join("@at.txt")).unwrap(),
+            b"at-tar"
+        );
+
+        // tar.exe 経路でグロブ文字を含む個別抽出は拒否される
+        assert!(
+            extract_archive_items_to_temp(
+                &tgz_path,
+                &["[a-z].txt".to_string()],
+                &out_tgz_partial,
+                &cancel,
+                &mut |_| {}
+            )
+            .is_err()
+        );
+
+        // "./" プレフィックスなしで格納された .tar.gz の "-dash.txt" も個別抽出できる（BUG-04 回帰）
+        let nodot_tgz = base.join("nodot.tar.gz");
+        let st = Command::new(sys32.join("tar.exe"))
+            .args(["-a", "-c", "-f"])
+            .arg(&nodot_tgz)
+            .arg("-C")
+            .arg(&src_dir)
+            .args(["--", "-dash.txt"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert_eq!(
+            extract_archive_items_to_temp(
+                &nodot_tgz,
+                &["-dash.txt".to_string()],
+                &out_nodot_partial,
+                &cancel,
+                &mut |_| {}
+            )
+            .unwrap(),
+            ArchiveOutcome::Completed
+        );
+        assert_eq!(
+            std::fs::read(out_nodot_partial.join("-dash.txt")).unwrap(),
+            b"dash-tar"
+        );
+
+        // @at.txt の rename_in_archive（相互リネームおよび不正 old_rel 拒否）
+        let zip_path = base.join("rename_at.zip");
+        assert_eq!(
+            compress_to_archive(
+                &src_dir,
+                &["@at.txt".to_string(), "normal.txt".to_string()],
+                &zip_path,
+                &cancel,
+                &mut |_| {}
+            )
+            .unwrap(),
+            ArchiveOutcome::Completed
+        );
+        let loc = ArchiveLocation {
+            archive_path: zip_path.clone(),
+            inner_dir: String::new(),
+        };
+        rename_in_archive(&loc, "@at.txt", "renamed_from_at.txt").unwrap();
+        rename_in_archive(&loc, "normal.txt", "@renamed_to_at.txt").unwrap();
+        assert!(rename_in_archive(&loc, "../evil.txt", "safe.txt").is_err());
+
+        let entries = list_archive_raw_entries(&zip_path).unwrap();
+        assert!(entries.iter().any(|e| e.path == "renamed_from_at.txt"));
+        assert!(entries.iter().any(|e| e.path == "@renamed_to_at.txt"));
+        assert!(!entries.iter().any(|e| e.path == "@at.txt"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

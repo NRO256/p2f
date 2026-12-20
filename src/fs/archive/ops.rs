@@ -7,10 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::super::{ArchiveOutcome, components_equal_ignore_case, paths_equal_ignore_case};
 use super::command::{
     NON_INTERACTIVE_7Z_PASS_ARG, abs_path, escape_7z_local_arg, escape_tar_rel_arg, find_7z_exe,
-    find_tar_exe, push_7z_archive_item_args, run_command_with_cancel, run_output_command,
-    to_os_arg,
+    find_tar_exe, normalize_tar_extract_arg, push_7z_archive_item_args, run_command_with_cancel,
+    run_output_command, to_os_arg,
 };
-use super::parse::{list_archive_directory, list_archive_raw_entries};
+use super::parse::{
+    list_archive_directory, list_archive_raw_entries, validate_archive_extract_limits,
+    validate_archive_selected_extract_limits,
+};
 use super::temp::TempDirGuard;
 use super::{
     ArchiveLocation, is_archive_self_or_ancestor, is_compound_tar_name, is_safe_archive_rel_path,
@@ -64,8 +67,9 @@ pub fn extract_archive(
     on_tick: &mut dyn FnMut(u64),
 ) -> Result<ArchiveOutcome, String> {
     let abs_archive = abs_path(archive_path);
-    // 展開前にZip Slip検証および暗号化ヘッダ確認を実施
-    let _ = list_archive_raw_entries(&abs_archive)?;
+    // 展開前にZip Slip検証・暗号化ヘッダ確認・Zip Bomb上限検査を実施
+    let raw_entries = list_archive_raw_entries(&abs_archive)?;
+    validate_archive_extract_limits(&raw_entries)?;
     fs::create_dir_all(dst_dir).map_err(|e| format!("展開先フォルダを作成できません: {e}"))?;
 
     if !is_compound_tar_name(&abs_archive.to_string_lossy())
@@ -98,6 +102,15 @@ fn reject_7z_wildcards(rel: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn reject_tar_globs(rel: &str) -> Result<(), String> {
+    if rel.contains(['*', '?', '[', ']']) {
+        return Err(format!(
+            "グロブ文字 (*, ?, [, ]) を含む書庫内項目は安全のため操作できません: {rel}"
+        ));
+    }
+    Ok(())
+}
+
 pub fn extract_archive_items_to_temp(
     archive_path: &Path,
     inner_paths: &[String],
@@ -114,7 +127,8 @@ pub fn extract_archive_items_to_temp(
         }
     }
     let abs_archive = abs_path(archive_path);
-    let _ = list_archive_raw_entries(&abs_archive)?;
+    let raw_entries = list_archive_raw_entries(&abs_archive)?;
+    validate_archive_selected_extract_limits(&raw_entries, inner_paths)?;
     fs::create_dir_all(temp_dir).map_err(|e| format!("一時展開フォルダを作成できません: {e}"))?;
 
     if !is_compound_tar_name(&abs_archive.to_string_lossy())
@@ -132,6 +146,9 @@ pub fn extract_archive_items_to_temp(
         return run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫項目抽出失敗");
     }
 
+    for rel in inner_paths {
+        reject_tar_globs(rel)?;
+    }
     let mut cmd = Command::new(find_tar_exe());
     cmd.arg("-x")
         .arg("-f")
@@ -140,7 +157,7 @@ pub fn extract_archive_items_to_temp(
         .arg(temp_dir)
         .arg("--");
     for rel in inner_paths {
-        cmd.arg(escape_tar_rel_arg(rel));
+        cmd.arg(normalize_tar_extract_arg(rel));
     }
     run_command_with_cancel(&mut cmd, cancel, on_tick, None, "書庫項目抽出失敗")
 }
@@ -445,18 +462,40 @@ pub fn rename_in_archive(
 
     let old_rel = loc.join_inner(old_name);
     let new_rel = loc.join_inner(valid_new);
+    if !is_safe_archive_rel_path(&old_rel) || !is_safe_archive_rel_path(&new_rel) {
+        return Err("不正な書庫内パスのため名前変更できません".to_string());
+    }
     let abs_archive = abs_path(&loc.archive_path);
+    let is_7z_format = abs_archive
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"));
 
     if let Some(exe_7z) = find_7z_exe() {
         reject_7z_wildcards(&old_rel)?;
         reject_7z_wildcards(&new_rel)?;
+        let starts_with_at = old_rel.starts_with('@') || new_rel.starts_with('@');
+        // `@` 始まり引数が環境依存でリストファイル誤読されないよう空の一時ディレクトリを CWD に隔離する
+        let isolated_cwd = if starts_with_at {
+            Some(TempDirGuard::new("p2f_7z_rn_cwd")?)
+        } else {
+            None
+        };
         let mut cmd = Command::new(exe_7z);
+        if let Some(ref cwd) = isolated_cwd {
+            cmd.current_dir(cwd.path());
+        }
         cmd.args(["rn", "-y", NON_INTERACTIVE_7Z_PASS_ARG, "--"])
             .arg(&abs_archive)
             .arg(to_os_arg(&old_rel))
             .arg(to_os_arg(&new_rel));
-        let _ = run_output_command(&mut cmd, "書庫内項目の名前変更に失敗しました")?;
-        return Ok(());
+        match run_output_command(&mut cmd, "書庫内項目の名前変更に失敗しました") {
+            Ok(_) => return Ok(()),
+            Err(e) if !starts_with_at || is_7z_format => return Err(e),
+            Err(_) => {
+                // 非 .7z 書庫で `@` 始まり名のリネームが 7-Zip で失敗した場合のみ tar.exe へフォールバック
+            }
+        }
     }
 
     let cancel = AtomicBool::new(false);

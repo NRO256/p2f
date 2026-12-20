@@ -13,15 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 pub use archive::{
-    ArchiveLocation, RawArchiveEntry, TempDirGuard, add_entries_to_archive, archive_preview_root,
-    archive_preview_root_in, archive_rel_is_same_or_descendant, calculate_archive_selection_stats,
-    cleanup_p2f_temp_dirs_in, cleanup_stale_p2f_temp_dirs, cleanup_stale_p2f_temp_dirs_in,
-    compress_to_archive, create_empty_file_in_archive, create_folder_in_archive,
-    delete_from_archive, extract_archive, extract_archive_items_to_temp, is_archive_file_name,
-    is_archive_self_or_ancestor, is_extractable_archive_name, is_navigable_path,
-    is_safe_archive_rel_path, is_under_archive_preview_root, list_archive_raw_entries,
-    normalize_archive_filename, parse_archive_location, rename_in_archive, replace_file_safely,
-    strip_archive_extension, validate_archive_entry_name,
+    ArchiveLocation, MAX_ARCHIVE_EXTRACT_ENTRIES, MAX_ARCHIVE_EXTRACT_TOTAL_BYTES, RawArchiveEntry,
+    TempDirGuard, add_entries_to_archive, archive_preview_root, archive_preview_root_in,
+    archive_rel_is_same_or_descendant, calculate_archive_selection_stats, cleanup_p2f_temp_dirs_in,
+    cleanup_stale_p2f_temp_dirs, cleanup_stale_p2f_temp_dirs_in, compress_to_archive,
+    create_empty_file_in_archive, create_folder_in_archive, delete_from_archive, extract_archive,
+    extract_archive_items_to_temp, is_archive_file_name, is_archive_self_or_ancestor,
+    is_extractable_archive_name, is_navigable_path, is_safe_archive_rel_path,
+    is_under_archive_preview_root, list_archive_raw_entries, normalize_archive_filename,
+    parse_archive_location, rename_in_archive, replace_file_safely, strip_archive_extension,
+    validate_archive_entry_name, validate_archive_extract_limits,
 };
 pub(crate) use drive::list_drives;
 pub use drive::query_disk_space;
@@ -98,12 +99,33 @@ pub(crate) fn move_file_replace_existing(src: &Path, dst: &Path) -> Result<(), S
     Ok(())
 }
 
-pub(crate) fn system_root_dir() -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+pub fn system32_dir() -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: u32) -> u32;
+    }
+
+    let mut buf = vec![0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len > 0 && len < buf.len() {
+        let p = PathBuf::from(OsString::from_wide(&buf[..len]));
+        if p.is_absolute() {
+            return p;
+        }
+    } else if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        let len2 = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len2 > 0 && len2 < buf.len() {
+            let p = PathBuf::from(OsString::from_wide(&buf[..len2]));
+            if p.is_absolute() {
+                return p;
+            }
+        }
+    }
+    PathBuf::from(r"C:\Windows\System32")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
