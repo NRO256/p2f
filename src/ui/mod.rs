@@ -50,10 +50,32 @@ pub fn run_app() -> Result<(), String> {
 
     let hinst = unsafe { GetModuleHandleW(null_mut()) };
     let class_name = to_pcwstr("P2F_MainWindowClass");
+    let hicon_big = unsafe {
+        LoadImageW(
+            hinst,
+            IDI_APP_ICON as *const u16,
+            IMAGE_ICON,
+            32,
+            32,
+            LR_SHARED,
+        )
+    };
+    let hicon_small = unsafe {
+        LoadImageW(
+            hinst,
+            IDI_APP_ICON as *const u16,
+            IMAGE_ICON,
+            16,
+            16,
+            LR_SHARED,
+        )
+    };
 
     let wnd_class = WNDCLASSEXW {
         lpfnWndProc: Some(wndproc::wnd_proc),
         hInstance: hinst,
+        hIcon: hicon_big,
+        hIconSm: hicon_small,
         hCursor: unsafe { LoadCursorW(0, IDC_ARROW as *const u16) },
         hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
         lpszClassName: class_name.as_ptr(),
@@ -68,8 +90,10 @@ pub fn run_app() -> Result<(), String> {
     // 前回異常終了時などに残留した終了済みPIDの一時作業フォルダを清掃
     crate::fs::cleanup_stale_p2f_temp_dirs();
 
-    // 設定読み込み（前回の左右パスを復元）
-    let config = crate::config::AppConfig::load();
+    // 設定読み込み（前回の左右パスを復元し、起動時パス引数があれば優先適用）
+    let mut config = crate::config::AppConfig::load();
+    let cli_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    config.apply_cli_paths(&cli_args);
 
     // CreateWindowExW呼出時に同期的に送られるWM_CREATEでon_createが呼ばれるため、
     // CreateWindowExWより前にAPP_STATEを初期化しておく
@@ -78,19 +102,21 @@ pub fn run_app() -> Result<(), String> {
     });
 
     let title = to_pcwstr("P2F - 2-Pane Filer");
-    let (win_w, win_h, win_max) = (
+    let (win_x, win_y, win_w, win_h) = resolve_initial_window_rect(
+        config.window_x,
+        config.window_y,
         config.window_width,
         config.window_height,
-        config.window_maximized,
     );
+    let win_max = config.window_maximized;
     let hwnd_main = unsafe {
         CreateWindowExW(
             WS_EX_CLIENTEDGE,
             class_name.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            win_x,
+            win_y,
             win_w,
             win_h,
             0,
@@ -284,10 +310,79 @@ fn parse_user_path(input: &str) -> PathBuf {
     crate::fs::normalize_user_path(input)
 }
 
+fn clamp_window_rect_to_work_area(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    work: RECT,
+) -> (i32, i32, i32, i32) {
+    let work_w = (work.right - work.left).max(crate::config::MIN_WINDOW_WIDTH);
+    let work_h = (work.bottom - work.top).max(crate::config::MIN_WINDOW_HEIGHT);
+    let clamped_w = w.clamp(crate::config::MIN_WINDOW_WIDTH, work_w);
+    let clamped_h = h.clamp(crate::config::MIN_WINDOW_HEIGHT, work_h);
+    let max_x = (work.right - clamped_w).max(work.left);
+    let max_y = (work.bottom - clamped_h).max(work.top);
+    let clamped_x = x.clamp(work.left, max_x);
+    let clamped_y = y.clamp(work.top, max_y);
+    (clamped_x, clamped_y, clamped_w, clamped_h)
+}
+
+fn resolve_initial_window_rect(
+    saved_x: Option<i32>,
+    saved_y: Option<i32>,
+    saved_w: i32,
+    saved_h: i32,
+) -> (i32, i32, i32, i32) {
+    let (Some(x), Some(y)) = (saved_x, saved_y) else {
+        return (CW_USEDEFAULT, CW_USEDEFAULT, saved_w, saved_h);
+    };
+    let rc = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(saved_w),
+        bottom: y.saturating_add(saved_h),
+    };
+    let hmon = unsafe { MonitorFromRect(&raw const rc, MONITOR_DEFAULTTONEAREST) };
+    if hmon == 0 {
+        return (CW_USEDEFAULT, CW_USEDEFAULT, saved_w, saved_h);
+    }
+    let mut mi = MONITORINFO::default();
+    if unsafe { GetMonitorInfoW(hmon, &raw mut mi) } == 0 {
+        return (CW_USEDEFAULT, CW_USEDEFAULT, saved_w, saved_h);
+    }
+    clamp_window_rect_to_work_area(x, y, saved_w, saved_h, mi.rcWork)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_user_path;
+    use super::{RECT, clamp_window_rect_to_work_area, parse_user_path};
     use std::path::PathBuf;
+
+    #[test]
+    fn test_clamp_window_rect_to_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // 通常範囲内はそのまま
+        assert_eq!(
+            clamp_window_rect_to_work_area(100, 80, 1000, 650, work),
+            (100, 80, 1000, 650)
+        );
+        // 画面外（マルチモニタ切断後など）は可視領域へ安全クランプ
+        assert_eq!(
+            clamp_window_rect_to_work_area(3000, -500, 1000, 650, work),
+            (920, 0, 1000, 650)
+        );
+        // 作業領域を超えるサイズは作業領域に収める
+        assert_eq!(
+            clamp_window_rect_to_work_area(0, 0, 2500, 1500, work),
+            (0, 0, 1920, 1040)
+        );
+    }
 
     #[test]
     fn test_parse_user_path() {

@@ -6,13 +6,16 @@ mod overwrite;
 mod progress;
 mod wait;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::null_mut;
 
 use super::controls::create_default_font;
 use super::ffi::*;
-use super::helpers::{get_window_dpi, to_pcwstr};
+use super::helpers::{
+    apply_control_theme, apply_window_dark_mode, current_pane_theme_colors, get_window_dpi,
+    is_dark_mode, to_pcwstr,
+};
 
 pub(crate) use about::show_about_dialog;
 pub(crate) use filter::prompt_filter_keyword;
@@ -23,6 +26,38 @@ pub(crate) use wait::run_cancellable_wait_dialog;
 
 thread_local! {
     static DIALOG_DEF_ID: RefCell<usize> = const { RefCell::new(IDOK) };
+    static DIALOG_THEME_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static DIALOG_BG_BRUSH: Cell<HBRUSH> = const { Cell::new(0) };
+    static DIALOG_EDIT_BRUSH: Cell<HBRUSH> = const { Cell::new(0) };
+}
+
+fn acquire_dialog_theme_brushes() {
+    let depth = DIALOG_THEME_DEPTH.with(Cell::get);
+    DIALOG_THEME_DEPTH.with(|d| d.set(depth + 1));
+    if depth == 0 && is_dark_mode() {
+        let colors = current_pane_theme_colors();
+        let bg = unsafe { CreateSolidBrush(colors.window_bg) };
+        let edit_bg = unsafe { CreateSolidBrush(colors.active_bg) };
+        DIALOG_BG_BRUSH.with(|b| b.set(bg));
+        DIALOG_EDIT_BRUSH.with(|b| b.set(edit_bg));
+    }
+}
+
+fn release_dialog_theme_brushes() {
+    let depth = DIALOG_THEME_DEPTH.with(Cell::get);
+    if depth <= 1 {
+        DIALOG_THEME_DEPTH.with(|d| d.set(0));
+        for cell in [&DIALOG_BG_BRUSH, &DIALOG_EDIT_BRUSH] {
+            let hbr = cell.with(|b| b.replace(0));
+            if hbr != 0 {
+                unsafe {
+                    DeleteObject(hbr);
+                }
+            }
+        }
+    } else {
+        DIALOG_THEME_DEPTH.with(|d| d.set(depth - 1));
+    }
 }
 
 pub(super) fn set_dialog_def_id(id: usize) {
@@ -70,7 +105,7 @@ pub(super) fn create_dialog_child(
 ) -> HWND {
     let class_w = to_pcwstr(spec.class_name);
     let text_w = to_pcwstr(spec.text);
-    unsafe {
+    let hwnd = unsafe {
         CreateWindowExW(
             0,
             class_w.as_ptr(),
@@ -85,7 +120,11 @@ pub(super) fn create_dialog_child(
             hinstance,
             null_mut(),
         )
+    };
+    if hwnd != 0 && is_dark_mode() {
+        apply_control_theme(hwnd, true);
     }
+    hwnd
 }
 
 fn clamp_dialog_pos_to_work_area(
@@ -129,9 +168,31 @@ pub(super) fn create_modal_dialog_window(
     let hinst = unsafe { GetModuleHandleW(null_mut()) };
     let class_name = to_pcwstr(class_name_str);
 
+    let hicon_big = unsafe {
+        LoadImageW(
+            hinst,
+            IDI_APP_ICON as *const u16,
+            IMAGE_ICON,
+            scale_for_dpi(32, get_window_dpi(hwnd_parent)),
+            scale_for_dpi(32, get_window_dpi(hwnd_parent)),
+            LR_SHARED,
+        )
+    };
+    let hicon_small = unsafe {
+        LoadImageW(
+            hinst,
+            IDI_APP_ICON as *const u16,
+            IMAGE_ICON,
+            scale_for_dpi(16, get_window_dpi(hwnd_parent)),
+            scale_for_dpi(16, get_window_dpi(hwnd_parent)),
+            LR_SHARED,
+        )
+    };
     let wnd_class = WNDCLASSEXW {
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinst,
+        hIcon: hicon_big,
+        hIconSm: hicon_small,
         hCursor: unsafe { LoadCursorW(0, IDC_ARROW as *const u16) },
         hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
         lpszClassName: class_name.as_ptr(),
@@ -186,6 +247,9 @@ pub(super) fn create_modal_dialog_window(
     if hwnd_dlg == 0 {
         return None;
     }
+
+    acquire_dialog_theme_brushes();
+    apply_window_dark_mode(hwnd_dlg, is_dark_mode());
 
     let hfont = create_default_font(hwnd_dlg);
     Some((hwnd_dlg, hinst, hfont, dpi, prev_focus))
@@ -257,6 +321,7 @@ pub(super) fn run_modal_message_loop(
         if hfont != 0 {
             DeleteObject(hfont);
         }
+        release_dialog_theme_brushes();
         if hwnd_parent != 0 {
             SetForegroundWindow(hwnd_parent);
         }
@@ -280,6 +345,46 @@ pub(super) fn handle_common_dialog_msg(hwnd: HWND, msg: UINT, wparam: WPARAM) ->
         DM_SETDEFID => {
             DIALOG_DEF_ID.with(|d| *d.borrow_mut() = wparam & 0xFFFF);
             Some(1)
+        }
+        WM_ERASEBKGND => {
+            let hbr = DIALOG_BG_BRUSH.with(Cell::get);
+            let hdc = wparam as HDC;
+            if hbr != 0 && hdc != 0 {
+                let mut rc = RECT::default();
+                if unsafe { GetClientRect(hwnd, &raw mut rc) } != 0 {
+                    unsafe {
+                        FillRect(hdc, &raw const rc, hbr);
+                    }
+                    return Some(1);
+                }
+            }
+            None
+        }
+        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let hbr = DIALOG_BG_BRUSH.with(Cell::get);
+            let hdc = wparam as HDC;
+            if hbr != 0 && hdc != 0 {
+                let colors = current_pane_theme_colors();
+                unsafe {
+                    SetBkColor(hdc, colors.window_bg);
+                    SetTextColor(hdc, colors.active_fg);
+                }
+                return Some(hbr as LRESULT);
+            }
+            None
+        }
+        WM_CTLCOLOREDIT => {
+            let hbr = DIALOG_EDIT_BRUSH.with(Cell::get);
+            let hdc = wparam as HDC;
+            if hbr != 0 && hdc != 0 {
+                let colors = current_pane_theme_colors();
+                unsafe {
+                    SetBkColor(hdc, colors.active_bg);
+                    SetTextColor(hdc, colors.active_fg);
+                }
+                return Some(hbr as LRESULT);
+            }
+            None
         }
         WM_CLOSE => {
             close_dialog(hwnd);

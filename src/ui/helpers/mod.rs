@@ -15,4 +15,7 @@ pub(crate) use text::{
     ask_confirm_default_no_dialog, encode_utf16_into, focus_and_select_all, from_wide_ptr,
     get_window_dpi, get_window_text, set_window_text, show_info_dialog, to_pcwstr,
 };
-pub(crate) use theme::{PaneThemeColors, current_pane_theme_colors, is_high_contrast};
+pub(crate) use theme::{
+    PaneThemeColors, apply_control_theme, apply_window_dark_mode, current_pane_theme_colors,
+    is_dark_mode, is_high_contrast,
+};

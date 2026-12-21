@@ -64,6 +64,15 @@ unsafe extern "system" {
     pub(crate) fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub(crate) fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub(crate) fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
+    pub(crate) fn LoadImageW(
+        hInst: HINSTANCE,
+        name: *const u16,
+        img_type: UINT,
+        cx: i32,
+        cy: i32,
+        fuLoad: UINT,
+    ) -> HANDLE;
+    pub(crate) fn DestroyIcon(hIcon: HICON) -> BOOL;
     pub(crate) fn MessageBoxW(
         hWnd: HWND,
         lpText: *const u16,
@@ -106,6 +115,7 @@ unsafe extern "system" {
     pub(crate) fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     pub(crate) fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
     pub(crate) fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> BOOL;
+    pub(crate) fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
     pub(crate) fn FrameRect(hDC: HDC, lprc: *const RECT, hbr: HANDLE) -> i32;
     pub(crate) fn GetSysColor(nIndex: i32) -> DWORD;
     pub(crate) fn GetSysColorBrush(nIndex: i32) -> HANDLE;
@@ -134,6 +144,7 @@ unsafe extern "system" {
         lParam: LPARAM,
     ) -> LRESULT;
     pub(crate) fn MonitorFromWindow(hwnd: HWND, dwFlags: DWORD) -> HANDLE;
+    pub(crate) fn MonitorFromRect(lprc: *const RECT, dwFlags: DWORD) -> HANDLE;
     pub(crate) fn GetMonitorInfoW(hMonitor: HANDLE, lpmi: *mut MONITORINFO) -> BOOL;
 }
 
@@ -195,6 +206,15 @@ unsafe extern "system" {
         PreviousState: *mut std::ffi::c_void,
         ReturnLength: *mut DWORD,
     ) -> BOOL;
+    pub(crate) fn RegGetValueW(
+        hkey: isize,
+        lpSubKey: *const u16,
+        lpValue: *const u16,
+        dwFlags: DWORD,
+        pdwType: *mut DWORD,
+        pvData: *mut std::ffi::c_void,
+        pcbData: *mut DWORD,
+    ) -> i32;
 }
 
 #[link(name = "powrprof")]
@@ -239,4 +259,23 @@ unsafe extern "system" {
 #[link(name = "winmm")]
 unsafe extern "system" {
     pub(crate) fn PlaySoundW(pszSound: *const u16, hmod: HINSTANCE, fdwSound: DWORD) -> BOOL;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    pub(crate) fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dwAttribute: DWORD,
+        pvAttribute: *const std::ffi::c_void,
+        cbAttribute: DWORD,
+    ) -> i32;
+}
+
+#[link(name = "uxtheme")]
+unsafe extern "system" {
+    pub(crate) fn SetWindowTheme(
+        hwnd: HWND,
+        pszSubAppName: *const u16,
+        pszSubIdList: *const u16,
+    ) -> i32;
 }

@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,8 @@ pub const DEFAULT_WINDOW_HEIGHT: i32 = 650;
 pub const MIN_WINDOW_WIDTH: i32 = 640;
 pub const MIN_WINDOW_HEIGHT: i32 = 420;
 pub const MAX_WINDOW_DIM: i32 = 7680;
+pub const MIN_WINDOW_COORD: i32 = -32768;
+pub const MAX_WINDOW_COORD: i32 = 32768;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bookmark {
@@ -29,6 +32,8 @@ pub struct AppConfig {
     pub right_sort_asc: bool,
     pub confirm_transfer: bool,
     pub completion_sound: bool,
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
     pub window_width: i32,
     pub window_height: i32,
     pub window_maximized: bool,
@@ -48,6 +53,8 @@ impl Default for AppConfig {
             right_sort_asc: true,
             confirm_transfer: true,
             completion_sound: false,
+            window_x: None,
+            window_y: None,
             window_width: DEFAULT_WINDOW_WIDTH,
             window_height: DEFAULT_WINDOW_HEIGHT,
             window_maximized: false,
@@ -161,6 +168,47 @@ fn parse_window_dim(val: &str, min_val: i32) -> Option<i32> {
         .filter(|&dim| (min_val..=MAX_WINDOW_DIM).contains(&dim))
 }
 
+fn parse_window_coord(val: &str) -> Option<i32> {
+    val.parse::<i32>()
+        .ok()
+        .filter(|&coord| (MIN_WINDOW_COORD..=MAX_WINDOW_COORD).contains(&coord))
+}
+
+/// 起動引数 1 件をペイン初期パスとして安全に解決する。
+/// フォルダ・対応書庫・仮想ネットワーク/UNC パスはそのまま採用し、
+/// 実在する通常ファイルはその親フォルダへ解決する。無効な場合は `None` を返す。
+pub fn resolve_cli_pane_path(raw: &OsStr) -> Option<PathBuf> {
+    let text = raw.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let raw_path = PathBuf::from(trimmed);
+    if crate::fs::is_virtual_network_path(&raw_path) || crate::fs::is_unc_share_path(&raw_path) {
+        return Some(raw_path);
+    }
+
+    let candidate = if raw_path.is_absolute() {
+        raw_path
+    } else {
+        std::env::current_dir().ok()?.join(raw_path)
+    };
+
+    if crate::fs::is_navigable_path(&candidate) {
+        return Some(candidate);
+    }
+
+    if candidate.is_file() {
+        let parent = candidate.parent()?;
+        if parent.is_dir() {
+            return Some(parent.to_path_buf());
+        }
+    }
+
+    None
+}
+
 fn apply_pane_path(target: &mut PathBuf, val: &str, verify_panes_exist: bool) {
     let target_dir = PathBuf::from(val);
     if verify_panes_exist {
@@ -211,6 +259,16 @@ fn apply_config_entry(
         "show_hidden" => config.show_hidden = parse_bool(val, config.show_hidden),
         "confirm_transfer" => config.confirm_transfer = parse_bool(val, config.confirm_transfer),
         "completion_sound" => config.completion_sound = parse_bool(val, config.completion_sound),
+        "window_x" => {
+            if let Some(x) = parse_window_coord(val) {
+                config.window_x = Some(x);
+            }
+        }
+        "window_y" => {
+            if let Some(y) = parse_window_coord(val) {
+                config.window_y = Some(y);
+            }
+        }
         "window_width" => {
             if let Some(w) = parse_window_dim(val, MIN_WINDOW_WIDTH) {
                 config.window_width = w;
@@ -272,6 +330,22 @@ impl AppConfig {
         }
     }
 
+    pub fn apply_cli_paths(&mut self, args: &[OsString]) {
+        let mut iter = args
+            .iter()
+            .filter(|a| !a.to_string_lossy().trim().is_empty());
+        if let Some(first) = iter.next()
+            && let Some(path) = resolve_cli_pane_path(first)
+        {
+            self.left_path = path;
+        }
+        if let Some(second) = iter.next()
+            && let Some(path) = resolve_cli_pane_path(second)
+        {
+            self.right_path = path;
+        }
+    }
+
     pub fn serialize(&self) -> String {
         use std::fmt::Write;
 
@@ -289,6 +363,12 @@ impl AppConfig {
         let _ = writeln!(out, "right_sort_asc={}", self.right_sort_asc);
         let _ = writeln!(out, "confirm_transfer={}", self.confirm_transfer);
         let _ = writeln!(out, "completion_sound={}", self.completion_sound);
+        if let Some(x) = self.window_x {
+            let _ = writeln!(out, "window_x={x}");
+        }
+        if let Some(y) = self.window_y {
+            let _ = writeln!(out, "window_y={y}");
+        }
         let _ = writeln!(out, "window_width={}", self.window_width);
         let _ = writeln!(out, "window_height={}", self.window_height);
         let _ = writeln!(out, "window_maximized={}", self.window_maximized);
@@ -375,6 +455,8 @@ mod tests {
             right_sort_asc: true,
             confirm_transfer: false,
             completion_sound: true,
+            window_x: Some(120),
+            window_y: Some(-40),
             window_width: 1280,
             window_height: 800,
             window_maximized: true,
@@ -399,6 +481,8 @@ mod tests {
         assert!(parsed.right_sort_asc);
         assert!(!parsed.confirm_transfer);
         assert!(parsed.completion_sound);
+        assert_eq!(parsed.window_x, Some(120));
+        assert_eq!(parsed.window_y, Some(-40));
         assert_eq!(parsed.window_width, 1280);
         assert_eq!(parsed.window_height, 800);
         assert!(parsed.window_maximized);
@@ -419,11 +503,15 @@ mod tests {
     #[test]
     fn test_config_window_bounds_validation() {
         let out_of_range = "\
+window_x=999999
+window_y=-999999
 window_width=100
 window_height=99999
 window_maximized=yes
 ";
         let cfg = AppConfig::parse_from_str(out_of_range, false);
+        assert_eq!(cfg.window_x, None);
+        assert_eq!(cfg.window_y, None);
         assert_eq!(cfg.window_width, DEFAULT_WINDOW_WIDTH);
         assert_eq!(cfg.window_height, DEFAULT_WINDOW_HEIGHT);
         assert!(cfg.window_maximized);
@@ -566,5 +654,48 @@ window_maximized=yes
         assert_eq!(cfg.left_path, PathBuf::from(r"C:\BomLeft"));
         assert_eq!(cfg.right_path, PathBuf::from(r"D:\BomRight"));
         assert!(!cfg.show_hidden);
+    }
+
+    #[test]
+    fn test_apply_cli_paths_valid_file_and_invalid_fallback() {
+        let base = std::env::temp_dir().join("p2f_cli_paths_test");
+        let left_dir = base.join("left");
+        let right_dir = base.join("right");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&left_dir).unwrap();
+        fs::create_dir_all(&right_dir).unwrap();
+        let sample_file = right_dir.join("note.txt");
+        fs::write(&sample_file, "hello").unwrap();
+
+        let mut cfg = AppConfig {
+            left_path: PathBuf::from(r"C:\FallbackLeft"),
+            right_path: PathBuf::from(r"C:\FallbackRight"),
+            ..AppConfig::default()
+        };
+        cfg.apply_cli_paths(&[left_dir.as_os_str().to_os_string()]);
+        assert_eq!(cfg.left_path, left_dir);
+        assert_eq!(cfg.right_path, PathBuf::from(r"C:\FallbackRight"));
+
+        // 2引数: 通常ファイルは親フォルダへ解決される
+        cfg.apply_cli_paths(&[
+            left_dir.as_os_str().to_os_string(),
+            sample_file.as_os_str().to_os_string(),
+        ]);
+        assert_eq!(cfg.left_path, left_dir);
+        assert_eq!(cfg.right_path, right_dir);
+
+        // 無効パスは既存設定を維持する
+        cfg.apply_cli_paths(&[
+            OsString::from(r"C:\__p2f_nonexistent_dir_123456__"),
+            OsString::from("   "),
+        ]);
+        assert_eq!(cfg.left_path, left_dir);
+        assert_eq!(cfg.right_path, right_dir);
+
+        // UNC 共有パスはそのまま受け入れる
+        cfg.apply_cli_paths(&[OsString::from(r"\\SERVER01\Share")]);
+        assert_eq!(cfg.left_path, PathBuf::from(r"\\SERVER01\Share"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

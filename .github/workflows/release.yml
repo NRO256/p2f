@@ -17,9 +17,22 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Check rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps
 
       - name: Run tests
         run: cargo test
@@ -27,17 +40,23 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Package release archive
+      - name: Package release archive and SHA256SUMS
         shell: pwsh
         run: |
+          $zipName = "p2f-${{ github.ref_name }}-win-x64.zip"
           New-Item -ItemType Directory -Path p2f -Force | Out-Null
           Copy-Item target/release/p2f.exe p2f/
+          Copy-Item README.txt p2f/
           Copy-Item README.md p2f/
           Copy-Item LICENSE p2f/
-          Compress-Archive -Path p2f -DestinationPath "p2f-${{ github.ref_name }}-win-x64.zip"
+          Compress-Archive -Path p2f -DestinationPath $zipName
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipName).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Path SHA256SUMS.txt -Encoding ASCII
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: p2f-${{ github.ref_name }}-win-x64.zip
+          files: |
+            p2f-${{ github.ref_name }}-win-x64.zip
+            SHA256SUMS.txt
           generate_release_notes: true

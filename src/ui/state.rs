@@ -15,6 +15,8 @@ pub(crate) struct UiRenderSnapshot {
     pub right_list: HWND,
     pub hbr_active_edit: HBRUSH,
     pub hbr_inactive_edit: HBRUSH,
+    pub hbr_window_bg: HBRUSH,
+    pub hbr_accent_border: HBRUSH,
 }
 
 impl UiRenderSnapshot {
@@ -51,6 +53,8 @@ thread_local! {
             right_list: 0,
             hbr_active_edit: 0,
             hbr_inactive_edit: 0,
+            hbr_window_bg: 0,
+            hbr_accent_border: 0,
         })
     };
 }
@@ -88,8 +92,12 @@ where
 pub(crate) struct AppState {
     pub hwnd_main: HWND,
     pub hfont: HFONT,
+    pub hicon_big: HICON,
+    pub hicon_small: HICON,
     pub hbr_active_edit: HBRUSH,
     pub hbr_inactive_edit: HBRUSH,
+    pub hbr_window_bg: HBRUSH,
+    pub hbr_accent_border: HBRUSH,
     pub h_drive_menu: HMENU,
     pub h_bookmark_menu: HMENU,
     pub left_pane: Pane,
@@ -105,6 +113,8 @@ pub(crate) struct AppState {
     pub show_hidden: bool,
     pub confirm_transfer: bool,
     pub completion_sound: bool,
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
     pub window_width: i32,
     pub window_height: i32,
     pub window_maximized: bool,
@@ -123,8 +133,12 @@ impl AppState {
         let mut state = Self {
             hwnd_main,
             hfont: 0,
+            hicon_big: 0,
+            hicon_small: 0,
             hbr_active_edit: 0,
             hbr_inactive_edit: 0,
+            hbr_window_bg: 0,
+            hbr_accent_border: 0,
             h_drive_menu: 0,
             h_bookmark_menu: 0,
             left_pane,
@@ -140,6 +154,8 @@ impl AppState {
             show_hidden: config.show_hidden,
             confirm_transfer: config.confirm_transfer,
             completion_sound: config.completion_sound,
+            window_x: config.window_x,
+            window_y: config.window_y,
             window_width: config.window_width,
             window_height: config.window_height,
             window_maximized: config.window_maximized,
@@ -160,6 +176,8 @@ impl AppState {
             right_sort_asc: self.right_pane.sort_asc,
             confirm_transfer: self.confirm_transfer,
             completion_sound: self.completion_sound,
+            window_x: self.window_x,
+            window_y: self.window_y,
             window_width: self.window_width,
             window_height: self.window_height,
             window_maximized: self.window_maximized,
@@ -222,12 +240,19 @@ impl AppState {
                 right_list: self.right_pane.hwnd_list,
                 hbr_active_edit: self.hbr_active_edit,
                 hbr_inactive_edit: self.hbr_inactive_edit,
+                hbr_window_bg: self.hbr_window_bg,
+                hbr_accent_border: self.hbr_accent_border,
             });
         });
     }
 
     pub(crate) fn release_theme_brushes(&mut self) {
-        for hbr in [&mut self.hbr_active_edit, &mut self.hbr_inactive_edit] {
+        for hbr in [
+            &mut self.hbr_active_edit,
+            &mut self.hbr_inactive_edit,
+            &mut self.hbr_window_bg,
+            &mut self.hbr_accent_border,
+        ] {
             if *hbr != 0 {
                 unsafe {
                     DeleteObject(*hbr);
@@ -239,10 +264,25 @@ impl AppState {
 
     pub(crate) fn refresh_theme_resources(&mut self) {
         self.release_theme_brushes();
-        if !super::helpers::is_high_contrast() {
+        let high_contrast = super::helpers::is_high_contrast();
+        let dark = if high_contrast {
+            false
+        } else {
             let colors = super::helpers::current_pane_theme_colors();
             self.hbr_active_edit = unsafe { CreateSolidBrush(colors.active_bg) };
             self.hbr_inactive_edit = unsafe { CreateSolidBrush(colors.inactive_bg) };
+            self.hbr_window_bg = unsafe { CreateSolidBrush(colors.window_bg) };
+            self.hbr_accent_border = unsafe { CreateSolidBrush(colors.accent_border) };
+            colors.is_dark
+        };
+        super::helpers::apply_window_dark_mode(self.hwnd_main, dark);
+        for hwnd in [
+            self.left_pane.hwnd_edit,
+            self.left_pane.hwnd_list,
+            self.right_pane.hwnd_edit,
+            self.right_pane.hwnd_list,
+        ] {
+            super::helpers::apply_control_theme(hwnd, dark);
         }
         self.sync_render_snapshot();
         self.sync_pane_visual_states();

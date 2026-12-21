@@ -1,4 +1,5 @@
 use super::super::ffi::*;
+use super::text::to_pcwstr;
 
 pub(crate) fn is_high_contrast() -> bool {
     let mut hc = HIGHCONTRASTW::default();
@@ -10,6 +11,75 @@ pub(crate) fn is_high_contrast() -> bool {
             0,
         ) != 0
             && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0
+    }
+}
+
+/// Windows 10/11 のアプリ表示モードがダークモードかを返す。
+/// ハイコントラストモード有効時は OS 標準描画へ委譲するため常に `false` を返す。
+pub(crate) fn is_dark_mode() -> bool {
+    if is_high_contrast() {
+        return false;
+    }
+    let subkey = to_pcwstr(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value_name = to_pcwstr("AppsUseLightTheme");
+    let mut data: DWORD = 1;
+    let mut size: DWORD = std::mem::size_of::<DWORD>() as DWORD;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut data).cast::<std::ffi::c_void>(),
+            &raw mut size,
+        )
+    };
+    status == 0 && data == 0
+}
+
+pub(crate) fn apply_window_dark_mode(hwnd: HWND, dark: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    let enabled: BOOL = i32::from(dark);
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const enabled).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<BOOL>() as DWORD,
+        )
+    };
+    if hr != 0 {
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_OLD,
+                (&raw const enabled).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<BOOL>() as DWORD,
+            );
+        }
+    }
+}
+
+pub(crate) fn apply_control_theme(hwnd: HWND, dark: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    if is_high_contrast() {
+        unsafe {
+            let _ = SetWindowTheme(hwnd, std::ptr::null(), std::ptr::null());
+        }
+        return;
+    }
+    let theme_name = to_pcwstr(if dark {
+        "DarkMode_Explorer"
+    } else {
+        "Explorer"
+    });
+    unsafe {
+        let _ = SetWindowTheme(hwnd, theme_name.as_ptr(), std::ptr::null());
     }
 }
 
@@ -30,6 +100,9 @@ pub(crate) fn blend_colorref(c1: COLORREF, c2: COLORREF, ratio_c2_percent: u32) 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PaneThemeColors {
+    pub is_dark: bool,
+    pub window_bg: COLORREF,
+    pub accent_border: COLORREF,
     pub active_bg: COLORREF,
     pub active_fg: COLORREF,
     pub active_sel_bg: COLORREF,
@@ -54,6 +127,9 @@ pub(crate) fn compute_pane_theme_colors(
     let inactive_sel_bg = blend_colorref(inactive_bg, shadow_3d, 35);
     let inactive_sel_fg = blend_colorref(window_fg, inactive_sel_bg, 35);
     PaneThemeColors {
+        is_dark: false,
+        window_bg: btn_face,
+        accent_border: highlight_bg,
         active_bg: window_bg,
         active_fg: window_fg,
         active_sel_bg: highlight_bg,
@@ -65,7 +141,27 @@ pub(crate) fn compute_pane_theme_colors(
     }
 }
 
+pub(crate) fn compute_dark_pane_theme_colors() -> PaneThemeColors {
+    // COLORREF は 0x00BBGGRR 順
+    PaneThemeColors {
+        is_dark: true,
+        window_bg: 0x001E_1E1E,       // #1E1E1E
+        accent_border: 0x00FF_A84C,   // #4CA8FF
+        active_bg: 0x0020_2020,       // #202020
+        active_fg: 0x00F0_F0F0,       // #F0F0F0
+        active_sel_bg: 0x00A8_5F1A,   // #1A5FA8
+        active_sel_fg: 0x00FF_FFFF,   // #FFFFFF
+        inactive_bg: 0x0014_1414,     // #141414
+        inactive_fg: 0x00B8_B8B8,     // #B8B8B8
+        inactive_sel_bg: 0x0042_3832, // #323842
+        inactive_sel_fg: 0x00EA_E4E0, // #E0E4EA
+    }
+}
+
 pub(crate) fn current_pane_theme_colors() -> PaneThemeColors {
+    if is_dark_mode() {
+        return compute_dark_pane_theme_colors();
+    }
     unsafe {
         compute_pane_theme_colors(
             GetSysColor(COLOR_WINDOW),
@@ -80,7 +176,7 @@ pub(crate) fn current_pane_theme_colors() -> PaneThemeColors {
 
 #[cfg(test)]
 mod tests {
-    use super::{blend_colorref, compute_pane_theme_colors};
+    use super::{blend_colorref, compute_dark_pane_theme_colors, compute_pane_theme_colors};
 
     #[test]
     fn test_blend_colorref() {
@@ -119,6 +215,7 @@ mod tests {
             0x00F0_F0F0,
             0x00A0_A0A0,
         );
+        assert!(!pal.is_dark);
         assert_eq!(pal.active_bg, 0x00FF_FFFF);
         assert_eq!(pal.active_fg, 0x0000_0000);
         assert_ne!(pal.inactive_bg, pal.active_bg);
@@ -127,5 +224,19 @@ mod tests {
         // WCAG 2.2 AA (4.5:1) 以上を満たすこと
         assert!(contrast_ratio(pal.inactive_bg, pal.inactive_fg) >= 4.5);
         assert!(contrast_ratio(pal.inactive_sel_bg, pal.inactive_sel_fg) >= 4.5);
+    }
+
+    #[test]
+    fn test_compute_dark_pane_theme_colors_wcag_aa() {
+        let pal = compute_dark_pane_theme_colors();
+        assert!(pal.is_dark);
+        assert_ne!(pal.inactive_bg, pal.active_bg);
+        assert_ne!(pal.inactive_fg, pal.active_fg);
+        assert_ne!(pal.inactive_sel_bg, pal.active_sel_bg);
+        assert!(contrast_ratio(pal.active_bg, pal.active_fg) >= 4.5);
+        assert!(contrast_ratio(pal.active_sel_bg, pal.active_sel_fg) >= 4.5);
+        assert!(contrast_ratio(pal.inactive_bg, pal.inactive_fg) >= 4.5);
+        assert!(contrast_ratio(pal.inactive_sel_bg, pal.inactive_sel_fg) >= 4.5);
+        assert!(contrast_ratio(pal.window_bg, pal.active_fg) >= 4.5);
     }
 }

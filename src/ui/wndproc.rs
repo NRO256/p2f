@@ -25,6 +25,16 @@ pub(crate) unsafe extern "system" fn wnd_proc(
             on_paint(hwnd);
             0
         }
+        WM_ERASEBKGND => {
+            if on_erase_bkgnd(hwnd, wparam as HDC) {
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_MOVE => {
+            on_move(hwnd);
+            0
+        }
         WM_SIZE => {
             on_size(hwnd, false);
             0
@@ -161,6 +171,55 @@ fn on_theme_change() {
     });
 }
 
+fn apply_window_icons_for_dpi(hwnd: HWND, state: &mut super::state::AppState) {
+    let hinst = unsafe { GetModuleHandleW(std::ptr::null_mut()) };
+    let dpi = get_window_dpi(hwnd);
+    let big_px = super::dialogs::scale_for_dpi(32, dpi);
+    let small_px = super::dialogs::scale_for_dpi(16, dpi);
+    let new_big = unsafe {
+        LoadImageW(
+            hinst,
+            IDI_APP_ICON as *const u16,
+            IMAGE_ICON,
+            big_px,
+            big_px,
+            LR_DEFAULTCOLOR,
+        )
+    };
+    let new_small = unsafe {
+        LoadImageW(
+            hinst,
+            IDI_APP_ICON as *const u16,
+            IMAGE_ICON,
+            small_px,
+            small_px,
+            LR_DEFAULTCOLOR,
+        )
+    };
+    if new_big != 0 {
+        unsafe {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, new_big);
+        }
+        let old = std::mem::replace(&mut state.hicon_big, new_big);
+        if old != 0 {
+            unsafe {
+                DestroyIcon(old);
+            }
+        }
+    }
+    if new_small != 0 {
+        unsafe {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, new_small);
+        }
+        let old = std::mem::replace(&mut state.hicon_small, new_small);
+        if old != 0 {
+            unsafe {
+                DestroyIcon(old);
+            }
+        }
+    }
+}
+
 fn on_destroy(hwnd: HWND) {
     with_state_mut(|state| {
         capture_window_placement(hwnd, state);
@@ -170,6 +229,14 @@ fn on_destroy(hwnd: HWND) {
                 DeleteObject(state.hfont);
             }
             state.hfont = 0;
+        }
+        for hicon in [&mut state.hicon_big, &mut state.hicon_small] {
+            if *hicon != 0 {
+                unsafe {
+                    DestroyIcon(*hicon);
+                }
+                *hicon = 0;
+            }
         }
         state.release_theme_brushes();
         state.sync_render_snapshot();
@@ -208,6 +275,7 @@ fn on_create(hwnd: HWND) {
     with_state_mut(|state| {
         state.hwnd_main = hwnd;
         state.hfont = hfont;
+        apply_window_icons_for_dpi(hwnd, state);
         state.h_drive_menu = h_drive_menu;
         state.h_bookmark_menu = h_bookmark_menu;
         state.left_pane.hwnd_edit = h_left_edit;
@@ -310,11 +378,36 @@ fn paint_rect_outline(hdc: HDC, rect: &RECT, thickness: i32, h_brush: HANDLE) {
     }
 }
 
+fn on_erase_bkgnd(hwnd: HWND, hdc: HDC) -> bool {
+    if hdc == 0 || is_high_contrast() {
+        return false;
+    }
+    let hbr = ui_render_snapshot().hbr_window_bg;
+    if hbr == 0 {
+        return false;
+    }
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(hwnd, &raw mut rc) } == 0 {
+        return false;
+    }
+    unsafe {
+        FillRect(hdc, &raw const rc, hbr);
+    }
+    true
+}
+
 fn paint_pane_focus_frame(hwnd_main: HWND, hdc: HDC, hwnd_edit: HWND, hwnd_list: HWND) {
     let Some(list_rc) = window_rect_in_client(hwnd_main, hwnd_list) else {
         return;
     };
-    let h_brush = unsafe { GetSysColorBrush(COLOR_HIGHLIGHT) };
+    let h_brush = {
+        let custom = ui_render_snapshot().hbr_accent_border;
+        if custom != 0 {
+            custom
+        } else {
+            unsafe { GetSysColorBrush(COLOR_HIGHLIGHT) }
+        }
+    };
     if h_brush == 0 {
         return;
     }
@@ -335,18 +428,28 @@ fn paint_pane_focus_frame(hwnd_main: HWND, hdc: HDC, hwnd_edit: HWND, hwnd_list:
     }
 }
 
-fn extract_window_placement_dims(wp: &WINDOWPLACEMENT) -> (bool, Option<i32>, Option<i32>) {
+fn extract_window_placement_dims(
+    wp: &WINDOWPLACEMENT,
+) -> (bool, Option<i32>, Option<i32>, Option<i32>, Option<i32>) {
     let maximized = wp.showCmd == SW_SHOWMAXIMIZED
         || (wp.showCmd == SW_SHOWMINIMIZED && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
+    let x = wp.rcNormalPosition.left;
+    let y = wp.rcNormalPosition.top;
     let w = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
     let h = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+    let coord_x = (crate::config::MIN_WINDOW_COORD..=crate::config::MAX_WINDOW_COORD)
+        .contains(&x)
+        .then_some(x);
+    let coord_y = (crate::config::MIN_WINDOW_COORD..=crate::config::MAX_WINDOW_COORD)
+        .contains(&y)
+        .then_some(y);
     let width = (crate::config::MIN_WINDOW_WIDTH..=crate::config::MAX_WINDOW_DIM)
         .contains(&w)
         .then_some(w);
     let height = (crate::config::MIN_WINDOW_HEIGHT..=crate::config::MAX_WINDOW_DIM)
         .contains(&h)
         .then_some(h);
-    (maximized, width, height)
+    (maximized, coord_x, coord_y, width, height)
 }
 
 fn capture_window_placement(hwnd: HWND, state: &mut super::state::AppState) {
@@ -355,8 +458,12 @@ fn capture_window_placement(hwnd: HWND, state: &mut super::state::AppState) {
     }
     let mut wp = WINDOWPLACEMENT::default();
     if unsafe { GetWindowPlacement(hwnd, &raw mut wp) } != 0 {
-        let (maximized, width, height) = extract_window_placement_dims(&wp);
+        let (maximized, coord_x, coord_y, width, height) = extract_window_placement_dims(&wp);
         state.window_maximized = maximized;
+        if let (Some(x), Some(y)) = (coord_x, coord_y) {
+            state.window_x = Some(x);
+            state.window_y = Some(y);
+        }
         if let Some(w) = width {
             state.window_width = w;
         }
@@ -364,6 +471,12 @@ fn capture_window_placement(hwnd: HWND, state: &mut super::state::AppState) {
             state.window_height = h;
         }
     }
+}
+
+fn on_move(hwnd: HWND) {
+    with_state_mut(|state| {
+        capture_window_placement(hwnd, state);
+    });
 }
 
 fn on_get_min_max_info(hwnd: HWND, lparam: LPARAM) {
@@ -442,10 +555,11 @@ fn on_dpi_changed(hwnd: HWND, lparam: LPARAM) {
         MoveWindow(hwnd, rect.left, rect.top, w, h, 1);
     }
 
-    // フォント再生成（PerMonitorV2対応: 先に新フォントを適用してから旧フォントを破棄）
+    // フォント・アイコン再生成（PerMonitorV2対応: 先に新リソースを適用してから旧リソースを破棄）
     let new_font = create_default_font(hwnd);
-    if new_font != 0 {
-        with_state_mut(|state| {
+    with_state_mut(|state| {
+        apply_window_icons_for_dpi(hwnd, state);
+        if new_font != 0 {
             apply_font_to_controls(
                 &[
                     state.left_pane.hwnd_edit,
@@ -462,8 +576,8 @@ fn on_dpi_changed(hwnd: HWND, lparam: LPARAM) {
                     DeleteObject(old_font);
                 }
             }
-        });
-    }
+        }
+    });
 
     on_size(hwnd, true);
 }
@@ -873,7 +987,7 @@ mod tests {
         };
         assert_eq!(
             extract_window_placement_dims(&normal),
-            (false, Some(1100), Some(720))
+            (false, Some(100), Some(80), Some(1100), Some(720))
         );
 
         let maximized = WINDOWPLACEMENT {
@@ -888,7 +1002,7 @@ mod tests {
         };
         assert_eq!(
             extract_window_placement_dims(&maximized),
-            (true, Some(1000), Some(650))
+            (true, Some(50), Some(50), Some(1000), Some(650))
         );
 
         // 最大化状態から最小化した場合も maximized = true と通常サイズを保持する
@@ -905,7 +1019,7 @@ mod tests {
         };
         assert_eq!(
             extract_window_placement_dims(&minimized_from_max),
-            (true, Some(1280), Some(760))
+            (true, Some(0), Some(0), Some(1280), Some(760))
         );
 
         // 通常状態から最小化した場合は maximized = false
@@ -922,7 +1036,7 @@ mod tests {
         };
         assert_eq!(
             extract_window_placement_dims(&minimized_from_normal),
-            (false, Some(900), Some(600))
+            (false, Some(0), Some(0), Some(900), Some(600))
         );
     }
 
