@@ -52,6 +52,7 @@ pub(crate) fn handle_menu_command(hwnd_main: HWND, cmd_id: usize) {
         IDM_VIEW_SORT_ASC => actions::action_set_sort_asc(true),
         IDM_VIEW_SORT_DESC => actions::action_set_sort_asc(false),
         IDM_VIEW_SHOW_HIDDEN => actions::action_toggle_show_hidden(),
+        IDM_VIEW_SHOW_HASH => actions::action_show_file_hashes(),
         IDM_VIEW_LEFT_PANE => {
             with_state_mut(|state| {
                 state.switch_to_side(PaneSide::Left);

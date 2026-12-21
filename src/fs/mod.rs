@@ -3,6 +3,7 @@ pub mod entry;
 
 mod drive;
 mod filter_sort;
+mod hash;
 mod network;
 mod ops;
 mod time;
@@ -29,6 +30,11 @@ pub use drive::query_disk_space;
 pub use entry::{FileEntry, SortKey};
 pub use filter_sort::{
     build_visible_entries, natural_cmp, sort_entries, wildcard_match_ignore_case,
+};
+pub use hash::{
+    FileHashes, HashAlgorithm, HashOutcome, HashVerificationResult, compute_bytes_hashes,
+    compute_file_hashes_with_progress, normalize_expected_hash, verify_multi_file_hashes,
+    verify_single_file_hash,
 };
 pub use network::{
     DirectoryLoadError, NETWORK_ROOT_STR, NetworkPathKind, classify_network_path, is_network_path,

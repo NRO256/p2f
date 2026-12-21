@@ -20,7 +20,7 @@ pub(crate) use clipboard::{
 };
 pub(crate) use file::{
     action_delete, action_new_file, action_new_folder, action_properties, action_rename,
-    action_run_as_admin, action_show_selection_info,
+    action_run_as_admin, action_show_file_hashes, action_show_selection_info,
 };
 pub(crate) use navigation::{
     action_add_bookmark, action_clear_filter_if_active, action_click_column_sort,

@@ -1770,4 +1770,114 @@ Modified = 2026-11-28 11:あ
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_file_hash_and_tamper_detection_including_archive() {
+        use p2f_lib::fs::{
+            ArchiveOutcome, HashAlgorithm, HashOutcome, HashVerificationResult, TempDirGuard,
+            cleanup_stale_p2f_temp_dirs_in, compress_to_archive, compute_file_hashes_with_progress,
+            extract_archive_items_to_temp, verify_single_file_hash,
+        };
+        use std::env::temp_dir;
+        use std::sync::atomic::AtomicBool;
+
+        let base = temp_dir().join(format!("p2f_hash_integration_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let target = base.join("document.txt");
+        std::fs::write(&target, b"abc").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let HashOutcome::Completed(orig_hashes) =
+            compute_file_hashes_with_progress(&target, &cancel, &mut |_, _| {}).unwrap()
+        else {
+            panic!("expected completed hash");
+        };
+        assert_eq!(
+            orig_hashes.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            verify_single_file_hash(&orig_hashes, &orig_hashes.sha256),
+            HashVerificationResult::Matched {
+                algorithm: HashAlgorithm::Sha256,
+                target_name: None,
+            }
+        );
+
+        // ZIP 圧縮後に書庫内ファイルを一時抽出してハッシュ一致を確認
+        let zip_path = base.join("archive.zip");
+        let comp = compress_to_archive(
+            &base,
+            &["document.txt".to_string()],
+            &zip_path,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(comp, ArchiveOutcome::Completed);
+
+        let guard = TempDirGuard::new_in(&base, "p2f_hash_extract").unwrap();
+        let ext = extract_archive_items_to_temp(
+            &zip_path,
+            &["document.txt".to_string()],
+            guard.path(),
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(ext, ArchiveOutcome::Completed);
+
+        let HashOutcome::Completed(arc_hashes) = compute_file_hashes_with_progress(
+            &guard.path().join("document.txt"),
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap() else {
+            panic!("expected completed archive file hash");
+        };
+        assert_eq!(arc_hashes, orig_hashes);
+        drop(guard);
+
+        // 1バイト改ざんすると全アルゴリズムで不一致となる
+        std::fs::write(&target, b"abd").unwrap();
+        let HashOutcome::Completed(tampered_hashes) =
+            compute_file_hashes_with_progress(&target, &cancel, &mut |_, _| {}).unwrap()
+        else {
+            panic!("expected completed tampered hash");
+        };
+        assert_eq!(
+            verify_single_file_hash(&tampered_hashes, &orig_hashes.sha256),
+            HashVerificationResult::Mismatch {
+                invalid_format: false,
+            }
+        );
+        assert_eq!(
+            verify_single_file_hash(&tampered_hashes, &orig_hashes.sha512),
+            HashVerificationResult::Mismatch {
+                invalid_format: false,
+            }
+        );
+        assert_eq!(
+            verify_single_file_hash(&tampered_hashes, &orig_hashes.sha1),
+            HashVerificationResult::Mismatch {
+                invalid_format: false,
+            }
+        );
+        assert_eq!(
+            verify_single_file_hash(&tampered_hashes, &orig_hashes.md5),
+            HashVerificationResult::Mismatch {
+                invalid_format: false,
+            }
+        );
+
+        // 終了済み PID の p2f_hash_extract_ 一時フォルダが自動清掃されること
+        let stale_dir = base.join("p2f_hash_extract_999999_1");
+        std::fs::create_dir(&stale_dir).unwrap();
+        cleanup_stale_p2f_temp_dirs_in(&base, |_| false);
+        assert!(!stale_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -90,4 +90,19 @@ mod tests {
         assert_eq!(cmd_id_to_drive_letter(IDM_DRIVE_BASE - 1), None);
         assert_eq!(cmd_id_to_drive_letter(IDM_DRIVE_MAX + 1), None);
     }
+
+    #[test]
+    fn test_context_menu_accelerators_unique() {
+        for group in super::context::all_context_menu_label_groups() {
+            let mut seen = HashSet::new();
+            for label in group {
+                if let Some(acc) = extract_accelerator(label) {
+                    assert!(
+                        seen.insert(acc),
+                        "Duplicate context menu accelerator '{acc}' in label '{label}'"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -144,6 +144,7 @@ pub(crate) fn action_show_shortcuts() {
   Ctrl+C / Ctrl+X / Ctrl+V : コピー / 切り取り / 貼り付け（Explorer連携・D&D受入対応）
   Ctrl+Shift+C : 選択項目のフルパスをコピー
   Ctrl+I : 選択項目の詳細・合計サイズを確認
+  Ctrl+Shift+H : 選択ファイルのハッシュ値表示・改ざん検証 (SHA-256/SHA-512/SHA-1/MD5)
   Ctrl+A : すべて選択
   Shift+↑/↓ : 範囲選択
 

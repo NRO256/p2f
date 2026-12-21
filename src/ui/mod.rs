@@ -266,6 +266,7 @@ fn handle_listview_shortcut(vkey: usize, is_ctrl: bool, is_alt: bool, is_shift: 
         VK_U if is_ctrl && !is_alt && !is_shift => actions::action_swap_panes(),
         VK_D if is_ctrl && !is_alt && !is_shift => actions::action_add_bookmark(),
         VK_H if is_ctrl && !is_alt && !is_shift => actions::action_toggle_show_hidden(),
+        VK_H if is_ctrl && is_shift && !is_alt => actions::action_show_file_hashes(),
         VK_T if is_ctrl && !is_alt && !is_shift => actions::action_open_powershell(),
         v if is_ctrl && !is_alt && !is_shift && (VK_1..=VK_9).contains(&v) => {
             actions::action_jump_bookmark(v - VK_1);

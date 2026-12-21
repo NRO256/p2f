@@ -106,6 +106,7 @@ const STALE_TEMP_PREFIXES_WITH_SEQ: &[&str] = &[
     "p2f_arc_stage_",
     "p2f_arc_to_local_",
     "p2f_arc_to_arc_",
+    "p2f_hash_extract_",
 ];
 
 pub fn archive_preview_root_in(base_temp_dir: &Path, pid: u32) -> PathBuf {

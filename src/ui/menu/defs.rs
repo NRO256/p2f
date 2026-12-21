@@ -44,6 +44,7 @@ pub(super) const IDM_VIEW_SHOW_HIDDEN: usize = 2219;
 pub(super) const IDM_VIEW_BACK: usize = 2220;
 pub(super) const IDM_VIEW_FORWARD: usize = 2221;
 pub(super) const IDM_VIEW_NETWORK: usize = 2222;
+pub(super) const IDM_VIEW_SHOW_HASH: usize = 2223;
 
 pub(super) const IDM_HELP_SHORTCUTS: usize = 2301;
 pub(super) const IDM_HELP_ABOUT: usize = 2302;
@@ -241,6 +242,11 @@ pub(super) const VIEW_MENU_ITEMS: &[MenuItemDef] = &[
     MenuItemDef {
         id: IDM_VIEW_SHOW_HIDDEN,
         label: "隠しファイルを表示(&H)\tCtrl+H",
+    },
+    MenuItemDef { id: 0, label: "" },
+    MenuItemDef {
+        id: IDM_VIEW_SHOW_HASH,
+        label: "ハッシュ値を表示 (SHA-256等)(&C)...\tCtrl+Shift+H",
     },
 ];
 

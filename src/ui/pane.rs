@@ -42,6 +42,14 @@ fn push_history_capped(stack: &mut Vec<PathBuf>, path: PathBuf) {
     stack.push(path);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ActionableSelectionInfo {
+    pub count: usize,
+    pub is_single_file: bool,
+    pub is_single_archive: bool,
+    pub has_any_file: bool,
+}
+
 pub(crate) struct Pane {
     pub current_path: PathBuf,
     pub all_entries: Vec<FileEntry>,
@@ -425,23 +433,28 @@ impl Pane {
         result
     }
 
-    /// (".." を除いた選択件数, 単一ファイル選択か, 単一書庫ファイル選択か) をヒープ確保なしで返す。
-    pub(crate) fn actionable_selection_info(&self) -> (usize, bool, bool) {
+    /// ".." を除いた選択状態の概要を 1 回の走査・ヒープ確保なしで返す。
+    pub(crate) fn actionable_selection_info(&self) -> ActionableSelectionInfo {
         let mut count = 0usize;
         let mut first_is_file = false;
         let mut first_is_archive = false;
+        let mut has_any_file = false;
         self.visit_actionable_selected(|entry| {
+            if !entry.is_dir {
+                has_any_file = true;
+            }
             if count == 0 {
                 first_is_file = !entry.is_dir;
                 first_is_archive = !entry.is_dir && fs::is_extractable_archive_name(&entry.name);
             }
             count += 1;
         });
-        (
+        ActionableSelectionInfo {
             count,
-            count == 1 && first_is_file,
-            count == 1 && first_is_archive,
-        )
+            is_single_file: count == 1 && first_is_file,
+            is_single_archive: count == 1 && first_is_archive,
+            has_any_file,
+        }
     }
 
     pub(crate) fn selected_summary(&self) -> (usize, usize, u64) {

@@ -1,5 +1,6 @@
 mod about;
 mod filter;
+mod hash;
 mod input;
 mod overwrite;
 mod progress;
@@ -15,6 +16,7 @@ use super::helpers::{get_window_dpi, to_pcwstr};
 
 pub(crate) use about::show_about_dialog;
 pub(crate) use filter::prompt_filter_keyword;
+pub(crate) use hash::{HashDisplayEntry, show_hash_dialog};
 pub(crate) use input::prompt_input;
 pub(crate) use progress::{ProgressReporter, run_with_progress_dialog};
 pub(crate) use wait::run_cancellable_wait_dialog;
