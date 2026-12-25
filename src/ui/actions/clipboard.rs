@@ -37,7 +37,7 @@ fn cleanup_prev_clip_stage(prev_paths: &[PathBuf], new_stage: Option<&Path>) {
     if let Some(old_stage) = find_clip_stage_root(prev_paths)
         && new_stage.is_none_or(|n| !fs::paths_equal_ignore_case(&old_stage, n))
     {
-        let _ = std::fs::remove_dir_all(old_stage);
+        let _ = fs::remove_dir_all_safely(&old_stage);
     }
 }
 
@@ -96,14 +96,14 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
         match ext_res {
             Some(Ok(fs::ArchiveOutcome::Completed)) => {}
             Some(Ok(fs::ArchiveOutcome::Cancelled)) | None => {
-                let _ = std::fs::remove_dir_all(&stage_dir);
+                let _ = fs::remove_dir_all_safely(&stage_dir);
                 with_state_mut(|state| {
                     state.set_status_notice("クリップボード操作をキャンセルしました");
                 });
                 return;
             }
             Some(Err(e)) => {
-                let _ = std::fs::remove_dir_all(&stage_dir);
+                let _ = fs::remove_dir_all_safely(&stage_dir);
                 show_error_dialog("クリップボードエラー", &e);
                 return;
             }
@@ -116,7 +116,7 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
             .filter(|p| p.exists())
             .collect();
         if extracted_paths.is_empty() {
-            let _ = std::fs::remove_dir_all(&stage_dir);
+            let _ = fs::remove_dir_all_safely(&stage_dir);
             show_error_dialog(
                 "クリップボードエラー",
                 "書庫から項目を抽出できませんでした。",
@@ -130,7 +130,6 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
                 with_state_mut(|state| {
                     let count = extracted_paths.len();
                     prev_paths = std::mem::replace(&mut state.clipboard_paths, extracted_paths);
-                    state.is_cut_operation = is_cut;
                     state.archive_cut_source = if is_cut {
                         Some((loc.archive_path, inner_paths))
                     } else {
@@ -145,7 +144,7 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
                 play_completion_sound();
             }
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&stage_dir);
+                let _ = fs::remove_dir_all_safely(&stage_dir);
                 show_error_dialog("クリップボードエラー", &e);
             }
         }
@@ -158,7 +157,6 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
             with_state_mut(|state| {
                 let count = paths.len();
                 prev_paths = std::mem::replace(&mut state.clipboard_paths, paths);
-                state.is_cut_operation = is_cut;
                 state.archive_cut_source = None;
                 let op = if is_cut { "切り取り" } else { "コピー" };
                 state.set_status_notice(format!("{count} 件をクリップボードへ{op}しました"));
@@ -226,17 +224,14 @@ fn check_archive_cut_to_archive_guard(
     Ok(())
 }
 
-fn clear_cut_clipboard_state(hwnd_main: HWND, clear_os_clipboard: bool) {
+fn clear_cut_clipboard_state(hwnd_main: HWND) {
     let mut prev_paths = Vec::new();
     with_state_mut(|state| {
         prev_paths = std::mem::take(&mut state.clipboard_paths);
-        state.is_cut_operation = false;
         state.archive_cut_source = None;
     });
     cleanup_prev_clip_stage(&prev_paths, None);
-    if clear_os_clipboard {
-        clear_clipboard(hwnd_main);
-    }
+    clear_clipboard(hwnd_main);
 }
 
 pub(crate) fn action_paste() {
@@ -262,20 +257,8 @@ pub(crate) fn action_paste() {
         return;
     }
 
-    let (src_paths, is_cut, from_os_clipboard) = match read_files_from_clipboard(hwnd_main) {
-        Some((paths, cut)) => (paths, cut, true),
-        None => match with_state(|state| {
-            if state.clipboard_paths.is_empty() {
-                None
-            } else {
-                Some((state.clipboard_paths.clone(), state.is_cut_operation))
-            }
-        })
-        .flatten()
-        {
-            Some((paths, cut)) => (paths, cut, false),
-            None => return,
-        },
+    let Some((src_paths, is_cut)) = read_files_from_clipboard(hwnd_main) else {
+        return;
     };
 
     let items = collect_transfer_items(&src_paths);
@@ -340,7 +323,7 @@ pub(crate) fn action_paste() {
             && !dst_is_archive
             && src_paths.iter().any(|p| !p.exists())
         {
-            clear_cut_clipboard_state(hwnd_main, from_os_clipboard);
+            clear_cut_clipboard_state(hwnd_main);
         }
         finalize_transfer_report(&report, &paste_labels);
         return;
@@ -371,7 +354,7 @@ pub(crate) fn action_paste() {
         match classify_archive_cut_delete_result(del_res) {
             ArchiveCutDeleteStatus::Completed => {}
             ArchiveCutDeleteStatus::Cancelled => {
-                clear_cut_clipboard_state(hwnd_main, from_os_clipboard);
+                clear_cut_clipboard_state(hwnd_main);
                 with_state_mut(|state| {
                     state.set_status_notice(
                         "貼り付けは完了しましたが、元書庫からの削除をキャンセルしました",
@@ -380,7 +363,7 @@ pub(crate) fn action_paste() {
                 return;
             }
             ArchiveCutDeleteStatus::Failed(e) => {
-                clear_cut_clipboard_state(hwnd_main, from_os_clipboard);
+                clear_cut_clipboard_state(hwnd_main);
                 show_error_dialog("切り取り元書庫の更新エラー", &e);
                 return;
             }
@@ -396,7 +379,7 @@ pub(crate) fn action_paste() {
                 && !dst_is_archive
                 && src_paths.iter().any(|p| !p.exists())))
     {
-        clear_cut_clipboard_state(hwnd_main, from_os_clipboard);
+        clear_cut_clipboard_state(hwnd_main);
     }
 }
 

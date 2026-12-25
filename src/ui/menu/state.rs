@@ -52,7 +52,7 @@ pub(crate) fn update_menu_states(h_popup: HMENU) {
             in_virtual_net: active.is_virtual_network(),
             opp_virtual_net: state.opposite_pane().is_virtual_network(),
             has_any_selectable: active.entries.iter().any(|e| e.name != ".."),
-            has_clipboard: !state.clipboard_paths.is_empty() || has_clipboard_files(),
+            has_clipboard: has_clipboard_files(),
             has_parent: crate::fs::logical_parent_path(&active.current_path).is_some(),
             can_go_back: active.can_go_back(),
             can_go_forward: active.can_go_forward(),

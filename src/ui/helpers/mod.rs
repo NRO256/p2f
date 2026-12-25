@@ -17,5 +17,5 @@ pub(crate) use text::{
 };
 pub(crate) use theme::{
     PaneThemeColors, apply_control_theme, apply_window_dark_mode, current_pane_theme_colors,
-    is_dark_mode, is_high_contrast,
+    invalidate_theme_cache, is_dark_mode, is_high_contrast,
 };

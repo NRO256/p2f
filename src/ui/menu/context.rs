@@ -106,7 +106,7 @@ pub(crate) fn show_context_menu(hwnd_main: HWND, side: PaneSide, x: i32, y: i32)
             in_virtual_net: pane.is_virtual_network(),
             opp_virtual_net: state.pane(side.opposite()).is_virtual_network(),
             is_parent_dotdot,
-            has_clipboard: !state.clipboard_paths.is_empty() || has_clipboard_files(),
+            has_clipboard: has_clipboard_files(),
         }
     }) else {
         return;

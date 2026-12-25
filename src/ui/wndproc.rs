@@ -1,5 +1,6 @@
+use std::cell::RefCell;
 use std::panic::catch_unwind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::actions;
 use super::controls::*;
@@ -9,6 +10,11 @@ use super::layout;
 use super::menu;
 use super::pane::PaneSide;
 use super::state::{ui_render_snapshot, with_state, with_state_mut};
+
+thread_local! {
+    static PENDING_STARTUP_NETWORK_LOADS: RefCell<Vec<(PaneSide, PathBuf)>> =
+        const { RefCell::new(Vec::new()) };
+}
 
 pub(crate) unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
@@ -74,6 +80,10 @@ pub(crate) unsafe extern "system" fn wnd_proc(
         }
         WM_DPICHANGED => {
             on_dpi_changed(hwnd, lparam);
+            0
+        }
+        WM_APP_STARTUP_LOAD => {
+            on_startup_network_load();
             0
         }
         WM_DESTROY => {
@@ -165,6 +175,7 @@ fn on_ctl_color_edit(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> L
 }
 
 fn on_theme_change() {
+    invalidate_theme_cache();
     with_state_mut(|state| {
         state.refresh_theme_resources();
         state.invalidate_panes();
@@ -287,12 +298,33 @@ fn on_create(hwnd: HWND) {
         // テーマ用ブラシ・ペイン色同期
         state.refresh_theme_resources();
 
-        // 初期フォルダ読み込み
+        // 初期フォルダ読み込み（ネットワークパスはウィンドウ表示後に非同期ロードする）
         let left_dir = state.left_pane.current_path.clone();
         let right_dir = state.right_pane.current_path.clone();
+        let mut deferred_network: Vec<(PaneSide, PathBuf)> = Vec::new();
+        let mut local_err: Option<String> = None;
 
-        let _ = state.left_pane.load_directory(&left_dir);
-        let _ = state.right_pane.load_directory(&right_dir);
+        for (side, dir) in [(PaneSide::Left, left_dir), (PaneSide::Right, right_dir)] {
+            if crate::fs::is_network_path(&dir) {
+                set_window_text(state.pane(side).hwnd_edit, &dir.to_string_lossy());
+                deferred_network.push((side, dir));
+            } else if let Err(e) = state.pane_mut(side).load_directory(&dir) {
+                let fallback = crate::config::AppConfig::default().left_path;
+                let _ = state.pane_mut(side).load_directory(&fallback);
+                if local_err.is_none() {
+                    local_err = Some(e);
+                }
+            }
+        }
+        if let Some(err) = local_err {
+            state.status_notice = Some(format!("初期フォルダ読み込み失敗: {err}"));
+        }
+        if !deferred_network.is_empty() {
+            PENDING_STARTUP_NETWORK_LOADS.with(|q| *q.borrow_mut() = deferred_network);
+            unsafe {
+                PostMessageW(hwnd, WM_APP_STARTUP_LOAD, 0, 0);
+            }
+        }
     });
 
     unsafe {
@@ -315,6 +347,17 @@ fn on_create(hwnd: HWND) {
         state.right_pane.sync_sort_header();
         state.update_title_and_status();
     });
+}
+
+fn on_startup_network_load() {
+    let pending = PENDING_STARTUP_NETWORK_LOADS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    if pending.is_empty() {
+        return;
+    }
+    let active_side = with_state(|state| state.active_side).unwrap_or(PaneSide::Left);
+    for (side, dir) in pending {
+        actions::load_startup_network_pane(side, &dir, side == active_side);
+    }
 }
 
 fn on_paint(hwnd: HWND) {
@@ -625,6 +668,9 @@ fn on_notify(_hwnd: HWND, lparam: LPARAM) -> LRESULT {
             0
         }
         LVN_ITEMCHANGED => {
+            if super::pane::is_listview_repopulating() {
+                return 0;
+            }
             // 選択変更・解除（フォーカス移動時はステータスバーのみ更新し、スクリーンリーダーの読み上げ競合を防ぐためタイトルは変更しない）
             let nmlv = unsafe { &*(lparam as *const NMLISTVIEW) };
             if (nmlv.uChanged & LVIF_STATE) != 0
@@ -827,17 +873,12 @@ pub(crate) fn handle_item_activated(side: PaneSide) {
                 });
                 return;
             }
-            if crate::fs::is_virtual_network_path(&resolved_target) {
-                let _ = actions::navigate_pane_to(
-                    side,
-                    &resolved_target,
-                    "フォルダ移動エラー",
-                    None,
-                    true,
-                );
-            } else {
-                open_file_with_default_app(&shortcut_path);
-            }
+            actions::open_approved_network_shortcut_target(
+                hwnd_main,
+                side,
+                &shortcut_path,
+                &resolved_target,
+            );
         }
         ActivatedOutcome::OpenArchiveFile(loc, name) => {
             actions::action_open_archive_file(&loc, &name);
@@ -855,6 +896,15 @@ fn handle_listview_keydown(side: PaneSide, vkey: usize) {
     }
 }
 
+fn clamp_point_to_rect(pt: POINT, rc: RECT) -> POINT {
+    let max_x = (rc.right - 1).max(rc.left);
+    let max_y = (rc.bottom - 1).max(rc.top);
+    POINT {
+        x: pt.x.clamp(rc.left, max_x),
+        y: pt.y.clamp(rc.top, max_y),
+    }
+}
+
 fn resolve_context_menu_pos(hwnd_list: HWND, sel_idx: i32, lparam: LPARAM) -> (i32, i32) {
     if lparam != -1 {
         // マウス右クリック座標（スクリーン座標、マルチモニタの負座標対応のため i16 キャスト）
@@ -864,29 +914,34 @@ fn resolve_context_menu_pos(hwnd_list: HWND, sel_idx: i32, lparam: LPARAM) -> (i
     }
 
     // キーボード操作（Applicationsキー / Shift+F10）
+    let mut client_rc = RECT::default();
+    unsafe {
+        GetClientRect(hwnd_list, &raw mut client_rc);
+    }
     let mut pt = POINT::default();
     let mut rc = RECT {
         left: LVIR_BOUNDS,
         ..Default::default()
     };
-    let got_rect = sel_idx >= 0
-        && unsafe {
+    let got_rect = if sel_idx >= 0 {
+        unsafe {
+            SendMessageW(hwnd_list, LVM_ENSUREVISIBLE, sel_idx as WPARAM, 0);
             SendMessageW(
                 hwnd_list,
                 LVM_GETITEMRECT,
                 sel_idx as WPARAM,
                 &raw mut rc as LPARAM,
             ) != 0
-        };
+        }
+    } else {
+        false
+    };
 
     if got_rect {
         pt.x = rc.left + 20;
         pt.y = (rc.top + rc.bottom) / 2;
+        pt = clamp_point_to_rect(pt, client_rc);
     } else {
-        let mut client_rc = RECT::default();
-        unsafe {
-            GetClientRect(hwnd_list, &raw mut client_rc);
-        }
         pt.x = (client_rc.left + client_rc.right) / 2;
         pt.y = (client_rc.top + client_rc.bottom) / 2;
     }
@@ -1080,5 +1135,24 @@ mod tests {
             safe_shell_execute_dir(&archive_preview_root().join("abc").join("doc.txt")),
             None
         );
+    }
+
+    #[test]
+    fn test_clamp_point_to_rect() {
+        use super::super::ffi::POINT;
+        use super::clamp_point_to_rect;
+
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
+        let clamped_neg = clamp_point_to_rect(POINT { x: -50, y: -20 }, rc);
+        assert_eq!((clamped_neg.x, clamped_neg.y), (0, 0));
+        let clamped_over = clamp_point_to_rect(POINT { x: 600, y: 500 }, rc);
+        assert_eq!((clamped_over.x, clamped_over.y), (399, 299));
+        let inside = clamp_point_to_rect(POINT { x: 120, y: 80 }, rc);
+        assert_eq!((inside.x, inside.y), (120, 80));
     }
 }

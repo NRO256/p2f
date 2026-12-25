@@ -12,7 +12,7 @@ use super::super::helpers::set_window_text;
 use super::overwrite::prompt_overwrite_confirm;
 use super::{
     DialogChildSpec, close_dialog, create_dialog_child, create_modal_dialog_window, guard_wnd_proc,
-    run_modal_message_loop,
+    handle_common_dialog_msg, push_dialog_def_id, run_modal_message_loop,
 };
 
 thread_local! {
@@ -162,6 +162,7 @@ where
     F: FnOnce(ProgressReporter) -> T + Send + 'static,
 {
     PROGRESS_UI_STATE.with(|s| *s.borrow_mut() = None);
+    let _def_id_guard = push_dialog_def_id(IDCANCEL);
 
     let (hwnd_dlg, hinst, hfont, dpi, prev_focus) = create_modal_dialog_window(
         hwnd_parent,
@@ -511,7 +512,8 @@ unsafe extern "system" fn progress_wnd_proc(
             }
             0
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        _ => handle_common_dialog_msg(hwnd, msg, wparam, lparam)
+            .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }),
     })
 }
 

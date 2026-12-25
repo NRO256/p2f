@@ -29,7 +29,7 @@ pub(crate) use navigation::{
     action_go_user_profile, action_jump_bookmark, action_refresh, action_remove_current_bookmark,
     action_set_sort, action_set_sort_asc, action_swap_panes, action_switch_drive,
     action_sync_opposite_pane, action_toggle_mark_item, action_toggle_show_hidden,
-    navigate_pane_to,
+    load_startup_network_pane, navigate_pane_to, open_approved_network_shortcut_target,
 };
 pub(crate) use system::{
     action_open_cmd, action_open_portal, action_open_powershell, action_open_releases,

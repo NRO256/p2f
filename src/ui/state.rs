@@ -106,7 +106,6 @@ pub(crate) struct AppState {
     pub hwnd_status: HWND,
     pub last_focus: HWND,
     pub clipboard_paths: Vec<PathBuf>,
-    pub is_cut_operation: bool,
     pub archive_cut_source: Option<(PathBuf, Vec<String>)>,
     pub status_notice: Option<String>,
     pub bookmarks: Vec<Bookmark>,
@@ -147,7 +146,6 @@ impl AppState {
             hwnd_status: 0,
             last_focus: 0,
             clipboard_paths: Vec::new(),
-            is_cut_operation: false,
             archive_cut_source: None,
             status_notice: None,
             bookmarks: config.bookmarks.clone(),
@@ -281,8 +279,17 @@ impl AppState {
             self.left_pane.hwnd_list,
             self.right_pane.hwnd_edit,
             self.right_pane.hwnd_list,
+            self.hwnd_status,
         ] {
             super::helpers::apply_control_theme(hwnd, dark);
+        }
+        for list_hwnd in [self.left_pane.hwnd_list, self.right_pane.hwnd_list] {
+            if list_hwnd != 0 {
+                let h_header = unsafe { SendMessageW(list_hwnd, LVM_GETHEADER, 0, 0) as HWND };
+                if h_header != 0 {
+                    super::helpers::apply_control_theme(h_header, dark);
+                }
+            }
         }
         self.sync_render_snapshot();
         self.sync_pane_visual_states();
@@ -332,9 +339,18 @@ impl AppState {
                 self.right_pane.hwnd_edit,
                 self.left_pane.hwnd_list,
                 self.right_pane.hwnd_list,
+                self.hwnd_status,
             ] {
                 if hwnd != 0 {
                     InvalidateRect(hwnd, std::ptr::null(), 1);
+                }
+            }
+            for list_hwnd in [self.left_pane.hwnd_list, self.right_pane.hwnd_list] {
+                if list_hwnd != 0 {
+                    let h_header = SendMessageW(list_hwnd, LVM_GETHEADER, 0, 0) as HWND;
+                    if h_header != 0 {
+                        InvalidateRect(h_header, std::ptr::null(), 1);
+                    }
                 }
             }
         }

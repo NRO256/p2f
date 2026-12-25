@@ -1,49 +1,12 @@
-use std::cell::Cell;
-
 use super::super::controls::apply_font_to_controls;
 use super::super::ffi::*;
 use super::{
-    DialogChildSpec, close_dialog, create_dialog_child, create_modal_dialog_window, guard_wnd_proc,
-    handle_common_dialog_msg, run_modal_message_loop, set_dialog_def_id,
+    DialogChildSpec, attach_dialog_edit_subclass, close_dialog, create_dialog_child,
+    create_modal_dialog_window, guard_wnd_proc, handle_common_dialog_msg, push_dialog_def_id,
+    run_modal_message_loop,
 };
 
 const IDC_ABOUT_INFO: usize = 200;
-
-thread_local! {
-    static ABOUT_INFO_OLD_PROC: Cell<isize> = const { Cell::new(0) };
-    static ABOUT_DLG_HWND: Cell<HWND> = const { Cell::new(0) };
-}
-
-unsafe extern "system" fn about_info_edit_proc(
-    hwnd: HWND,
-    msg: UINT,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    guard_wnd_proc(hwnd, msg, wparam, lparam, || {
-        if msg == WM_KEYDOWN && wparam == VK_TAB {
-            let hwnd_dlg = ABOUT_DLG_HWND.with(Cell::get);
-            if hwnd_dlg != 0 {
-                let shift = unsafe { GetKeyState(VK_SHIFT) < 0 };
-                let next = unsafe { GetNextDlgTabItem(hwnd_dlg, hwnd, i32::from(shift)) };
-                if next != 0 {
-                    unsafe {
-                        SetFocus(next);
-                    }
-                    return 0;
-                }
-            }
-        } else if msg == WM_CHAR && wparam == 0x09 {
-            return 0;
-        }
-        let old = ABOUT_INFO_OLD_PROC.with(Cell::get);
-        if old != 0 {
-            unsafe { CallWindowProcW(old, hwnd, msg, wparam, lparam) }
-        } else {
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-    })
-}
 
 fn build_about_info_text() -> String {
     let version = env!("CARGO_PKG_VERSION");
@@ -57,7 +20,7 @@ fn build_about_info_text() -> String {
 }
 
 pub(crate) fn show_about_dialog(hwnd_parent: HWND) {
-    set_dialog_def_id(IDOK);
+    let _def_id_guard = push_dialog_def_id(IDOK);
 
     let Some((hwnd_dlg, hinst, hfont, dpi, prev_focus)) = create_modal_dialog_window(
         hwnd_parent,
@@ -119,23 +82,14 @@ pub(crate) fn show_about_dialog(hwnd_parent: HWND) {
     );
 
     apply_font_to_controls(&[h_label, h_info, h_ok], hfont);
-    ABOUT_DLG_HWND.with(|d| d.set(hwnd_dlg));
-    ABOUT_INFO_OLD_PROC.with(|p| p.set(0));
     if h_info != 0 {
+        attach_dialog_edit_subclass(hwnd_dlg, h_info, true);
         unsafe {
-            let old = SetWindowLongPtrW(
-                h_info,
-                GWLP_WNDPROC,
-                about_info_edit_proc as *const () as isize,
-            );
-            ABOUT_INFO_OLD_PROC.with(|p| p.set(old));
             SendMessageW(h_info, EM_SETSEL, 0, 0);
         }
     }
 
     run_modal_message_loop(hwnd_dlg, hwnd_parent, hfont, h_info, prev_focus);
-    ABOUT_DLG_HWND.with(|d| d.set(0));
-    ABOUT_INFO_OLD_PROC.with(|p| p.set(0));
 }
 
 unsafe extern "system" fn about_wnd_proc(
@@ -145,7 +99,7 @@ unsafe extern "system" fn about_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     guard_wnd_proc(hwnd, msg, wparam, lparam, || {
-        if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam) {
+        if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam, lparam) {
             return res;
         }
 

@@ -312,6 +312,14 @@ pub(crate) fn action_zip_compress() {
         return;
     }
 
+    if fs::is_under_archive_preview_root(&current_dir) {
+        show_error_dialog(
+            "書庫圧縮不可",
+            "入れ子書庫（一時展開先）は読み取り専用のため書庫を作成できません。",
+        );
+        return;
+    }
+
     let initial_name = default_archive_name(&item_names, &current_dir);
     let Some(input_name) = prompt_input(
         hwnd_main,
@@ -339,6 +347,13 @@ pub(crate) fn action_zip_compress() {
 
     let overwrite_existing = match std::fs::symlink_metadata(&dst_archive) {
         Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                show_error_dialog(
+                    "書庫圧縮エラー",
+                    "出力先がシンボリックリンクのため上書きできません。",
+                );
+                return;
+            }
             if meta.is_dir() {
                 show_error_dialog(
                     "書庫圧縮エラー",
@@ -452,11 +467,12 @@ pub(crate) fn action_zip_extract() {
     }
 
     let raw_target = PathBuf::from(trimmed);
-    let dst_dir = if raw_target.is_absolute() {
+    let combined = if raw_target.is_absolute() {
         raw_target
     } else {
         current_dir.join(raw_target)
     };
+    let dst_dir = fs::normalize_user_path(&combined.to_string_lossy());
 
     if let Err(msg) = validate_extract_destination(&dst_dir) {
         show_error_dialog("書庫展開エラー", msg);

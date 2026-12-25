@@ -194,10 +194,24 @@ fn build_delete_confirm_message(
     }
 }
 
+fn choose_adjacent_focus_after_single_delete(names: &[&str], deleted_name: &str) -> Option<String> {
+    let idx = names
+        .iter()
+        .position(|n| fs::components_equal_ignore_case(n, deleted_name))?;
+    if idx + 1 < names.len() {
+        Some(names[idx + 1].to_string())
+    } else if idx > 0 {
+        Some(names[idx - 1].to_string())
+    } else {
+        None
+    }
+}
+
 fn execute_archive_delete(
     hwnd_main: HWND,
     loc: fs::ArchiveLocation,
     targets: &[(PathBuf, String, bool)],
+    next_focus_name: Option<&str>,
 ) {
     let confirm_msg = build_delete_confirm_message(targets, true, true);
     if !ask_confirm_default_no_dialog(hwnd_main, "書庫内項目の削除確認", &confirm_msg, true)
@@ -220,7 +234,7 @@ fn execute_archive_delete(
             dlg_title: "書庫内項目の削除を実行中",
             initial_detail: &format!("対象書庫: {arc_name}"),
             progress_detail: format!("{arc_name} から {count} 件を削除中..."),
-            select_name: None,
+            select_name: next_focus_name,
             success_notice: &format!("書庫から {count} 件を削除しました"),
             cancel_notice: "書庫内項目の削除をキャンセルしました",
             err_title: "書庫内項目の削除に失敗しました",
@@ -299,7 +313,12 @@ fn delete_targets_to_recycle_bin(
     }
 }
 
-fn execute_local_delete(hwnd_main: HWND, targets: Vec<(PathBuf, String, bool)>, permanently: bool) {
+fn execute_local_delete(
+    hwnd_main: HWND,
+    targets: Vec<(PathBuf, String, bool)>,
+    permanently: bool,
+    next_focus_name: Option<&str>,
+) {
     let has_unc = targets.iter().any(|(p, _, _)| fs::is_unc_share_path(p));
     let effective_permanently = permanently || has_unc;
     let confirm_msg = if !permanently && has_unc {
@@ -346,7 +365,11 @@ fn execute_local_delete(hwnd_main: HWND, targets: Vec<(PathBuf, String, bool)>, 
     };
 
     if report.completed > 0 || report.cancelled {
-        refresh_both_if_same(None);
+        refresh_both_if_same(if report.completed > 0 {
+            next_focus_name
+        } else {
+            None
+        });
     }
 
     if let Some(e) = report.first_error {
@@ -375,20 +398,23 @@ pub(crate) fn action_delete(permanently: bool) {
         );
         return;
     }
-    let (hwnd_main, archive_loc, targets): (
-        HWND,
-        Option<fs::ArchiveLocation>,
-        Vec<(PathBuf, String, bool)>,
-    ) = with_state(|state| {
+    let Some((hwnd_main, archive_loc, targets, next_focus_name)) = with_state(|state| {
         let pane = state.active_pane();
-        let items = pane
+        let items: Vec<(PathBuf, String, bool)> = pane
             .get_actionable_selected_entries()
             .into_iter()
             .map(|entry| (entry.path.clone(), entry.name.clone(), entry.is_dir))
             .collect();
-        (state.hwnd_main, pane.archive_location(), items)
-    })
-    .unwrap_or((0, None, Vec::new()));
+        let next_focus = if items.len() == 1 {
+            let names: Vec<&str> = pane.entries.iter().map(|e| e.name.as_str()).collect();
+            choose_adjacent_focus_after_single_delete(&names, &items[0].1)
+        } else {
+            None
+        };
+        (state.hwnd_main, pane.archive_location(), items, next_focus)
+    }) else {
+        return;
+    };
 
     if targets.is_empty() {
         return;
@@ -398,9 +424,9 @@ pub(crate) fn action_delete(permanently: bool) {
     }
 
     if let Some(loc) = archive_loc {
-        execute_archive_delete(hwnd_main, loc, &targets);
+        execute_archive_delete(hwnd_main, loc, &targets, next_focus_name.as_deref());
     } else {
-        execute_local_delete(hwnd_main, targets, permanently);
+        execute_local_delete(hwnd_main, targets, permanently, next_focus_name.as_deref());
     }
 }
 
@@ -515,25 +541,46 @@ pub(crate) fn action_show_selection_info() {
         } else {
             None
         };
-        Some((archive_loc, items, arc_items, single_meta))
+        Some((state.hwnd_main, archive_loc, items, arc_items, single_meta))
     })
     .flatten();
 
-    let Some((archive_loc, items, arc_items, single_meta)) = info else {
+    let Some((hwnd_main, archive_loc, items, arc_items, single_meta)) = info else {
         show_info_dialog("選択項目の詳細・合計サイズ", "項目が選択されていません。");
         return;
     };
 
-    let stats = if let Some(loc) = archive_loc {
-        match fs::calculate_archive_selection_stats(&loc, &arc_items, MAX_SCAN_ITEMS) {
-            Ok(s) => s,
-            Err(e) => {
-                show_error_dialog("選択項目の詳細取得エラー", &e);
-                return;
-            }
-        }
+    let needs_wait_dialog = archive_loc.is_some() || items.iter().any(|(_, is_dir, _)| *is_dir);
+    let stats_result: Option<Result<fs::SelectionStats, String>> = if needs_wait_dialog {
+        super::super::dialogs::run_cancellable_wait_dialog(
+            hwnd_main,
+            "詳細・合計サイズを集計中",
+            "選択項目のファイル数と合計サイズを集計しています...",
+            move |cancel| {
+                if let Some(loc) = archive_loc {
+                    fs::calculate_archive_selection_stats(&loc, &arc_items, MAX_SCAN_ITEMS)
+                } else {
+                    fs::calculate_selection_stats_cancellable(&items, MAX_SCAN_ITEMS, cancel)
+                        .ok_or_else(|| "キャンセルされました".to_string())
+                }
+            },
+        )
     } else {
-        fs::calculate_selection_stats(&items, MAX_SCAN_ITEMS)
+        Some(Ok(fs::calculate_selection_stats(&items, MAX_SCAN_ITEMS)))
+    };
+
+    let stats = match stats_result {
+        Some(Ok(s)) => s,
+        Some(Err(e)) => {
+            show_error_dialog("選択項目の詳細取得エラー", &e);
+            return;
+        }
+        None => {
+            with_state_mut(|state| {
+                state.set_status_notice("選択項目の詳細集計をキャンセルしました");
+            });
+            return;
+        }
     };
 
     let msg = format_selection_info_message(&stats, single_meta.as_ref(), MAX_SCAN_ITEMS);
@@ -975,6 +1022,33 @@ mod tests {
         assert_eq!(
             targets[0].archive_inner_path.as_deref(),
             Some("nested/doc.txt")
+        );
+    }
+
+    #[test]
+    fn test_choose_adjacent_focus_after_single_delete() {
+        use super::choose_adjacent_focus_after_single_delete;
+
+        let list = ["..", "a.txt", "b.txt", "c.txt"];
+        // 中間要素の削除は次の行へ
+        assert_eq!(
+            choose_adjacent_focus_after_single_delete(&list, "a.txt").as_deref(),
+            Some("b.txt")
+        );
+        // 末尾要素の削除は前の行へ
+        assert_eq!(
+            choose_adjacent_focus_after_single_delete(&list, "C.TXT").as_deref(),
+            Some("b.txt")
+        );
+        // 最後の1件（先頭が ".."）なら ".." へ
+        assert_eq!(
+            choose_adjacent_focus_after_single_delete(&["..", "only.txt"], "only.txt").as_deref(),
+            Some("..")
+        );
+        // 要素が1件だけなら None
+        assert_eq!(
+            choose_adjacent_focus_after_single_delete(&["only.txt"], "only.txt"),
+            None
         );
     }
 }

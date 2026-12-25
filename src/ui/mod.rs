@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::ptr::null_mut;
 
 use ffi::*;
-use helpers::{focus_and_select_all, get_window_text, to_pcwstr};
+use helpers::{focus_and_select_all, get_window_text, set_window_text, to_pcwstr};
 use pane::PaneSide;
 use state::{APP_STATE, AppState, with_state, with_state_mut};
 
@@ -251,7 +251,9 @@ fn handle_address_edit_key(
     }
     if vkey == VK_ESCAPE {
         with_state(|state| {
-            state.pane(side).set_focus();
+            let pane = state.pane(side);
+            set_window_text(hwnd_edit, &pane.current_path.to_string_lossy());
+            pane.set_focus();
         });
         return true;
     }
@@ -316,11 +318,14 @@ fn clamp_window_rect_to_work_area(
     w: i32,
     h: i32,
     work: RECT,
+    dpi: u32,
 ) -> (i32, i32, i32, i32) {
-    let work_w = (work.right - work.left).max(crate::config::MIN_WINDOW_WIDTH);
-    let work_h = (work.bottom - work.top).max(crate::config::MIN_WINDOW_HEIGHT);
-    let clamped_w = w.clamp(crate::config::MIN_WINDOW_WIDTH, work_w);
-    let clamped_h = h.clamp(crate::config::MIN_WINDOW_HEIGHT, work_h);
+    let min_w = dialogs::scale_for_dpi(crate::config::MIN_WINDOW_WIDTH, dpi);
+    let min_h = dialogs::scale_for_dpi(crate::config::MIN_WINDOW_HEIGHT, dpi);
+    let work_w = (work.right - work.left).max(min_w);
+    let work_h = (work.bottom - work.top).max(min_h);
+    let clamped_w = w.clamp(min_w, work_w);
+    let clamped_h = h.clamp(min_h, work_h);
     let max_x = (work.right - clamped_w).max(work.left);
     let max_y = (work.bottom - clamped_h).max(work.top);
     let clamped_x = x.clamp(work.left, max_x);
@@ -351,7 +356,8 @@ fn resolve_initial_window_rect(
     if unsafe { GetMonitorInfoW(hmon, &raw mut mi) } == 0 {
         return (CW_USEDEFAULT, CW_USEDEFAULT, saved_w, saved_h);
     }
-    clamp_window_rect_to_work_area(x, y, saved_w, saved_h, mi.rcWork)
+    let dpi = unsafe { GetDpiForSystem() }.max(96);
+    clamp_window_rect_to_work_area(x, y, saved_w, saved_h, mi.rcWork, dpi)
 }
 
 #[cfg(test)]
@@ -369,18 +375,28 @@ mod tests {
         };
         // 通常範囲内はそのまま
         assert_eq!(
-            clamp_window_rect_to_work_area(100, 80, 1000, 650, work),
+            clamp_window_rect_to_work_area(100, 80, 1000, 650, work, 96),
             (100, 80, 1000, 650)
         );
         // 画面外（マルチモニタ切断後など）は可視領域へ安全クランプ
         assert_eq!(
-            clamp_window_rect_to_work_area(3000, -500, 1000, 650, work),
+            clamp_window_rect_to_work_area(3000, -500, 1000, 650, work, 96),
             (920, 0, 1000, 650)
         );
         // 作業領域を超えるサイズは作業領域に収める
         assert_eq!(
-            clamp_window_rect_to_work_area(0, 0, 2500, 1500, work),
+            clamp_window_rect_to_work_area(0, 0, 2500, 1500, work, 96),
             (0, 0, 1920, 1040)
+        );
+        // 高 DPI（144 = 150%）では最小幅・最小高さも DPI スケーリングされてクランプされる
+        let (_, _, w144, h144) = clamp_window_rect_to_work_area(0, 0, 100, 100, work, 144);
+        assert_eq!(
+            w144,
+            super::dialogs::scale_for_dpi(crate::config::MIN_WINDOW_WIDTH, 144)
+        );
+        assert_eq!(
+            h144,
+            super::dialogs::scale_for_dpi(crate::config::MIN_WINDOW_HEIGHT, 144)
         );
     }
 

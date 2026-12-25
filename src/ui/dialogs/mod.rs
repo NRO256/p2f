@@ -7,6 +7,7 @@ mod progress;
 mod wait;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::null_mut;
 
@@ -24,11 +25,95 @@ pub(crate) use input::prompt_input;
 pub(crate) use progress::{ProgressReporter, run_with_progress_dialog};
 pub(crate) use wait::run_cancellable_wait_dialog;
 
+#[derive(Clone, Copy)]
+struct DialogDefIdFrame {
+    base_id: usize,
+    active_id: usize,
+}
+
+#[derive(Clone, Copy)]
+struct SubclassedEditInfo {
+    hwnd_dlg: HWND,
+    old_proc: isize,
+    tab_escape: bool,
+}
+
 thread_local! {
-    static DIALOG_DEF_ID: RefCell<usize> = const { RefCell::new(IDOK) };
+    static DIALOG_DEF_ID_STACK: RefCell<Vec<DialogDefIdFrame>> = const { RefCell::new(Vec::new()) };
+    static DIALOG_EDIT_SUBCLASSES: RefCell<HashMap<HWND, SubclassedEditInfo>> =
+        RefCell::new(HashMap::new());
     static DIALOG_THEME_DEPTH: Cell<usize> = const { Cell::new(0) };
     static DIALOG_BG_BRUSH: Cell<HBRUSH> = const { Cell::new(0) };
     static DIALOG_EDIT_BRUSH: Cell<HBRUSH> = const { Cell::new(0) };
+}
+
+unsafe extern "system" fn common_dialog_edit_proc(
+    hwnd: HWND,
+    msg: UINT,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    guard_wnd_proc(hwnd, msg, wparam, lparam, || {
+        let info = DIALOG_EDIT_SUBCLASSES.with(|m| m.borrow().get(&hwnd).copied());
+        if let Some(info) = info {
+            if info.tab_escape && msg == WM_KEYDOWN && wparam == VK_TAB && info.hwnd_dlg != 0 {
+                let shift = unsafe { GetKeyState(VK_SHIFT) < 0 };
+                let next = unsafe { GetNextDlgTabItem(info.hwnd_dlg, hwnd, i32::from(shift)) };
+                if next != 0 {
+                    unsafe {
+                        SetFocus(next);
+                    }
+                    return 0;
+                }
+            } else if info.tab_escape && msg == WM_CHAR && wparam == 0x09 {
+                return 0;
+            } else if msg == WM_KEYDOWN && wparam == VK_A && unsafe { GetKeyState(VK_CONTROL) < 0 }
+            {
+                unsafe {
+                    SendMessageW(hwnd, EM_SETSEL, 0, -1);
+                }
+                return 0;
+            } else if msg == WM_CHAR && wparam == 0x01 {
+                return 0;
+            }
+
+            if msg == WM_NCDESTROY {
+                DIALOG_EDIT_SUBCLASSES.with(|m| {
+                    m.borrow_mut().remove(&hwnd);
+                });
+            }
+
+            if info.old_proc != 0 {
+                return unsafe { CallWindowProcW(info.old_proc, hwnd, msg, wparam, lparam) };
+            }
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    })
+}
+
+pub(super) fn attach_dialog_edit_subclass(hwnd_dlg: HWND, hwnd_edit: HWND, tab_escape: bool) {
+    if hwnd_edit == 0 {
+        return;
+    }
+    let old_proc = unsafe {
+        SetWindowLongPtrW(
+            hwnd_edit,
+            GWLP_WNDPROC,
+            common_dialog_edit_proc as *const () as isize,
+        )
+    };
+    if old_proc != 0 {
+        DIALOG_EDIT_SUBCLASSES.with(|m| {
+            m.borrow_mut().insert(
+                hwnd_edit,
+                SubclassedEditInfo {
+                    hwnd_dlg,
+                    old_proc,
+                    tab_escape,
+                },
+            );
+        });
+    }
 }
 
 fn acquire_dialog_theme_brushes() {
@@ -60,8 +145,92 @@ fn release_dialog_theme_brushes() {
     }
 }
 
-pub(super) fn set_dialog_def_id(id: usize) {
-    DIALOG_DEF_ID.with(|d| *d.borrow_mut() = id);
+pub(super) struct DialogDefIdGuard;
+
+impl Drop for DialogDefIdGuard {
+    fn drop(&mut self) {
+        DIALOG_DEF_ID_STACK.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+pub(super) fn push_dialog_def_id(id: usize) -> DialogDefIdGuard {
+    let masked = id & 0xFFFF;
+    DIALOG_DEF_ID_STACK.with(|stack| {
+        stack.borrow_mut().push(DialogDefIdFrame {
+            base_id: masked,
+            active_id: masked,
+        });
+    });
+    DialogDefIdGuard
+}
+
+fn current_dialog_base_def_id() -> usize {
+    DIALOG_DEF_ID_STACK.with(|stack| stack.borrow().last().map_or(IDOK, |f| f.base_id))
+}
+
+fn current_dialog_active_def_id() -> usize {
+    DIALOG_DEF_ID_STACK.with(|stack| stack.borrow().last().map_or(IDOK, |f| f.active_id))
+}
+
+fn set_current_dialog_active_def_id(id: usize) {
+    let masked = id & 0xFFFF;
+    DIALOG_DEF_ID_STACK.with(|stack| {
+        if let Some(top) = stack.borrow_mut().last_mut() {
+            top.active_id = masked;
+        }
+    });
+}
+
+fn get_window_class_name_ascii_lower(hwnd: HWND) -> Option<String> {
+    if hwnd == 0 {
+        return None;
+    }
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase())
+}
+
+fn is_edit_control(hwnd: HWND) -> bool {
+    get_window_class_name_ascii_lower(hwnd).is_some_and(|c| c == "edit")
+}
+
+fn is_push_button_control(hwnd: HWND) -> bool {
+    if get_window_class_name_ascii_lower(hwnd).as_deref() != Some("button") {
+        return false;
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as DWORD };
+    let btn_type = style & BS_TYPEMASK;
+    btn_type == BS_PUSHBUTTON || btn_type == BS_DEFPUSHBUTTON
+}
+
+fn restore_default_button_visual_if_needed(hwnd_dlg: HWND) {
+    let focus = unsafe { GetFocus() };
+    if focus != 0 && is_push_button_control(focus) {
+        return;
+    }
+    let base_id = current_dialog_base_def_id();
+    let active_id = current_dialog_active_def_id();
+    if active_id == base_id {
+        return;
+    }
+    let h_prev = unsafe { GetDlgItem(hwnd_dlg, active_id as i32) };
+    if h_prev != 0 && is_push_button_control(h_prev) {
+        unsafe {
+            SendMessageW(h_prev, BM_SETSTYLE, BS_PUSHBUTTON as WPARAM, 1);
+        }
+    }
+    let h_base = unsafe { GetDlgItem(hwnd_dlg, base_id as i32) };
+    if h_base != 0 && is_push_button_control(h_base) {
+        unsafe {
+            SendMessageW(h_base, BM_SETSTYLE, BS_DEFPUSHBUTTON as WPARAM, 1);
+        }
+    }
+    set_current_dialog_active_def_id(base_id);
 }
 
 pub(crate) fn scale_for_dpi(px: i32, dpi: u32) -> i32 {
@@ -248,6 +417,10 @@ pub(super) fn create_modal_dialog_window(
         return None;
     }
 
+    unsafe {
+        SetWindowLongPtrW(hwnd_dlg, GWLP_USERDATA, 0);
+    }
+
     acquire_dialog_theme_brushes();
     apply_window_dark_mode(hwnd_dlg, is_dark_mode());
 
@@ -271,7 +444,6 @@ pub(super) fn run_modal_message_loop(
     prev_focus: HWND,
 ) {
     unsafe {
-        SetWindowLongPtrW(hwnd_dlg, GWLP_USERDATA, 0);
         EnableWindow(hwnd_parent, 0);
         ShowWindow(hwnd_dlg, SW_SHOW);
         UpdateWindow(hwnd_dlg);
@@ -295,7 +467,37 @@ pub(super) fn run_modal_message_loop(
             break;
         }
 
+        if msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN {
+            let focus = unsafe { GetFocus() };
+            if focus != 0 && is_push_button_control(focus) {
+                if unsafe { IsWindowEnabled(focus) != 0 } {
+                    let ctrl_id = unsafe { GetDlgCtrlID(focus) } as usize;
+                    if ctrl_id != 0 {
+                        unsafe {
+                            SendMessageW(hwnd_dlg, WM_COMMAND, ctrl_id, focus as LPARAM);
+                        }
+                    }
+                }
+                if !is_open(hwnd_dlg) {
+                    break;
+                }
+                continue;
+            }
+            let def_id = current_dialog_base_def_id();
+            let h_def = unsafe { GetDlgItem(hwnd_dlg, def_id as i32) };
+            if h_def == 0 || unsafe { IsWindowEnabled(h_def) != 0 } {
+                unsafe {
+                    SendMessageW(hwnd_dlg, WM_COMMAND, def_id, h_def as LPARAM);
+                }
+            }
+            if !is_open(hwnd_dlg) {
+                break;
+            }
+            continue;
+        }
+
         if unsafe { IsDialogMessageW(hwnd_dlg, &raw const msg) } != 0 {
+            restore_default_button_visual_if_needed(hwnd_dlg);
             if !is_open(hwnd_dlg) {
                 break;
             }
@@ -336,14 +538,19 @@ pub(super) fn run_modal_message_loop(
     }
 }
 
-pub(super) fn handle_common_dialog_msg(hwnd: HWND, msg: UINT, wparam: WPARAM) -> Option<LRESULT> {
+pub(super) fn handle_common_dialog_msg(
+    hwnd: HWND,
+    msg: UINT,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
     match msg {
         DM_GETDEFID => {
-            let def_id = DIALOG_DEF_ID.with(|d| *d.borrow());
+            let def_id = current_dialog_active_def_id();
             Some((((DC_HASDEFID << 16) | (def_id & 0xFFFF)) as isize) as LRESULT)
         }
         DM_SETDEFID => {
-            DIALOG_DEF_ID.with(|d| *d.borrow_mut() = wparam & 0xFFFF);
+            set_current_dialog_active_def_id(wparam & 0xFFFF);
             Some(1)
         }
         WM_ERASEBKGND => {
@@ -360,7 +567,34 @@ pub(super) fn handle_common_dialog_msg(hwnd: HWND, msg: UINT, wparam: WPARAM) ->
             }
             None
         }
-        WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+        WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            if hdc != 0 {
+                if is_edit_control(lparam as HWND) {
+                    let hbr = DIALOG_EDIT_BRUSH.with(Cell::get);
+                    if hbr != 0 {
+                        let colors = current_pane_theme_colors();
+                        unsafe {
+                            SetBkColor(hdc, colors.active_bg);
+                            SetTextColor(hdc, colors.active_fg);
+                        }
+                        return Some(hbr as LRESULT);
+                    }
+                } else {
+                    let hbr = DIALOG_BG_BRUSH.with(Cell::get);
+                    if hbr != 0 {
+                        let colors = current_pane_theme_colors();
+                        unsafe {
+                            SetBkColor(hdc, colors.window_bg);
+                            SetTextColor(hdc, colors.active_fg);
+                        }
+                        return Some(hbr as LRESULT);
+                    }
+                }
+            }
+            None
+        }
+        WM_CTLCOLORDLG | WM_CTLCOLORBTN => {
             let hbr = DIALOG_BG_BRUSH.with(Cell::get);
             let hdc = wparam as HDC;
             if hbr != 0 && hdc != 0 {
@@ -455,5 +689,32 @@ mod tests {
         assert!(h96 > 128);
         assert!(w144 > w96);
         assert!(h144 > h96);
+    }
+
+    #[test]
+    fn test_dialog_def_id_stack_nested_restore_and_active_override() {
+        use super::{
+            IDCANCEL, IDOK, current_dialog_active_def_id, current_dialog_base_def_id,
+            push_dialog_def_id, set_current_dialog_active_def_id,
+        };
+        assert_eq!(current_dialog_base_def_id(), IDOK);
+        {
+            let _g1 = push_dialog_def_id(IDCANCEL);
+            assert_eq!(current_dialog_base_def_id(), IDCANCEL);
+            assert_eq!(current_dialog_active_def_id(), IDCANCEL);
+            {
+                let _g2 = push_dialog_def_id(1003);
+                assert_eq!(current_dialog_base_def_id(), 1003);
+                assert_eq!(current_dialog_active_def_id(), 1003);
+                // DM_SETDEFID 相当で active_id のみ変化しても base_id は維持される
+                set_current_dialog_active_def_id(IDCANCEL);
+                assert_eq!(current_dialog_active_def_id(), IDCANCEL);
+                assert_eq!(current_dialog_base_def_id(), 1003);
+            }
+            // ネスト閉鎖後は外側の既定 ID へ復元される
+            assert_eq!(current_dialog_base_def_id(), IDCANCEL);
+            assert_eq!(current_dialog_active_def_id(), IDCANCEL);
+        }
+        assert_eq!(current_dialog_base_def_id(), IDOK);
     }
 }

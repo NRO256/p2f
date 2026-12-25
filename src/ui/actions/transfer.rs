@@ -257,7 +257,7 @@ fn validate_opposite_transfer_guards(
         }
         (Some(sa), Some(da)) => {
             if fs::paths_equal_ignore_case(&sa.archive_path, &da.archive_path) {
-                if sa.inner_dir.eq_ignore_ascii_case(&da.inner_dir) {
+                if fs::components_equal_ignore_case(&sa.inner_dir, &da.inner_dir) {
                     show_error_dialog(
                         &format!("{op_label}不可"),
                         &format!("同一フォルダへの{op_label}はできません。"),

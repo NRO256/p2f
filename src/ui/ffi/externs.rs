@@ -52,7 +52,11 @@ unsafe extern "system" {
     pub(crate) fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
     pub(crate) fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     pub(crate) fn IsWindow(hWnd: HWND) -> BOOL;
+    pub(crate) fn IsWindowEnabled(hWnd: HWND) -> BOOL;
     pub(crate) fn IsChild(hWndParent: HWND, hWnd: HWND) -> BOOL;
+    pub(crate) fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;
+    pub(crate) fn GetDlgCtrlID(hWnd: HWND) -> i32;
+    pub(crate) fn GetDlgItem(hDlg: HWND, nIDDlgItem: i32) -> HWND;
     pub(crate) fn GetWindowPlacement(hWnd: HWND, lpwndpl: *mut WINDOWPLACEMENT) -> BOOL;
     pub(crate) fn SetTimer(
         hWnd: HWND,
@@ -80,6 +84,7 @@ unsafe extern "system" {
         uType: UINT,
     ) -> i32;
     pub(crate) fn GetKeyState(nVirtKey: i32) -> i16;
+    pub(crate) fn GetDpiForSystem() -> UINT;
     pub(crate) fn GetDpiForWindow(hwnd: HWND) -> UINT;
     pub(crate) fn AdjustWindowRectExForDpi(
         lpRect: *mut RECT,
@@ -117,6 +122,13 @@ unsafe extern "system" {
     pub(crate) fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> BOOL;
     pub(crate) fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
     pub(crate) fn FrameRect(hDC: HDC, lprc: *const RECT, hbr: HANDLE) -> i32;
+    pub(crate) fn DrawTextW(
+        hdc: HDC,
+        lpchText: *const u16,
+        cchText: i32,
+        lprc: *mut RECT,
+        format: UINT,
+    ) -> i32;
     pub(crate) fn GetSysColor(nIndex: i32) -> DWORD;
     pub(crate) fn GetSysColorBrush(nIndex: i32) -> HANDLE;
     pub(crate) fn SystemParametersInfoW(
@@ -230,8 +242,12 @@ unsafe extern "system" {
 unsafe extern "system" {
     pub(crate) fn CreateFontIndirectW(lplf: *const LOGFONTW) -> HFONT;
     pub(crate) fn CreateSolidBrush(color: COLORREF) -> HBRUSH;
+    pub(crate) fn CreatePen(iStyle: i32, cWidth: i32, color: COLORREF) -> HANDLE;
+    pub(crate) fn SelectObject(hdc: HDC, h: isize) -> isize;
+    pub(crate) fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     pub(crate) fn SetBkColor(hdc: HDC, color: COLORREF) -> COLORREF;
     pub(crate) fn SetTextColor(hdc: HDC, color: COLORREF) -> COLORREF;
+    pub(crate) fn Polygon(hdc: HDC, apt: *const POINT, cpt: i32) -> BOOL;
     pub(crate) fn DeleteObject(ho: isize) -> BOOL;
 }
 

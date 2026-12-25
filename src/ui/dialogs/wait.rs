@@ -6,7 +6,7 @@ use super::super::controls::apply_font_to_controls;
 use super::super::ffi::*;
 use super::{
     DialogChildSpec, close_dialog, create_dialog_child, create_modal_dialog_window, guard_wnd_proc,
-    handle_common_dialog_msg, run_modal_message_loop, set_dialog_def_id,
+    handle_common_dialog_msg, push_dialog_def_id, run_modal_message_loop,
 };
 
 struct WaitDialogState {
@@ -105,7 +105,7 @@ unsafe extern "system" fn wait_dlg_wnd_proc(
             });
             0
         }
-        _ => handle_common_dialog_msg(hwnd, msg, wparam)
+        _ => handle_common_dialog_msg(hwnd, msg, wparam, lparam)
             .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }),
     })
 }
@@ -198,7 +198,7 @@ where
         }
     });
 
-    set_dialog_def_id(IDCANCEL);
+    let _def_id_guard = push_dialog_def_id(IDCANCEL);
     run_modal_message_loop(hwnd_dlg, hwnd_parent, hfont, h_cancel, prev_focus);
 
     closed.store(true, Ordering::Release);

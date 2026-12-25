@@ -27,24 +27,7 @@ fn next_temp_dir_token() -> u64 {
 }
 
 fn remove_temp_dir_safely(path: &Path) {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return;
-    };
-    let ft = meta.file_type();
-    if ft.is_symlink() {
-        if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-            let _ = fs::remove_dir(path);
-        } else {
-            let _ = fs::remove_file(path);
-        }
-        return;
-    }
-    if ft.is_dir() {
-        let _ = fs::remove_dir_all(path);
-    }
+    let _ = crate::fs::remove_dir_all_safely(path);
 }
 
 pub struct TempDirGuard {

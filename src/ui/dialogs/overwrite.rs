@@ -7,7 +7,7 @@ use super::super::controls::apply_font_to_controls;
 use super::super::ffi::*;
 use super::{
     DialogChildSpec, close_dialog, create_dialog_child, create_modal_dialog_window, guard_wnd_proc,
-    handle_common_dialog_msg, run_modal_message_loop, set_dialog_def_id,
+    handle_common_dialog_msg, push_dialog_def_id, run_modal_message_loop,
 };
 
 const ID_OVERWRITE: usize = 1001;
@@ -25,7 +25,7 @@ pub(super) fn prompt_overwrite_confirm(
     is_move: bool,
 ) -> ConflictAction {
     OVERWRITE_RESULT.with(|r| *r.borrow_mut() = ConflictAction::Cancel);
-    set_dialog_def_id(ID_SKIP);
+    let _def_id_guard = push_dialog_def_id(ID_SKIP);
 
     let Some((hwnd_dlg, hinst, hfont, dpi, prev_focus)) = create_modal_dialog_window(
         hwnd_parent,
@@ -145,7 +145,7 @@ unsafe extern "system" fn overwrite_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     guard_wnd_proc(hwnd, msg, wparam, lparam, || {
-        if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam) {
+        if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam, lparam) {
             return res;
         }
 

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::archive;
 use super::entry::FileEntry;
-use super::time::{format_system_time, format_unix_secs};
+use super::time::{filetime_ticks_to_unix_ms, format_filetime_ticks};
 
 pub fn list_directory(dir: &Path) -> Result<Vec<FileEntry>, String> {
     list_directory_detailed(dir).map_err(super::DirectoryLoadError::into_message)
@@ -62,6 +62,9 @@ pub fn list_directory_detailed_cancellable(
     }
 
     for entry_res in read_dir {
+        if cancel.load(Ordering::Acquire) {
+            return Err(super::DirectoryLoadError::Cancelled);
+        }
         let Ok(entry) = entry_res else {
             continue;
         };
@@ -75,13 +78,9 @@ pub fn list_directory_detailed_cancellable(
         let is_dir = metadata.is_dir();
         let size = if is_dir { 0 } else { metadata.len() };
 
-        let (modified_str, modified_ms) = match metadata.modified() {
-            Ok(time) => match time.duration_since(std::time::UNIX_EPOCH) {
-                Ok(dur) => (format_unix_secs(dur.as_secs()), dur.as_millis() as u64),
-                Err(_) => (String::new(), 0),
-            },
-            Err(_) => (String::new(), 0),
-        };
+        let last_write_ticks = metadata.last_write_time();
+        let modified_str = format_filetime_ticks(last_write_ticks);
+        let modified_ms = filetime_ticks_to_unix_ms(last_write_ticks);
 
         let file_attributes = metadata.file_attributes();
         let is_hidden = (file_attributes & 0x02) != 0;
@@ -119,7 +118,7 @@ pub(crate) fn format_file_brief(path: &Path) -> String {
     } else {
         format_size(meta.len())
     };
-    let modified = meta.modified().map(format_system_time).unwrap_or_default();
+    let modified = format_filetime_ticks(meta.last_write_time());
     if modified.is_empty() {
         size_str
     } else {
@@ -288,6 +287,8 @@ pub(crate) fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
         h_name_mappings: isize,
         lpsz_progress_title: *const u16,
     }
+    const _: () = assert!(cfg!(target_pointer_width = "64"));
+    const _: () = assert!(std::mem::size_of::<SHFILEOPSTRUCTW>() == 56);
 
     #[link(name = "shell32")]
     unsafe extern "system" {
@@ -380,7 +381,7 @@ where
                 return Ok(false);
             }
         }
-        fs::remove_dir(path).map_err(|e| format!("フォルダ削除失敗: {e}"))?;
+        super::remove_dir_clearing_readonly(path).map_err(|e| format!("フォルダ削除失敗: {e}"))?;
         on_progress(&name, 0, 1);
     } else if ft.is_dir() || (ft.is_symlink() && (meta.file_attributes() & 0x10) != 0) {
         // ジャンクション・ディレクトリシンボリックリンクは中身へ潜らずリンクのみ削除
@@ -388,21 +389,7 @@ where
         on_progress(&name, 0, 1);
     } else {
         let size = meta.len();
-        if let Err(e) = fs::remove_file(path) {
-            const FILE_ATTRIBUTE_READONLY: u32 = 0x01;
-            let is_readonly_regular =
-                !ft.is_symlink() && (meta.file_attributes() & FILE_ATTRIBUTE_READONLY) != 0;
-            if e.kind() == std::io::ErrorKind::PermissionDenied && is_readonly_regular {
-                let mut perms = meta.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                perms.set_readonly(false);
-                fs::set_permissions(path, perms)
-                    .map_err(|pe| format!("読み取り専用属性の解除失敗: {pe}"))?;
-                fs::remove_file(path).map_err(|re| format!("ファイル削除失敗: {re}"))?;
-            } else {
-                return Err(format!("ファイル削除失敗: {e}"));
-            }
-        }
+        super::remove_file_clearing_readonly(path).map_err(|e| format!("ファイル削除失敗: {e}"))?;
         on_progress(&name, size, 1);
     }
 
@@ -424,10 +411,22 @@ pub fn calculate_selection_stats(
     items: &[(PathBuf, bool, u64)],
     max_items: usize,
 ) -> SelectionStats {
+    let cancel = AtomicBool::new(false);
+    calculate_selection_stats_cancellable(items, max_items, &cancel).unwrap_or_default()
+}
+
+pub fn calculate_selection_stats_cancellable(
+    items: &[(PathBuf, bool, u64)],
+    max_items: usize,
+    cancel: &AtomicBool,
+) -> Option<SelectionStats> {
     let mut stats = SelectionStats::default();
     let mut stack: Vec<PathBuf> = Vec::new();
 
     for (path, is_dir, size) in items {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         if *is_dir {
             stats.selected_dirs += 1;
             if let Ok(meta) = fs::symlink_metadata(path)
@@ -444,13 +443,19 @@ pub fn calculate_selection_stats(
 
     let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
         for entry_res in rd {
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
             if visited >= max_items {
                 stats.truncated = true;
-                return stats;
+                return Some(stats);
             }
             let Ok(entry) = entry_res else {
                 continue;
@@ -472,7 +477,7 @@ pub fn calculate_selection_stats(
         }
     }
 
-    stats
+    Some(stats)
 }
 
 #[cfg(test)]
@@ -508,5 +513,19 @@ mod tests {
 
         let boundary_msg = format_recycle_bin_error(259, 124);
         assert!(boundary_msg.contains("260文字超過"));
+    }
+
+    #[test]
+    fn test_list_directory_and_selection_stats_respect_cancel() {
+        let cur = std::env::current_dir().unwrap();
+        let cancel = AtomicBool::new(true);
+        let res = list_directory_detailed_cancellable(&cur, &cancel);
+        assert!(matches!(
+            res,
+            Err(super::super::DirectoryLoadError::Cancelled)
+        ));
+
+        let stats = calculate_selection_stats_cancellable(&[(cur, true, 0)], 100, &cancel);
+        assert!(stats.is_none());
     }
 }

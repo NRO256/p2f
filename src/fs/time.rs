@@ -1,5 +1,3 @@
-use std::time::SystemTime;
-
 const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
 const TICKS_PER_SEC: u64 = 10_000_000;
 const TICKS_PER_MS: u64 = 10_000;
@@ -42,13 +40,10 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-pub(crate) fn format_unix_secs(secs: u64) -> String {
-    let Some(ticks) = secs
-        .checked_add(WINDOWS_TO_UNIX_EPOCH_SECS)
-        .and_then(|s| s.checked_mul(TICKS_PER_SEC))
-    else {
+pub(crate) fn format_filetime_ticks(ticks: u64) -> String {
+    if ticks == 0 {
         return String::new();
-    };
+    }
     let ft = FILETIME {
         dw_low_date_time: (ticks & 0xFFFF_FFFF) as u32,
         dw_high_date_time: (ticks >> 32) as u32,
@@ -70,6 +65,22 @@ pub(crate) fn format_unix_secs(secs: u64) -> String {
         "{:04}-{:02}-{:02} {:02}:{:02}",
         local_st.w_year, local_st.w_month, local_st.w_day, local_st.w_hour, local_st.w_minute
     )
+}
+
+pub(crate) fn filetime_ticks_to_unix_ms(ticks: u64) -> u64 {
+    let epoch_ticks = WINDOWS_TO_UNIX_EPOCH_SECS * TICKS_PER_SEC;
+    ticks.saturating_sub(epoch_ticks) / TICKS_PER_MS
+}
+
+#[cfg(test)]
+fn format_unix_secs(secs: u64) -> String {
+    let Some(ticks) = secs
+        .checked_add(WINDOWS_TO_UNIX_EPOCH_SECS)
+        .and_then(|s| s.checked_mul(TICKS_PER_SEC))
+    else {
+        return String::new();
+    };
+    format_filetime_ticks(ticks)
 }
 
 pub(crate) fn local_ymdhms_to_unix_ms(
@@ -104,13 +115,6 @@ pub(crate) fn local_ymdhms_to_unix_ms(
     ticks.saturating_sub(epoch_ticks) / TICKS_PER_MS
 }
 
-pub(crate) fn format_system_time(st: SystemTime) -> String {
-    use std::time::UNIX_EPOCH;
-    st.duration_since(UNIX_EPOCH)
-        .map(|d| format_unix_secs(d.as_secs()))
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +139,12 @@ mod tests {
             let expected_minute_ms = (unix_secs - (unix_secs % 60)) * 1000;
             assert_eq!(roundtrip_ms, expected_minute_ms);
         }
+
+        // 1970 年以前（例: 1969-12-31 00:00 UTC）も FILETIME ticks 直接変換で空にならず書式化できる
+        let ticks_1969 = (WINDOWS_TO_UNIX_EPOCH_SECS - 86_400) * TICKS_PER_SEC;
+        let pre_epoch = format_filetime_ticks(ticks_1969);
+        assert_eq!(pre_epoch.len(), 16);
+        assert!(pre_epoch.starts_with("1969-"));
+        assert_eq!(filetime_ticks_to_unix_ms(ticks_1969), 0);
     }
 }

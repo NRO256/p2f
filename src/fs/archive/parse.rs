@@ -337,7 +337,166 @@ fn collect_line_tokens(line: &str, max_tokens: usize) -> Vec<(&str, usize, usize
     tokens
 }
 
-fn split_tar_verbose_line(line: &str) -> Result<(&str, u64, &str), String> {
+fn parse_tar_month_num(tok: &str) -> Option<u16> {
+    if let Ok(m) = tok.parse::<u16>()
+        && (1..=12).contains(&m)
+    {
+        return Some(m);
+    }
+    if let Some(prefix) = tok.strip_suffix('月')
+        && let Ok(m) = prefix.parse::<u16>()
+        && (1..=12).contains(&m)
+    {
+        return Some(m);
+    }
+    let lower = tok.trim_end_matches('.').to_ascii_lowercase();
+    match lower.as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn current_local_year_month_day() -> (u16, u16, u16) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct LocalSystemTime {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(lpSystemTime: *mut LocalSystemTime);
+    }
+    let mut st = LocalSystemTime::default();
+    unsafe {
+        GetLocalTime(&raw mut st);
+    }
+    (
+        st.w_year.max(1970),
+        st.w_month.clamp(1, 12),
+        st.w_day.clamp(1, 31),
+    )
+}
+
+fn parse_tar_bsdtar_datetime(
+    month_tok: &str,
+    day_tok: &str,
+    time_or_year_tok: &str,
+) -> (String, u64) {
+    let Some(month) = parse_tar_month_num(month_tok) else {
+        return (String::new(), 0);
+    };
+    let Some(day) = day_tok
+        .strip_suffix('日')
+        .unwrap_or(day_tok)
+        .parse::<u16>()
+        .ok()
+    else {
+        return (String::new(), 0);
+    };
+    if time_or_year_tok.len() == 4
+        && let Ok(year) = time_or_year_tok.parse::<u16>()
+    {
+        let ms = local_ymdhms_to_unix_ms(year, month, day, 0, 0, 0);
+        return (format!("{year:04}-{month:02}-{day:02} 00:00"), ms);
+    }
+    if is_hhmm_token(time_or_year_tok)
+        && let (Ok(hh), Ok(mm)) = (
+            time_or_year_tok[0..2].parse::<u16>(),
+            time_or_year_tok[3..5].parse::<u16>(),
+        )
+    {
+        let (now_y, now_m, now_d) = current_local_year_month_day();
+        let year = if (month, day) > (now_m, now_d) {
+            now_y.saturating_sub(1)
+        } else {
+            now_y
+        };
+        let ms = local_ymdhms_to_unix_ms(year, month, day, hh, mm, 0);
+        return (format!("{year:04}-{month:02}-{day:02} {hh:02}:{mm:02}"), ms);
+    }
+    (String::new(), 0)
+}
+
+fn parse_tar_iso_datetime(date_tok: &str, hhmm_tok: &str) -> (String, u64) {
+    let (Ok(year), Ok(month), Ok(day), Ok(hh), Ok(mm)) = (
+        date_tok[0..4].parse::<u16>(),
+        date_tok[5..7].parse::<u16>(),
+        date_tok[8..10].parse::<u16>(),
+        hhmm_tok[0..2].parse::<u16>(),
+        hhmm_tok[3..5].parse::<u16>(),
+    ) else {
+        return (String::new(), 0);
+    };
+    let ms = local_ymdhms_to_unix_ms(year, month, day, hh, mm, 0);
+    (format!("{year:04}-{month:02}-{day:02} {hh:02}:{mm:02}"), ms)
+}
+
+fn decode_tar_output(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    const CP_ACP: u32 = 0;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            CodePage: u32,
+            dwFlags: u32,
+            lpMultiByteStr: *const u8,
+            cbMultiByte: i32,
+            lpWideCharStr: *mut u16,
+            cchWideChar: i32,
+        ) -> i32;
+    }
+    if bytes.len() <= i32::MAX as usize {
+        let needed = unsafe {
+            MultiByteToWideChar(
+                CP_ACP,
+                0,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if needed > 0 {
+            let mut wide = vec![0u16; needed as usize];
+            let written = unsafe {
+                MultiByteToWideChar(
+                    CP_ACP,
+                    0,
+                    bytes.as_ptr(),
+                    bytes.len() as i32,
+                    wide.as_mut_ptr(),
+                    needed,
+                )
+            };
+            if written > 0 {
+                return String::from_utf16_lossy(&wide[..written as usize]);
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn split_tar_verbose_line(line: &str) -> Result<(&str, u64, String, u64, &str), String> {
     let tokens = collect_line_tokens(line, 32);
     let Some(&(mode, _, _)) = tokens.first() else {
         return Err(format!(
@@ -385,7 +544,9 @@ fn split_tar_verbose_line(line: &str) -> Result<(&str, u64, &str), String> {
             && let Some(name) = line.get(after + 1..)
             && !name.is_empty()
         {
-            return Ok((mode, size, name));
+            let (modified_str, modified_ms) =
+                parse_tar_bsdtar_datetime(tokens[i + 1].0, tokens[i + 2].0, tokens[i + 3].0);
+            return Ok((mode, size, modified_str, modified_ms, name));
         }
     }
 
@@ -402,7 +563,9 @@ fn split_tar_verbose_line(line: &str) -> Result<(&str, u64, &str), String> {
             && let Some(name) = line.get(after + 1..)
             && !name.is_empty()
         {
-            return Ok((mode, size, name));
+            let (modified_str, modified_ms) =
+                parse_tar_iso_datetime(tokens[i + 1].0, tokens[i + 2].0);
+            return Ok((mode, size, modified_str, modified_ms, name));
         }
     }
 
@@ -418,7 +581,7 @@ pub fn parse_tar_list_output(text: &str) -> Result<Vec<RawArchiveEntry>, String>
         if line.is_empty() {
             continue;
         }
-        let (mode, sz, raw_path) = split_tar_verbose_line(line)?;
+        let (mode, sz, modified_str, modified_ms, raw_path) = split_tar_verbose_line(line)?;
         let is_dir = mode.starts_with('d') || raw_path.ends_with('/') || raw_path.ends_with('\\');
         let size = if is_dir { 0 } else { sz };
         if let Some(norm_path) = normalize_archive_rel_path(raw_path)? {
@@ -427,8 +590,8 @@ pub fn parse_tar_list_output(text: &str) -> Result<Vec<RawArchiveEntry>, String>
                 path: norm_path,
                 is_dir,
                 size,
-                modified_str: String::new(),
-                modified_ms: 0,
+                modified_str,
+                modified_ms,
                 is_hidden: false,
                 attr_str,
             });
@@ -522,7 +685,7 @@ pub fn list_archive_raw_entries(archive_path: &Path) -> Result<Vec<RawArchiveEnt
     let mut cmd = Command::new(find_tar_exe());
     cmd.arg("-tvf").arg(&abs_archive);
     let stdout = run_output_command(&mut cmd, "書庫一覧の取得に失敗しました")?;
-    let text = String::from_utf8_lossy(&stdout);
+    let text = decode_tar_output(&stdout);
     parse_tar_list_output(&text)
 }
 
@@ -852,9 +1015,19 @@ drwxr-xr-x  0 NT AUTHORITY\\SYSTEM Users           0 12月 20 09:30 sub dir/
         assert_eq!(parsed_tar.len(), 2);
         assert_eq!(parsed_tar[0].path, "report 2024.txt");
         assert_eq!(parsed_tar[0].size, 1234);
+        assert_eq!(parsed_tar[0].modified_str, "2024-01-02 00:00");
+        assert!(parsed_tar[0].modified_ms > 0);
         assert!(!parsed_tar[0].is_dir);
         assert_eq!(parsed_tar[1].path, "sub dir");
         assert!(parsed_tar[1].is_dir);
+        assert!(parsed_tar[1].modified_str.ends_with("-12-20 09:30"));
+
+        // GNU tar ISO 日時形式
+        let gnu_tar = "-rw-r--r-- root/root 42 2025-03-15 14:22 readme.md\n";
+        let parsed_gnu = parse_tar_list_output(gnu_tar).expect("gnu tar ok");
+        assert_eq!(parsed_gnu.len(), 1);
+        assert_eq!(parsed_gnu[0].modified_str, "2025-03-15 14:22");
+        assert!(parsed_gnu[0].modified_ms > 0);
 
         // is_safe_archive_rel_path: 予約名・末尾ドット/空白・制御文字拒否
         assert!(!is_safe_archive_rel_path("CON"));

@@ -68,7 +68,10 @@ pub(crate) const CF_HDROP: UINT = 15;
 pub(crate) const DROPEFFECT_COPY: DWORD = 1;
 pub(crate) const DROPEFFECT_MOVE: DWORD = 2;
 
+pub(crate) const BS_PUSHBUTTON: DWORD = 0x0000;
 pub(crate) const BS_DEFPUSHBUTTON: DWORD = 0x0001;
+pub(crate) const BS_TYPEMASK: DWORD = 0x000F;
+pub(crate) const BM_SETSTYLE: UINT = 0x00F4;
 pub(crate) const IDOK: usize = 1;
 pub(crate) const IDCANCEL: usize = 2;
 
@@ -92,6 +95,7 @@ pub(crate) const WM_ERASEBKGND: UINT = 0x0014;
 pub(crate) const WM_SYSCOLORCHANGE: UINT = 0x0015;
 pub(crate) const WM_SETTINGCHANGE: UINT = 0x001A;
 pub(crate) const WM_SETFONT: UINT = 0x0030;
+pub(crate) const WM_GETFONT: UINT = 0x0031;
 pub(crate) const WM_NOTIFY: UINT = 0x004E;
 pub(crate) const WM_KEYDOWN: UINT = 0x0100;
 pub(crate) const WM_SYSKEYDOWN: UINT = 0x0104;
@@ -109,6 +113,7 @@ pub(crate) const RRF_RT_REG_DWORD: DWORD = 0x0000_0010;
 pub(crate) const WM_DROPFILES: UINT = 0x0233;
 pub(crate) const WM_CONTEXTMENU: UINT = 0x007B;
 pub(crate) const WM_SETICON: UINT = 0x0080;
+pub(crate) const WM_NCDESTROY: UINT = 0x0082;
 pub(crate) const ICON_SMALL: usize = 0;
 pub(crate) const ICON_BIG: usize = 1;
 pub(crate) const IMAGE_ICON: UINT = 1;
@@ -118,6 +123,7 @@ pub(crate) const IDI_APP_ICON: usize = 1;
 pub(crate) const WM_DPICHANGED: UINT = 0x02E0;
 pub(crate) const WM_USER: UINT = 0x0400;
 pub(crate) const WM_APP_WORKER_WAKEUP: UINT = 0x8001;
+pub(crate) const WM_APP_STARTUP_LOAD: UINT = 0x8002;
 pub(crate) const GWLP_USERDATA: i32 = -21;
 pub(crate) const DM_GETDEFID: UINT = WM_USER;
 pub(crate) const DM_SETDEFID: UINT = WM_USER + 1;
@@ -162,6 +168,7 @@ pub(crate) const LVM_SETTEXTCOLOR: UINT = LVM_FIRST + 36;
 pub(crate) const LVM_SETTEXTBKCOLOR: UINT = LVM_FIRST + 38;
 pub(crate) const LVM_SETITEMSTATE: UINT = LVM_FIRST + 43;
 pub(crate) const LVM_GETITEMSTATE: UINT = LVM_FIRST + 44;
+pub(crate) const LVM_SETITEMCOUNT: UINT = LVM_FIRST + 47;
 pub(crate) const LVM_ENSUREVISIBLE: UINT = LVM_FIRST + 19;
 pub(crate) const LVM_GETITEMRECT: UINT = LVM_FIRST + 14;
 pub(crate) const LVM_GETSELECTEDCOUNT: UINT = LVM_FIRST + 50;
@@ -200,11 +207,24 @@ pub(crate) const CDDS_ITEM: DWORD = 0x0001_0000;
 pub(crate) const CDDS_ITEMPREPAINT: DWORD = CDDS_ITEM | CDDS_PREPAINT;
 pub(crate) const CDRF_DODEFAULT: LRESULT = 0x0000_0000;
 pub(crate) const CDRF_NEWFONT: LRESULT = 0x0000_0002;
+pub(crate) const CDRF_SKIPDEFAULT: LRESULT = 0x0000_0004;
 pub(crate) const CDRF_NOTIFYITEMDRAW: LRESULT = 0x0000_0020;
 
+pub(crate) const TRANSPARENT: i32 = 1;
+pub(crate) const PS_SOLID: i32 = 0;
+pub(crate) const DT_LEFT: UINT = 0x0000_0000;
+pub(crate) const DT_RIGHT: UINT = 0x0000_0002;
+pub(crate) const DT_VCENTER: UINT = 0x0000_0004;
+pub(crate) const DT_SINGLELINE: UINT = 0x0000_0020;
+pub(crate) const DT_NOPREFIX: UINT = 0x0000_0800;
+pub(crate) const DT_END_ELLIPSIS: UINT = 0x0000_8000;
+
 // StatusBar / ProgressBar Messages
-pub(crate) const SB_SETTEXTW: UINT = WM_USER + 11;
 pub(crate) const SB_SETPARTS: UINT = WM_USER + 4;
+pub(crate) const SB_GETPARTS: UINT = WM_USER + 6;
+pub(crate) const SB_SETTEXTW: UINT = WM_USER + 11;
+pub(crate) const SB_GETTEXTLENGTHW: UINT = WM_USER + 12;
+pub(crate) const SB_GETTEXTW: UINT = WM_USER + 13;
 pub(crate) const PBM_SETPOS: UINT = WM_USER + 2;
 pub(crate) const PBM_SETRANGE32: UINT = WM_USER + 6;
 
@@ -291,6 +311,7 @@ pub(crate) const SND_MEMORY: DWORD = 0x0004;
 pub(crate) const WM_GETMINMAXINFO: UINT = 0x0024;
 pub(crate) const WM_CHAR: UINT = 0x0102;
 pub(crate) const GWLP_WNDPROC: i32 = -4;
+pub(crate) const GWL_STYLE: i32 = -16;
 
 // ListView / Header
 pub(crate) const LVM_GETCOLUMNWIDTH: UINT = LVM_FIRST + 29;
@@ -298,7 +319,9 @@ pub(crate) const LVM_GETHEADER: UINT = LVM_FIRST + 31;
 pub(crate) const HDM_FIRST: UINT = 0x1200;
 pub(crate) const HDM_GETITEMW: UINT = HDM_FIRST + 11;
 pub(crate) const HDM_SETITEMW: UINT = HDM_FIRST + 12;
+pub(crate) const HDI_TEXT: UINT = 0x0002;
 pub(crate) const HDI_FORMAT: UINT = 0x0004;
+pub(crate) const HDF_RIGHT: i32 = 0x0001;
 pub(crate) const HDF_SORTDOWN: i32 = 0x0200;
 pub(crate) const HDF_SORTUP: i32 = 0x0400;
 

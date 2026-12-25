@@ -147,6 +147,18 @@ pub(crate) fn list_drives() -> Vec<DriveInfo> {
             continue;
         }
 
+        // 切断済みネットワークドライブへの同期問い合わせによる UI フリーズを防ぐ
+        if drive_type == DRIVE_REMOTE {
+            drives.push(DriveInfo {
+                letter,
+                label: String::new(),
+                kind_label: drive_type_label(drive_type),
+                free_bytes: None,
+                total_bytes: None,
+            });
+            continue;
+        }
+
         let mut vol_name = [0u16; 261];
         let ok = unsafe {
             GetVolumeInformationW(

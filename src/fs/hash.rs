@@ -361,12 +361,38 @@ pub fn normalize_expected_hash(input: &str) -> Option<String> {
 
     let body = strip_algorithm_prefix(trimmed);
 
-    // "SHA256SUMS" 形式（"<hex>  filename" または "<hex> *filename"）を優先解釈
-    let mut parts = body.split_whitespace();
-    if let (Some(first), Some(_second)) = (parts.next(), parts.next())
-        && is_valid_hex_digest_len(first.len())
-        && first.bytes().all(|b| b.is_ascii_hexdigit())
+    let tokens: Vec<&str> = body.split_whitespace().collect();
+    if tokens.len() >= 2
+        && is_valid_hex_digest_len(tokens[0].len())
+        && tokens[0].bytes().all(|b| b.is_ascii_hexdigit())
     {
+        let first = tokens[0];
+        let after_first = &body[first.len()..];
+        let has_double_space_or_tab =
+            after_first.starts_with("  ") || after_first.starts_with('\t');
+        let second_starts_with_star = tokens[1].starts_with('*');
+        let all_tokens_hex = tokens
+            .iter()
+            .all(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit()));
+        let uniform_len = tokens.iter().all(|t| t.len() == first.len());
+        let total_len: usize = tokens.iter().map(|t| t.len()).sum();
+
+        // 2連続空白・タブ・先頭'*' がなく、全トークンが均等長の16進数で連結長が有効ダイジェスト長
+        // （例: 32+32=64 の SHA-256 や 64+64=128 の SHA-512）の場合は分割貼り付けとして連結する
+        if !has_double_space_or_tab
+            && !second_starts_with_star
+            && all_tokens_hex
+            && uniform_len
+            && is_valid_hex_digest_len(total_len)
+        {
+            let mut joined = String::with_capacity(total_len);
+            for t in &tokens {
+                joined.push_str(&t.to_ascii_lowercase());
+            }
+            return Some(joined);
+        }
+
+        // それ以外は SHA256SUMS 形式（"<hex>  filename" / "<hex> *filename" / 16進数ファイル名）
         return Some(first.to_ascii_lowercase());
     }
 
@@ -641,6 +667,50 @@ mod tests {
             HashVerificationResult::Mismatch {
                 invalid_format: false,
             }
+        );
+    }
+
+    #[test]
+    fn test_normalize_expected_hash_split_blocks_and_hex_filename_guard() {
+        let abc = compute_bytes_hashes(b"abc").unwrap();
+
+        // 32文字 + 単一空白 + 32文字 (SHA-256 分割貼り付け)
+        let sha256_split = format!("{} {}", &abc.sha256[..32], &abc.sha256[32..]);
+        assert_eq!(
+            normalize_expected_hash(&sha256_split),
+            Some(abc.sha256.clone())
+        );
+
+        // 32文字 + 改行 + 32文字 (SHA-256 折り返し貼り付け)
+        let sha256_newline = format!("{}\r\n{}", &abc.sha256[..32], &abc.sha256[32..]);
+        assert_eq!(
+            normalize_expected_hash(&sha256_newline),
+            Some(abc.sha256.clone())
+        );
+
+        // 64文字 + 単一空白 + 64文字 (SHA-512 分割貼り付け)
+        let sha512_split = format!("{} {}", &abc.sha512[..64], &abc.sha512[64..]);
+        assert_eq!(
+            normalize_expected_hash(&sha512_split),
+            Some(abc.sha512.clone())
+        );
+
+        // 2連続空白区切り（SHA256SUMS 形式で16進数のみのファイル名）は誤連結しない
+        let md5_double_space = format!("{}  {}", abc.md5, "0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            normalize_expected_hash(&md5_double_space),
+            Some(abc.md5.clone())
+        );
+
+        // 先頭 '*' 付きバイナリモードは誤連結しない
+        let md5_star = format!("{} *{}", abc.md5, "0123456789abcdef0123456789abcdef");
+        assert_eq!(normalize_expected_hash(&md5_star), Some(abc.md5.clone()));
+
+        // トークン長が不均等（32 + 8 = 40 で SHA-1 長に化けるケース）は誤連結しない
+        let md5_short_hex_name = format!("{} deadbeef", abc.md5);
+        assert_eq!(
+            normalize_expected_hash(&md5_short_hex_name),
+            Some(abc.md5.clone())
         );
     }
 }

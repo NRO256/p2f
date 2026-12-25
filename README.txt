@@ -1,5 +1,5 @@
 =======================================================
-  P2F (2-Pane Filer) v1.0.1 - ユーザーマニュアル
+  P2F (2-Pane Filer) v1.0.2 - ユーザーマニュアル
   作成者: NRO / Antigravity
   配布元: https://github.com/NRO256/p2f
   ダウンロード: https://github.com/NRO256/p2f/releases

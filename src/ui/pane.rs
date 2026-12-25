@@ -1,8 +1,32 @@
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use super::ffi::*;
 use super::helpers::{encode_utf16_into, set_window_text};
 use crate::fs::{self, FileEntry, SortKey};
+
+thread_local! {
+    static LISTVIEW_REPOPULATING_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct RepopulatingGuard;
+
+impl RepopulatingGuard {
+    fn enter() -> Self {
+        LISTVIEW_REPOPULATING_DEPTH.with(|d| d.set(d.get() + 1));
+        Self
+    }
+}
+
+impl Drop for RepopulatingGuard {
+    fn drop(&mut self) {
+        LISTVIEW_REPOPULATING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn is_listview_repopulating() -> bool {
+    LISTVIEW_REPOPULATING_DEPTH.with(Cell::get) > 0
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum PaneSide {
@@ -267,18 +291,24 @@ impl Pane {
         if self.hwnd_list == 0 {
             return;
         }
+        let _repopulating_guard = RepopulatingGuard::enter();
 
-        // 直前に親フォルダへ戻った場合、そのフォルダ名にカーソルを合わせる
+        // 直前に親フォルダへ戻った場合、そのフォルダ名にカーソルを合わせる（大小文字非区別）
         let target_idx = self
             .last_entered_dir_name
             .take()
-            .and_then(|target_name| self.entries.iter().position(|e| e.name == target_name))
+            .and_then(|target_name| {
+                self.entries
+                    .iter()
+                    .position(|e| fs::components_equal_ignore_case(&e.name, &target_name))
+            })
             .unwrap_or(0);
 
         unsafe {
             // ちらつき防止のため再描画を一時停止
             SendMessageW(self.hwnd_list, WM_SETREDRAW, 0, 0);
             SendMessageW(self.hwnd_list, LVM_DELETEALLITEMS, 0, 0);
+            SendMessageW(self.hwnd_list, LVM_SETITEMCOUNT, self.entries.len(), 0);
 
             let mut buf: Vec<u16> = Vec::with_capacity(128);
             let mut size_buf = String::with_capacity(24);

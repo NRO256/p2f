@@ -184,15 +184,21 @@ pub fn resolve_cli_pane_path(raw: &OsStr) -> Option<PathBuf> {
         return None;
     }
 
-    let raw_path = PathBuf::from(trimmed);
-    if crate::fs::is_virtual_network_path(&raw_path) || crate::fs::is_unc_share_path(&raw_path) {
-        return Some(raw_path);
+    let normalized = crate::fs::normalize_user_path(trimmed);
+    if crate::fs::is_virtual_network_path(&normalized) {
+        return Some(normalized);
+    }
+    if crate::fs::is_unc_share_path(&normalized) {
+        // UNC パスは起動前の同期アクセスによるフリーズを避けるため、正規化のみ行い
+        // ウィンドウ表示後の非同期ロード時に種別判定（ファイル親解決含む）と認証を行う
+        return Some(normalized);
     }
 
-    let candidate = if raw_path.is_absolute() {
-        raw_path
+    let candidate = if normalized.is_absolute() {
+        normalized
     } else {
-        std::env::current_dir().ok()?.join(raw_path)
+        let joined = std::env::current_dir().ok()?.join(normalized);
+        crate::fs::normalize_user_path(&joined.to_string_lossy())
     };
 
     if crate::fs::is_navigable_path(&candidate) {
@@ -692,8 +698,8 @@ window_maximized=yes
         assert_eq!(cfg.left_path, left_dir);
         assert_eq!(cfg.right_path, right_dir);
 
-        // UNC 共有パスはそのまま受け入れる
-        cfg.apply_cli_paths(&[OsString::from(r"\\SERVER01\Share")]);
+        // UNC 共有パスは正規化して受け入れる
+        cfg.apply_cli_paths(&[OsString::from(r"\\SERVER01\Share\Sub\..")]);
         assert_eq!(cfg.left_path, PathBuf::from(r"\\SERVER01\Share"));
 
         let _ = fs::remove_dir_all(&base);

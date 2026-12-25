@@ -4,12 +4,28 @@ use super::super::controls::apply_font_to_controls;
 use super::super::ffi::*;
 use super::super::helpers::{get_window_text, set_window_text};
 use super::{
-    DialogChildSpec, close_dialog, create_dialog_child, create_modal_dialog_window, guard_wnd_proc,
-    handle_common_dialog_msg, run_modal_message_loop, set_dialog_def_id,
+    DialogChildSpec, attach_dialog_edit_subclass, close_dialog, create_dialog_child,
+    create_modal_dialog_window, guard_wnd_proc, handle_common_dialog_msg, push_dialog_def_id,
+    run_modal_message_loop,
 };
 
 const ID_CLEAR_FILTER: usize = 1004;
 const IDC_FILTER_EDIT: usize = 102;
+const TIMER_FILTER_DEBOUNCE: usize = 2;
+const FILTER_DEBOUNCE_MS: UINT = 120;
+
+fn apply_filter_change_now(hwnd: HWND) {
+    unsafe {
+        KillTimer(hwnd, TIMER_FILTER_DEBOUNCE);
+    }
+    if let Some(mut state) = FILTER_STATE.with(|s| s.borrow_mut().take()) {
+        let query = get_window_text(state.hwnd_edit);
+        let matched = (state.on_change)(&query);
+        let label = format_filter_label(matched, state.total_count);
+        set_window_text(state.hwnd_label, &label);
+        FILTER_STATE.with(|s| *s.borrow_mut() = Some(state));
+    }
+}
 
 struct FilterDialogState {
     hwnd_label: HWND,
@@ -36,7 +52,7 @@ pub(crate) fn prompt_filter_keyword(
 ) -> Option<String> {
     FILTER_RESULT.with(|r| *r.borrow_mut() = None);
     FILTER_STATE.with(|s| *s.borrow_mut() = None);
-    set_dialog_def_id(IDOK);
+    let _def_id_guard = push_dialog_def_id(IDOK);
 
     let (hwnd_dlg, hinst, hfont, dpi, prev_focus) = create_modal_dialog_window(
         hwnd_parent,
@@ -128,6 +144,7 @@ pub(crate) fn prompt_filter_keyword(
     );
 
     apply_font_to_controls(&[h_label, h_edit, h_ok, h_clear, h_cancel], hfont);
+    attach_dialog_edit_subclass(hwnd_dlg, h_edit, false);
 
     unsafe {
         SendMessageW(h_edit, EM_SETSEL, 0, -1);
@@ -154,25 +171,42 @@ unsafe extern "system" fn filter_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     guard_wnd_proc(hwnd, msg, wparam, lparam, || {
-        if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam) {
+        if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam, lparam) {
             return res;
         }
 
         match msg {
+            WM_TIMER => {
+                if wparam == TIMER_FILTER_DEBOUNCE {
+                    apply_filter_change_now(hwnd);
+                    return 0;
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_DESTROY => {
+                unsafe {
+                    KillTimer(hwnd, TIMER_FILTER_DEBOUNCE);
+                }
+                0
+            }
             WM_COMMAND => {
                 let id = wparam & 0xFFFF;
                 let code = (wparam >> 16) & 0xFFFF;
                 if id == IDC_FILTER_EDIT && code == EN_CHANGE {
-                    if let Some(mut state) = FILTER_STATE.with(|s| s.borrow_mut().take()) {
-                        let query = get_window_text(state.hwnd_edit);
-                        let matched = (state.on_change)(&query);
-                        let label = format_filter_label(matched, state.total_count);
-                        set_window_text(state.hwnd_label, &label);
-                        FILTER_STATE.with(|s| *s.borrow_mut() = Some(state));
+                    unsafe {
+                        SetTimer(
+                            hwnd,
+                            TIMER_FILTER_DEBOUNCE,
+                            FILTER_DEBOUNCE_MS,
+                            std::ptr::null_mut(),
+                        );
                     }
                     return 0;
                 }
                 if id == IDOK {
+                    unsafe {
+                        KillTimer(hwnd, TIMER_FILTER_DEBOUNCE);
+                    }
                     let query = FILTER_STATE
                         .with(|s| {
                             s.borrow()
@@ -184,10 +218,16 @@ unsafe extern "system" fn filter_wnd_proc(
                     close_dialog(hwnd);
                     0
                 } else if id == ID_CLEAR_FILTER {
+                    unsafe {
+                        KillTimer(hwnd, TIMER_FILTER_DEBOUNCE);
+                    }
                     FILTER_RESULT.with(|r| *r.borrow_mut() = Some(String::new()));
                     close_dialog(hwnd);
                     0
                 } else if id == IDCANCEL {
+                    unsafe {
+                        KillTimer(hwnd, TIMER_FILTER_DEBOUNCE);
+                    }
                     close_dialog(hwnd);
                     0
                 } else {

@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use crate::fs::{
     FileHashes, HashVerificationResult, format_size, verify_multi_file_hashes,
@@ -13,8 +13,9 @@ use super::super::helpers::{
     show_error_dialog,
 };
 use super::{
-    DialogChildSpec, close_dialog, create_dialog_child, create_modal_dialog_window, guard_wnd_proc,
-    handle_common_dialog_msg, run_modal_message_loop, set_dialog_def_id,
+    DialogChildSpec, attach_dialog_edit_subclass, close_dialog, create_dialog_child,
+    create_modal_dialog_window, guard_wnd_proc, handle_common_dialog_msg, push_dialog_def_id,
+    run_modal_message_loop,
 };
 
 const IDC_HASH_RESULT: usize = 301;
@@ -44,10 +45,6 @@ struct HashDialogState {
 
 thread_local! {
     static HASH_DLG_STATE: RefCell<Option<HashDialogState>> = const { RefCell::new(None) };
-    static HASH_DLG_HWND: Cell<HWND> = const { Cell::new(0) };
-    static HASH_RESULT_OLD_PROC: Cell<isize> = const { Cell::new(0) };
-    static HASH_VERIFY_OLD_PROC: Cell<isize> = const { Cell::new(0) };
-    static HASH_VERIFY_STATUS_OLD_PROC: Cell<isize> = const { Cell::new(0) };
 }
 
 fn format_hash_report(entries: &[HashDisplayEntry], skipped_dirs: usize) -> String {
@@ -164,88 +161,6 @@ fn verify_entries(entries: &[(String, FileHashes)], expected_raw: &str) -> HashV
     }
 }
 
-fn handle_readonly_multiline_edit_msg(
-    hwnd: HWND,
-    msg: UINT,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    old: isize,
-) -> LRESULT {
-    if msg == WM_KEYDOWN && wparam == VK_TAB {
-        let hwnd_dlg = HASH_DLG_HWND.with(Cell::get);
-        if hwnd_dlg != 0 {
-            let shift = unsafe { GetKeyState(VK_SHIFT) < 0 };
-            let next = unsafe { GetNextDlgTabItem(hwnd_dlg, hwnd, i32::from(shift)) };
-            if next != 0 {
-                unsafe {
-                    SetFocus(next);
-                }
-                return 0;
-            }
-        }
-    } else if msg == WM_KEYDOWN && wparam == VK_A && unsafe { GetKeyState(VK_CONTROL) < 0 } {
-        unsafe {
-            SendMessageW(hwnd, EM_SETSEL, 0, -1);
-        }
-        return 0;
-    } else if msg == WM_CHAR && (wparam == 0x09 || wparam == 0x01) {
-        return 0;
-    }
-    if old != 0 {
-        unsafe { CallWindowProcW(old, hwnd, msg, wparam, lparam) }
-    } else {
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
-}
-
-unsafe extern "system" fn hash_result_edit_proc(
-    hwnd: HWND,
-    msg: UINT,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    guard_wnd_proc(hwnd, msg, wparam, lparam, || {
-        let old = HASH_RESULT_OLD_PROC.with(Cell::get);
-        handle_readonly_multiline_edit_msg(hwnd, msg, wparam, lparam, old)
-    })
-}
-
-unsafe extern "system" fn hash_verify_status_edit_proc(
-    hwnd: HWND,
-    msg: UINT,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    guard_wnd_proc(hwnd, msg, wparam, lparam, || {
-        let old = HASH_VERIFY_STATUS_OLD_PROC.with(Cell::get);
-        handle_readonly_multiline_edit_msg(hwnd, msg, wparam, lparam, old)
-    })
-}
-
-unsafe extern "system" fn hash_verify_edit_proc(
-    hwnd: HWND,
-    msg: UINT,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    guard_wnd_proc(hwnd, msg, wparam, lparam, || {
-        if msg == WM_KEYDOWN && wparam == VK_A && unsafe { GetKeyState(VK_CONTROL) < 0 } {
-            unsafe {
-                SendMessageW(hwnd, EM_SETSEL, 0, -1);
-            }
-            return 0;
-        } else if msg == WM_CHAR && wparam == 0x01 {
-            return 0;
-        }
-        let old = HASH_VERIFY_OLD_PROC.with(Cell::get);
-        if old != 0 {
-            unsafe { CallWindowProcW(old, hwnd, msg, wparam, lparam) }
-        } else {
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-    })
-}
-
 pub(crate) fn show_hash_dialog(
     hwnd_parent: HWND,
     entries: &[HashDisplayEntry],
@@ -255,7 +170,7 @@ pub(crate) fn show_hash_dialog(
         return;
     }
 
-    set_dialog_def_id(IDOK);
+    let _def_id_guard = push_dialog_def_id(IDOK);
     HASH_DLG_STATE.with(|s| *s.borrow_mut() = None);
 
     let title = if entries.len() == 1 {
@@ -465,46 +380,26 @@ pub(crate) fn show_hash_dialog(
         hfont,
     );
 
-    HASH_DLG_HWND.with(|d| d.set(hwnd_dlg));
-    HASH_RESULT_OLD_PROC.with(|p| p.set(0));
-    HASH_VERIFY_OLD_PROC.with(|p| p.set(0));
-    HASH_VERIFY_STATUS_OLD_PROC.with(|p| p.set(0));
-
     if h_result != 0 {
         unsafe {
             // 30,000文字の既定上限による切り捨てを防ぐため、上限拡張後に本文を設定する
             SendMessageW(h_result, EM_SETLIMITTEXT, EDIT_MAX_TEXT_LIMIT, 0);
         }
         set_window_text(h_result, &report_text);
+        attach_dialog_edit_subclass(hwnd_dlg, h_result, true);
         unsafe {
-            let old = SetWindowLongPtrW(
-                h_result,
-                GWLP_WNDPROC,
-                hash_result_edit_proc as *const () as isize,
-            );
-            HASH_RESULT_OLD_PROC.with(|p| p.set(old));
             SendMessageW(h_result, EM_SETSEL, 0, 0);
         }
     }
     if h_verify_edit != 0 {
         unsafe {
             SendMessageW(h_verify_edit, EM_SETLIMITTEXT, EDIT_MAX_TEXT_LIMIT, 0);
-            let old = SetWindowLongPtrW(
-                h_verify_edit,
-                GWLP_WNDPROC,
-                hash_verify_edit_proc as *const () as isize,
-            );
-            HASH_VERIFY_OLD_PROC.with(|p| p.set(old));
         }
+        attach_dialog_edit_subclass(hwnd_dlg, h_verify_edit, false);
     }
     if h_verify_status != 0 {
+        attach_dialog_edit_subclass(hwnd_dlg, h_verify_status, true);
         unsafe {
-            let old = SetWindowLongPtrW(
-                h_verify_status,
-                GWLP_WNDPROC,
-                hash_verify_status_edit_proc as *const () as isize,
-            );
-            HASH_VERIFY_STATUS_OLD_PROC.with(|p| p.set(old));
             SendMessageW(h_verify_status, EM_SETSEL, 0, 0);
         }
     }
@@ -528,10 +423,6 @@ pub(crate) fn show_hash_dialog(
     run_modal_message_loop(hwnd_dlg, hwnd_parent, hfont, h_result, prev_focus);
 
     HASH_DLG_STATE.with(|s| *s.borrow_mut() = None);
-    HASH_DLG_HWND.with(|d| d.set(0));
-    HASH_RESULT_OLD_PROC.with(|p| p.set(0));
-    HASH_VERIFY_OLD_PROC.with(|p| p.set(0));
-    HASH_VERIFY_STATUS_OLD_PROC.with(|p| p.set(0));
 }
 
 fn handle_verify_change(hwnd_dlg: HWND) {
@@ -610,7 +501,7 @@ unsafe extern "system" fn hash_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     guard_wnd_proc(hwnd, msg, wparam, lparam, || {
-        if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam) {
+        if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam, lparam) {
             return res;
         }
 

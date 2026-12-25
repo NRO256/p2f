@@ -29,6 +29,7 @@ pub enum DirectoryLoadError {
         target: String,
         message: String,
     },
+    Cancelled,
     Other(String),
 }
 
@@ -38,6 +39,7 @@ impl DirectoryLoadError {
             DirectoryLoadError::AuthRequired { message, .. }
             | DirectoryLoadError::CredentialConflict { message, .. }
             | DirectoryLoadError::Other(message) => message,
+            DirectoryLoadError::Cancelled => "読み込みをキャンセルしました".to_string(),
         }
     }
 }
@@ -867,7 +869,7 @@ pub fn list_server_shares(
 
     for _ in 0..MAX_SHARE_ENUM_ITERS {
         if cancel.load(Ordering::Acquire) {
-            break;
+            return Err(DirectoryLoadError::Cancelled);
         }
 
         let prev_resume = resume_handle;

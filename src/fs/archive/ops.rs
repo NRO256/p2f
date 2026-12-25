@@ -430,10 +430,14 @@ pub fn delete_from_archive(
     }
     for rel in inner_paths {
         let target = stage.path().join(to_os_arg(rel));
-        if target.is_dir() {
-            fs::remove_dir_all(&target).map_err(|e| format!("書庫内項目の削除失敗: {e}"))?;
-        } else if target.exists() {
-            fs::remove_file(&target).map_err(|e| format!("書庫内項目の削除失敗: {e}"))?;
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                crate::fs::remove_dir_all_safely(&target)
+                    .map_err(|e| format!("書庫内項目の削除失敗: {e}"))?;
+            } else {
+                crate::fs::remove_file_clearing_readonly(&target)
+                    .map_err(|e| format!("書庫内項目の削除失敗: {e}"))?;
+            }
         }
     }
     repack_with_tar(

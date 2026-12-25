@@ -442,7 +442,8 @@ where
     }
 
     if is_move {
-        fs::remove_file(src).map_err(|e| format!("元ファイル削除失敗: {e}"))?;
+        super::remove_file_clearing_readonly(src)
+            .map_err(|e| format!("元ファイル削除失敗: {e}"))?;
     }
     (ctx.on_progress)(&name, 0, 1);
     stats.completed_items = 1;
@@ -568,7 +569,8 @@ where
             .map(|mut rd| rd.next().is_none())
             .unwrap_or(false);
         if is_empty {
-            fs::remove_dir(src).map_err(|e| format!("元フォルダ削除失敗: {e}"))?;
+            super::remove_dir_clearing_readonly(src)
+                .map_err(|e| format!("元フォルダ削除失敗: {e}"))?;
         }
     }
 

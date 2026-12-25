@@ -4,8 +4,9 @@ use super::super::controls::apply_font_to_controls;
 use super::super::ffi::*;
 use super::super::helpers::get_window_text;
 use super::{
-    DialogChildSpec, close_dialog, create_dialog_child, create_modal_dialog_window, guard_wnd_proc,
-    handle_common_dialog_msg, run_modal_message_loop, set_dialog_def_id,
+    DialogChildSpec, attach_dialog_edit_subclass, close_dialog, create_dialog_child,
+    create_modal_dialog_window, guard_wnd_proc, handle_common_dialog_msg, push_dialog_def_id,
+    run_modal_message_loop,
 };
 
 thread_local! {
@@ -22,7 +23,7 @@ pub(crate) fn prompt_input(
 ) -> Option<String> {
     DIALOG_RESULT.with(|r| *r.borrow_mut() = None);
     DIALOG_EDIT_HWND.with(|e| *e.borrow_mut() = 0);
-    set_dialog_def_id(IDOK);
+    let _def_id_guard = push_dialog_def_id(IDOK);
 
     let (hwnd_dlg, hinst, hfont, dpi, prev_focus) = create_modal_dialog_window(
         hwnd_parent,
@@ -97,6 +98,7 @@ pub(crate) fn prompt_input(
     );
 
     apply_font_to_controls(&[h_label, h_edit, h_ok, h_cancel], hfont);
+    attach_dialog_edit_subclass(hwnd_dlg, h_edit, false);
 
     // 選択範囲の設定（EM_SETSEL は UTF-16 コード単位の文字数を要求）
     let sel_end: LPARAM = if select_name_only && !default_text.is_empty() {
@@ -132,7 +134,7 @@ unsafe extern "system" fn prompt_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     guard_wnd_proc(hwnd, msg, wparam, lparam, || {
-        if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam) {
+        if let Some(res) = handle_common_dialog_msg(hwnd, msg, wparam, lparam) {
             return res;
         }
 

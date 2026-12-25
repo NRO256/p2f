@@ -206,14 +206,14 @@ fn cleanup_moved_local_sources(
     dirs_to_remove_if_empty: &[PathBuf],
 ) -> Result<(), String> {
     for f in files_to_remove {
-        std::fs::remove_file(f).map_err(|e| format!("元ファイル削除失敗: {e}"))?;
+        fs::remove_file_clearing_readonly(f).map_err(|e| format!("元ファイル削除失敗: {e}"))?;
     }
     for d in dirs_to_remove_if_empty {
         let is_empty = std::fs::read_dir(d)
             .map(|mut rd| rd.next().is_none())
             .unwrap_or(false);
         if is_empty {
-            let _ = std::fs::remove_dir(d);
+            let _ = fs::remove_dir_clearing_readonly(d);
         }
     }
     Ok(())

@@ -1,7 +1,18 @@
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use super::super::ffi::*;
 use super::text::to_pcwstr;
 
-pub(crate) fn is_high_contrast() -> bool {
+// 0 = 未取得, 1 = false, 2 = true
+static HIGH_CONTRAST_CACHE: AtomicU8 = AtomicU8::new(0);
+static DARK_MODE_CACHE: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn invalidate_theme_cache() {
+    HIGH_CONTRAST_CACHE.store(0, Ordering::Release);
+    DARK_MODE_CACHE.store(0, Ordering::Release);
+}
+
+fn query_high_contrast_uncached() -> bool {
     let mut hc = HIGHCONTRASTW::default();
     unsafe {
         SystemParametersInfoW(
@@ -14,9 +25,19 @@ pub(crate) fn is_high_contrast() -> bool {
     }
 }
 
-/// Windows 10/11 のアプリ表示モードがダークモードかを返す。
-/// ハイコントラストモード有効時は OS 標準描画へ委譲するため常に `false` を返す。
-pub(crate) fn is_dark_mode() -> bool {
+pub(crate) fn is_high_contrast() -> bool {
+    match HIGH_CONTRAST_CACHE.load(Ordering::Acquire) {
+        1 => false,
+        2 => true,
+        _ => {
+            let val = query_high_contrast_uncached();
+            HIGH_CONTRAST_CACHE.store(if val { 2 } else { 1 }, Ordering::Release);
+            val
+        }
+    }
+}
+
+fn query_dark_mode_uncached() -> bool {
     if is_high_contrast() {
         return false;
     }
@@ -36,6 +57,20 @@ pub(crate) fn is_dark_mode() -> bool {
         )
     };
     status == 0 && data == 0
+}
+
+/// Windows 10/11 のアプリ表示モードがダークモードかを返す。
+/// ハイコントラストモード有効時は OS 標準描画へ委譲するため常に `false` を返す。
+pub(crate) fn is_dark_mode() -> bool {
+    match DARK_MODE_CACHE.load(Ordering::Acquire) {
+        1 => false,
+        2 => true,
+        _ => {
+            let val = query_dark_mode_uncached();
+            DARK_MODE_CACHE.store(if val { 2 } else { 1 }, Ordering::Release);
+            val
+        }
+    }
 }
 
 pub(crate) fn apply_window_dark_mode(hwnd: HWND, dark: bool) {
@@ -111,6 +146,12 @@ pub(crate) struct PaneThemeColors {
     pub inactive_fg: COLORREF,
     pub inactive_sel_bg: COLORREF,
     pub inactive_sel_fg: COLORREF,
+    pub header_bg: COLORREF,
+    pub header_fg: COLORREF,
+    pub header_border: COLORREF,
+    pub status_bg: COLORREF,
+    pub status_fg: COLORREF,
+    pub status_border: COLORREF,
 }
 
 pub(crate) fn compute_pane_theme_colors(
@@ -138,6 +179,12 @@ pub(crate) fn compute_pane_theme_colors(
         inactive_fg,
         inactive_sel_bg,
         inactive_sel_fg,
+        header_bg: btn_face,
+        header_fg: window_fg,
+        header_border: shadow_3d,
+        status_bg: btn_face,
+        status_fg: window_fg,
+        status_border: shadow_3d,
     }
 }
 
@@ -155,6 +202,12 @@ pub(crate) fn compute_dark_pane_theme_colors() -> PaneThemeColors {
         inactive_fg: 0x00B8_B8B8,     // #B8B8B8
         inactive_sel_bg: 0x0042_3832, // #323842
         inactive_sel_fg: 0x00EA_E4E0, // #E0E4EA
+        header_bg: 0x0026_2525,       // #252526
+        header_fg: 0x00F0_F0F0,       // #F0F0F0
+        header_border: 0x0042_3E3E,   // #3E3E42
+        status_bg: 0x0026_2525,       // #252526
+        status_fg: 0x00F0_F0F0,       // #F0F0F0
+        status_border: 0x0042_3E3E,   // #3E3E42
     }
 }
 
@@ -238,5 +291,7 @@ mod tests {
         assert!(contrast_ratio(pal.inactive_bg, pal.inactive_fg) >= 4.5);
         assert!(contrast_ratio(pal.inactive_sel_bg, pal.inactive_sel_fg) >= 4.5);
         assert!(contrast_ratio(pal.window_bg, pal.active_fg) >= 4.5);
+        assert!(contrast_ratio(pal.header_bg, pal.header_fg) >= 4.5);
+        assert!(contrast_ratio(pal.status_bg, pal.status_fg) >= 4.5);
     }
 }
