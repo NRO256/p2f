@@ -7,6 +7,7 @@ use super::super::ffi::*;
 use super::super::helpers::*;
 use super::super::state::{with_state, with_state_mut};
 use super::archive::{ArchiveTaskSpec, run_archive_task};
+use super::archive_transfer::run_archive_extract_step;
 use super::{ProgressTotals, refresh_both_if_same, selected_single_entry};
 use crate::fs;
 
@@ -63,12 +64,35 @@ pub(crate) fn action_rename() {
             return;
         }
 
-        let res = if let Some(loc) = archive_loc {
-            fs::rename_in_archive(&loc, &old_name, trimmed_name)
-        } else {
-            fs::rename_entry(&old_path, trimmed_name).map(|_| ())
-        };
-        match res {
+        if let Some(loc) = archive_loc {
+            let old_name_owned = old_name.clone();
+            let new_name_owned = trimmed_name.to_string();
+            let success_notice = format!("名前を「{trimmed_name}」に変更しました");
+            run_archive_task(
+                hwnd_main,
+                ArchiveTaskSpec {
+                    dlg_title: "書庫内の名前変更",
+                    initial_detail: &format!("「{old_name}」の名前を変更中..."),
+                    progress_detail: format!("「{old_name}」→「{trimmed_name}」へ変更中..."),
+                    select_name: Some(trimmed_name),
+                    success_notice: &success_notice,
+                    cancel_notice: "書庫内の名前変更をキャンセルしました",
+                    err_title: "名前の変更に失敗しました",
+                },
+                move |cancel, on_tick| {
+                    fs::rename_in_archive_cancellable(
+                        &loc,
+                        &old_name_owned,
+                        &new_name_owned,
+                        cancel,
+                        on_tick,
+                    )
+                },
+            );
+            return;
+        }
+
+        match fs::rename_entry(&old_path, trimmed_name).map(|_| ()) {
             Ok(()) => {
                 refresh_both_if_same(Some(trimmed_name));
                 with_state_mut(|state| {
@@ -104,13 +128,44 @@ fn create_new_entry(
     };
     let trimmed_name = name.trim();
 
-    let res = if let Some(loc) = fs::parse_archive_location(&cur_dir) {
-        if is_folder {
-            fs::create_folder_in_archive(&loc, trimmed_name)
+    if let Some(loc) = fs::parse_archive_location(&cur_dir) {
+        let kind = if is_folder {
+            "フォルダ"
         } else {
-            fs::create_empty_file_in_archive(&loc, trimmed_name)
-        }
-    } else if is_folder {
+            "ファイル"
+        };
+        let name_owned = trimmed_name.to_string();
+        let dlg_title = if is_folder {
+            "書庫内にフォルダを作成中"
+        } else {
+            "書庫内にファイルを作成中"
+        };
+        let initial_detail = format!("{kind}「{trimmed_name}」を作成中...");
+        let success_notice = format!("{kind}「{trimmed_name}」を作成しました");
+        let cancel_notice = format!("書庫内の{kind}作成をキャンセルしました");
+        run_archive_task(
+            hwnd_main,
+            ArchiveTaskSpec {
+                dlg_title,
+                initial_detail: &initial_detail,
+                progress_detail: initial_detail.clone(),
+                select_name: Some(trimmed_name),
+                success_notice: &success_notice,
+                cancel_notice: &cancel_notice,
+                err_title,
+            },
+            move |cancel, on_tick| {
+                if is_folder {
+                    fs::create_folder_in_archive_cancellable(&loc, &name_owned, cancel, on_tick)
+                } else {
+                    fs::create_empty_file_in_archive_cancellable(&loc, &name_owned, cancel, on_tick)
+                }
+            },
+        );
+        return;
+    }
+
+    let res = if is_folder {
         fs::create_folder(&cur_dir, trimmed_name)
     } else {
         fs::create_empty_file(&cur_dir, trimmed_name)
@@ -628,20 +683,13 @@ fn compute_hash_batch(
             0,
             1000,
         );
-        let extract_res = fs::extract_archive_items_to_temp(
+        let extract_detail = format!("書庫から対象ファイルを一時抽出中 ({total_files} 件)...");
+        let extract_res = run_archive_extract_step(
             arc_path,
             &inner_paths,
             guard.path(),
-            reporter.cancel_flag(),
-            &mut |tick| {
-                let pct = (tick * 25) % 900 + 50;
-                reporter.update(
-                    "書庫から対象ファイルを一時抽出しています...",
-                    &format!("対象: {total_files} 件"),
-                    pct,
-                    1000,
-                );
-            },
+            reporter,
+            &extract_detail,
         );
         match extract_res {
             Ok(fs::ArchiveOutcome::Completed) => {}

@@ -49,7 +49,9 @@ pub(crate) const WS_VSCROLL: DWORD = 0x0020_0000;
 pub(crate) const WS_BORDER: DWORD = 0x0080_0000;
 pub(crate) const WS_THICKFRAME: DWORD = 0x0004_0000;
 pub(crate) const WS_MAXIMIZEBOX: DWORD = 0x0001_0000;
+pub(crate) const WS_MINIMIZEBOX: DWORD = 0x0002_0000;
 pub(crate) const WS_EX_CLIENTEDGE: DWORD = 0x0000_0200;
+pub(crate) const SPI_SETHIGHCONTRAST: usize = 0x0043;
 
 pub(crate) const ES_MULTILINE: DWORD = 0x0004;
 pub(crate) const ES_AUTOVSCROLL: DWORD = 0x0040;

@@ -781,7 +781,7 @@ pub(crate) fn action_add_bookmark() {
     let Some(input_name) = prompt_input(
         hwnd_main,
         "ブックマークの追加",
-        "ブックマーク名を入力してください:",
+        "ブックマーク名を入力してください(&N):",
         &default_name,
         false,
     ) else {

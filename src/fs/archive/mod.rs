@@ -9,13 +9,16 @@ use super::{components_equal_ignore_case, is_same_or_descendant, paths_equal_ign
 
 pub use ops::{
     add_entries_to_archive, compress_to_archive, create_empty_file_in_archive,
-    create_folder_in_archive, delete_from_archive, extract_archive, extract_archive_items_to_temp,
-    rename_in_archive, replace_file_safely,
+    create_empty_file_in_archive_cancellable, create_folder_in_archive,
+    create_folder_in_archive_cancellable, delete_from_archive, extract_archive,
+    extract_archive_items_to_temp, rename_in_archive, rename_in_archive_cancellable,
+    replace_file_safely,
 };
 pub use parse::{
     MAX_ARCHIVE_EXTRACT_ENTRIES, MAX_ARCHIVE_EXTRACT_TOTAL_BYTES, RawArchiveEntry,
     calculate_archive_selection_stats, format_archive_entry_brief, list_archive_directory,
-    list_archive_raw_entries, parse_7z_slt_output, parse_tar_list_output,
+    list_archive_directory_cancellable, list_archive_raw_entries,
+    list_archive_raw_entries_cancellable, parse_7z_slt_output, parse_tar_list_output,
     validate_archive_extract_limits,
 };
 pub use temp::{

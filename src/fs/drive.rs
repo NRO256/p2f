@@ -101,21 +101,28 @@ pub fn query_disk_space(path: &Path) -> Option<(u64, u64)> {
         path.to_path_buf()
     };
 
-    let target = if base.is_dir() {
-        base
-    } else {
-        let s = base.to_string_lossy();
-        let mut chars = s.chars();
-        match (chars.next(), chars.next()) {
-            (Some(c), Some(':')) if c.is_ascii_alphabetic() => {
-                PathBuf::from(format!("{}:\\", c.to_ascii_uppercase()))
-            }
-            _ => base,
-        }
-    };
-
     let _guard = ThreadErrorModeGuard::new(SEM_FAILCRITICALERRORS);
-    with_wide_z(&target.to_string_lossy(), query_disk_space_wide)
+
+    if base.is_dir() {
+        return with_wide_z(&base.to_string_lossy(), query_disk_space_wide);
+    }
+
+    // 非ディレクトリパスはまず親ディレクトリを対象とする（UNC ファイルやマウントポイント対応）
+    if let Some(parent) = base.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Some(space) = with_wide_z(&parent.to_string_lossy(), query_disk_space_wide)
+    {
+        return Some(space);
+    }
+
+    let s = base.to_string_lossy();
+    let mut chars = s.chars();
+    let fallback = match (chars.next(), chars.next()) {
+        (Some(c), Some(':')) if c.is_ascii_alphabetic() => {
+            PathBuf::from(format!("{}:\\", c.to_ascii_uppercase()))
+        }
+        _ => base,
+    };
+    with_wide_z(&fallback.to_string_lossy(), query_disk_space_wide)
 }
 
 pub(crate) fn drive_type_label(drive_type: u32) -> &'static str {
@@ -219,6 +226,14 @@ mod tests {
     fn test_query_disk_space_returns_valid_values() {
         let cur = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("C:\\"));
         if let Some((free, total)) = query_disk_space(&cur) {
+            assert!(total > 0);
+            assert!(free <= total);
+        }
+        // 非ディレクトリ（ファイルパス）でも親ディレクトリ経由で空き容量を取得できる
+        let cargo_toml = cur.join("Cargo.toml");
+        if cargo_toml.is_file()
+            && let Some((free, total)) = query_disk_space(&cargo_toml)
+        {
             assert!(total > 0);
             assert!(free <= total);
         }

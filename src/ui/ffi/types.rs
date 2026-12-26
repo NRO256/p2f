@@ -140,7 +140,7 @@ pub(crate) struct NMLISTVIEW {
     pub lParam: LPARAM,
 }
 
-#[repr(C)]
+#[repr(C, packed(1))]
 #[allow(dead_code)]
 pub(crate) struct NMLVKEYDOWN {
     pub hdr: NMHDR,
@@ -442,5 +442,19 @@ impl Default for HDITEMW {
             pvFilter: null_mut(),
             state: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn test_nmlvkeydown_packed_abi() {
+        assert_eq!(align_of::<NMLVKEYDOWN>(), 1);
+        assert_eq!(offset_of!(NMLVKEYDOWN, wVKey), size_of::<NMHDR>());
+        assert_eq!(offset_of!(NMLVKEYDOWN, flags), size_of::<NMHDR>() + 2);
+        assert_eq!(size_of::<NMLVKEYDOWN>(), size_of::<NMHDR>() + 2 + 4);
     }
 }

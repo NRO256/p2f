@@ -60,8 +60,14 @@ pub(crate) unsafe extern "system" fn wnd_proc(
         WM_NOTIFY => on_notify(hwnd, lparam),
         WM_COMMAND => on_command(hwnd, msg, wparam, lparam),
         WM_CTLCOLOREDIT => on_ctl_color_edit(hwnd, msg, wparam, lparam),
-        WM_SYSCOLORCHANGE | WM_SETTINGCHANGE => {
+        WM_SYSCOLORCHANGE => {
             on_theme_change();
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_SETTINGCHANGE => {
+            if should_handle_setting_change(wparam, lparam) {
+                on_theme_change();
+            }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_DROPFILES => {
@@ -981,14 +987,48 @@ fn on_context_menu(hwnd_main: HWND, hwnd_target: HWND, lparam: LPARAM) -> bool {
     true
 }
 
+fn should_handle_setting_change(wparam: WPARAM, lparam: LPARAM) -> bool {
+    if lparam == 0 || wparam == SPI_SETHIGHCONTRAST {
+        return true;
+    }
+    const TARGET: &[u16] = &[
+        b'I' as u16,
+        b'm' as u16,
+        b'm' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b's' as u16,
+        b'i' as u16,
+        b'v' as u16,
+        b'e' as u16,
+        b'C' as u16,
+        b'o' as u16,
+        b'l' as u16,
+        b'o' as u16,
+        b'r' as u16,
+        b'S' as u16,
+        b'e' as u16,
+        b't' as u16,
+    ];
+    let ptr = lparam as *const u16;
+    for (i, &expected) in TARGET.iter().enumerate() {
+        let ch = unsafe { *ptr.add(i) };
+        if ch != expected {
+            return false;
+        }
+    }
+    unsafe { *ptr.add(TARGET.len()) == 0 }
+}
+
 pub(crate) fn open_file_with_default_app(path: &Path) {
+    let hwnd_main = with_state(|state| state.hwnd_main).unwrap_or(0);
     let file_w = to_pcwstr(&path.to_string_lossy());
     let dir_w = safe_shell_execute_dir(path).map(|p| to_pcwstr(&p.to_string_lossy()));
     let dir_ptr = dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
 
     let res = unsafe {
         ShellExecuteW(
-            0,
+            hwnd_main,
             std::ptr::null(),
             file_w.as_ptr(),
             std::ptr::null(),
@@ -1154,5 +1194,29 @@ mod tests {
         assert_eq!((clamped_over.x, clamped_over.y), (399, 299));
         let inside = clamp_point_to_rect(POINT { x: 120, y: 80 }, rc);
         assert_eq!((inside.x, inside.y), (120, 80));
+    }
+
+    #[test]
+    fn test_should_handle_setting_change_filtering() {
+        use super::super::ffi::SPI_SETHIGHCONTRAST;
+        use super::should_handle_setting_change;
+
+        assert!(should_handle_setting_change(0, 0));
+        assert!(should_handle_setting_change(SPI_SETHIGHCONTRAST, 0));
+
+        let immersive: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+        assert!(should_handle_setting_change(0, immersive.as_ptr() as isize));
+
+        let env_change: Vec<u16> = "Environment\0".encode_utf16().collect();
+        assert!(!should_handle_setting_change(
+            0,
+            env_change.as_ptr() as isize
+        ));
+
+        let prefix_only: Vec<u16> = "ImmersiveColorSetExtra\0".encode_utf16().collect();
+        assert!(!should_handle_setting_change(
+            0,
+            prefix_only.as_ptr() as isize
+        ));
     }
 }

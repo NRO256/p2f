@@ -270,6 +270,7 @@ struct TransferCtx<'a, F, P> {
     buf: &'a mut [u8],
     on_conflict: &'a mut F,
     on_progress: &'a mut P,
+    fast_rename_disabled: bool,
 }
 
 struct TempCopyFileGuard {
@@ -428,7 +429,7 @@ where
         }
     }
 
-    if is_move && fs::rename(src, dst).is_ok() {
+    if is_move && !ctx.fast_rename_disabled && fs::rename(src, dst).is_ok() {
         let moved_bytes = fs::symlink_metadata(dst).map(|m| m.len()).unwrap_or(0);
         (ctx.on_progress)(&name, moved_bytes, 1);
         stats.completed_items = 1;
@@ -520,20 +521,22 @@ where
             }
         }
         Err(_) => {
-            if is_move
-                && let Some(fast_stats) = try_fast_move_dir_with(
+            if is_move && !ctx.fast_rename_disabled {
+                if let Some(fast_stats) = try_fast_move_dir_with(
                     src,
                     dst,
                     &name,
                     ctx.cancel,
                     |p, c| estimate_operation_totals(&[p.to_path_buf()], c, 10_000),
                     ctx.on_progress,
-                )
-            {
-                if fast_stats.cancelled {
-                    ctx.session.cancelled = true;
+                ) {
+                    if fast_stats.cancelled {
+                        ctx.session.cancelled = true;
+                    }
+                    return Ok(fast_stats);
                 }
-                return Ok(fast_stats);
+                // 異ボリューム等で上位フォルダの高速移動に失敗したため、配下サブフォルダでの重複見積もりと rename 試行を抑止する
+                ctx.fast_rename_disabled = true;
             }
             fs::create_dir_all(dst).map_err(|e| format!("フォルダ作成失敗: {e}"))?;
         }
@@ -641,6 +644,7 @@ where
         buf: &mut buf,
         on_conflict,
         on_progress,
+        fast_rename_disabled: false,
     };
     transfer_recursive_with(src, &target, is_move, &mut ctx)
 }

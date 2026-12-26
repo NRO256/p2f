@@ -4,14 +4,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::super::{ArchiveOutcome, components_equal_ignore_case, paths_equal_ignore_case};
+use super::super::{
+    ArchiveOutcome, DirectoryLoadError, components_equal_ignore_case, paths_equal_ignore_case,
+};
 use super::command::{
     NON_INTERACTIVE_7Z_PASS_ARG, abs_path, escape_7z_local_arg, escape_tar_rel_arg, find_7z_exe,
     find_tar_exe, normalize_tar_extract_arg, push_7z_archive_item_args, run_command_with_cancel,
-    run_output_command, to_os_arg,
+    to_os_arg,
 };
 use super::parse::{
-    list_archive_directory, list_archive_raw_entries, validate_archive_extract_limits,
+    list_archive_directory_cancellable, list_archive_raw_entries, validate_archive_extract_limits,
     validate_archive_selected_extract_limits,
 };
 use super::temp::TempDirGuard;
@@ -32,6 +34,17 @@ pub fn compress_to_archive(
     }
 
     let abs_dst = abs_path(dst_archive);
+    for name in item_names {
+        let src = src_base_dir.join(name);
+        if is_archive_self_or_ancestor(&src, &abs_dst) {
+            return Err(
+                "書庫ファイル自身またはその親フォルダを圧縮対象に含めることはできません"
+                    .to_string(),
+            );
+        }
+        ensure_no_symlinks_recursive(&src)?;
+    }
+
     if !is_compound_tar_name(&abs_dst.to_string_lossy())
         && let Some(exe_7z) = find_7z_exe()
     {
@@ -454,8 +467,23 @@ pub fn rename_in_archive(
     old_name: &str,
     new_name: &str,
 ) -> Result<(), String> {
+    let cancel = AtomicBool::new(false);
+    rename_in_archive_cancellable(loc, old_name, new_name, &cancel, &mut |_| {}).map(|_| ())
+}
+
+pub fn rename_in_archive_cancellable(
+    loc: &ArchiveLocation,
+    old_name: &str,
+    new_name: &str,
+    cancel: &AtomicBool,
+    on_tick: &mut dyn FnMut(u64),
+) -> Result<ArchiveOutcome, String> {
     let valid_new = validate_archive_entry_name(new_name)?;
-    let existing = list_archive_directory(loc)?;
+    let existing = match list_archive_directory_cancellable(loc, cancel) {
+        Ok(list) => list,
+        Err(DirectoryLoadError::Cancelled) => return Ok(ArchiveOutcome::Cancelled),
+        Err(e) => return Err(e.into_message()),
+    };
     if existing.iter().any(|e| {
         e.name != ".."
             && components_equal_ignore_case(&e.name, valid_new)
@@ -493,8 +521,14 @@ pub fn rename_in_archive(
             .arg(&abs_archive)
             .arg(to_os_arg(&old_rel))
             .arg(to_os_arg(&new_rel));
-        match run_output_command(&mut cmd, "書庫内項目の名前変更に失敗しました") {
-            Ok(_) => return Ok(()),
+        match run_command_with_cancel(
+            &mut cmd,
+            cancel,
+            on_tick,
+            None,
+            "書庫内項目の名前変更に失敗しました",
+        ) {
+            Ok(outcome) => return Ok(outcome),
             Err(e) if !starts_with_at || is_7z_format => return Err(e),
             Err(_) => {
                 // 非 .7z 書庫で `@` 始まり名のリネームが 7-Zip で失敗した場合のみ tar.exe へフォールバック
@@ -502,55 +536,84 @@ pub fn rename_in_archive(
         }
     }
 
-    let cancel = AtomicBool::new(false);
     let stage = TempDirGuard::new("p2f_tar_rn_stage")?;
-    extract_archive(&abs_archive, stage.path(), &cancel, &mut |_| {})?;
+    if extract_archive(&abs_archive, stage.path(), cancel, on_tick)? == ArchiveOutcome::Cancelled {
+        return Ok(ArchiveOutcome::Cancelled);
+    }
     let old_p = stage.path().join(to_os_arg(&old_rel));
     let new_p = stage.path().join(to_os_arg(&new_rel));
     fs::rename(&old_p, &new_p).map_err(|e| format!("名前変更に失敗しました: {e}"))?;
     repack_with_tar(
         stage.path(),
         &abs_archive,
-        &cancel,
-        &mut |_| {},
+        cancel,
+        on_tick,
         "書庫内項目の名前変更に失敗しました",
-    )?;
-    Ok(())
+    )
 }
 
 fn ensure_archive_child_absent<'a>(
     loc: &ArchiveLocation,
     name: &'a str,
-) -> Result<&'a str, String> {
+    cancel: &AtomicBool,
+) -> Result<Option<&'a str>, String> {
     let valid = validate_archive_entry_name(name)?;
-    let existing = list_archive_directory(loc)?;
+    let existing = match list_archive_directory_cancellable(loc, cancel) {
+        Ok(list) => list,
+        Err(DirectoryLoadError::Cancelled) => return Ok(None),
+        Err(e) => return Err(e.into_message()),
+    };
     if existing
         .iter()
         .any(|e| e.name != ".." && components_equal_ignore_case(&e.name, valid))
     {
         return Err("同名のファイルまたはフォルダが既に存在します".to_string());
     }
-    Ok(valid)
+    Ok(Some(valid))
 }
 
 pub fn create_folder_in_archive(loc: &ArchiveLocation, name: &str) -> Result<PathBuf, String> {
-    let valid_name = ensure_archive_child_absent(loc, name)?;
+    let cancel = AtomicBool::new(false);
+    let valid = validate_archive_entry_name(name)?;
+    create_folder_in_archive_cancellable(loc, valid, &cancel, &mut |_| {})?;
+    Ok(loc.virtual_child_path(valid))
+}
+
+pub fn create_folder_in_archive_cancellable(
+    loc: &ArchiveLocation,
+    name: &str,
+    cancel: &AtomicBool,
+    on_tick: &mut dyn FnMut(u64),
+) -> Result<ArchiveOutcome, String> {
+    let Some(valid_name) = ensure_archive_child_absent(loc, name, cancel)? else {
+        return Ok(ArchiveOutcome::Cancelled);
+    };
     let stage = TempDirGuard::new("p2f_arc_mkdir")?;
     let folder_path = stage.path().join(valid_name);
     fs::create_dir(&folder_path).map_err(|e| format!("フォルダ作成失敗: {e}"))?;
-    let cancel = AtomicBool::new(false);
-    add_entries_to_archive(loc, &[folder_path], &cancel, &mut |_| {})?;
-    Ok(loc.virtual_child_path(valid_name))
+    add_entries_to_archive(loc, &[folder_path], cancel, on_tick)
 }
 
 pub fn create_empty_file_in_archive(loc: &ArchiveLocation, name: &str) -> Result<PathBuf, String> {
-    let valid_name = ensure_archive_child_absent(loc, name)?;
+    let cancel = AtomicBool::new(false);
+    let valid = validate_archive_entry_name(name)?;
+    create_empty_file_in_archive_cancellable(loc, valid, &cancel, &mut |_| {})?;
+    Ok(loc.virtual_child_path(valid))
+}
+
+pub fn create_empty_file_in_archive_cancellable(
+    loc: &ArchiveLocation,
+    name: &str,
+    cancel: &AtomicBool,
+    on_tick: &mut dyn FnMut(u64),
+) -> Result<ArchiveOutcome, String> {
+    let Some(valid_name) = ensure_archive_child_absent(loc, name, cancel)? else {
+        return Ok(ArchiveOutcome::Cancelled);
+    };
     let stage = TempDirGuard::new("p2f_arc_mkfile")?;
     let file_path = stage.path().join(valid_name);
     let mut f = fs::File::create(&file_path).map_err(|e| format!("ファイル作成失敗: {e}"))?;
     f.flush().map_err(|e| format!("ファイル作成失敗: {e}"))?;
     drop(f);
-    let cancel = AtomicBool::new(false);
-    add_entries_to_archive(loc, &[file_path], &cancel, &mut |_| {})?;
-    Ok(loc.virtual_child_path(valid_name))
+    add_entries_to_archive(loc, &[file_path], cancel, on_tick)
 }

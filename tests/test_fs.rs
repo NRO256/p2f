@@ -1880,4 +1880,94 @@ Modified = 2026-11-28 11:あ
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_v103_archive_guards_and_cancellable_ops() {
+        use p2f_lib::fs::{
+            ArchiveOutcome, DirectoryLoadError, compress_to_archive,
+            create_empty_file_in_archive_cancellable, create_folder_in_archive_cancellable,
+            list_directory_detailed_cancellable, parse_archive_location,
+            rename_in_archive_cancellable,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let base = std::env::temp_dir().join(format!(
+            "p2f_v103_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src_dir = base.join("src");
+        let sub_dir = src_dir.join("folder");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(sub_dir.join("hello.txt"), b"hello").unwrap();
+
+        let no_cancel = AtomicBool::new(false);
+        let pre_cancel = AtomicBool::new(true);
+
+        // 1. compress_to_archive: 圧縮対象フォルダ自身配下への出力書庫を拒否
+        let self_dst = sub_dir.join("inside.zip");
+        let self_res = compress_to_archive(
+            &src_dir,
+            &["folder".to_string()],
+            &self_dst,
+            &no_cancel,
+            &mut |_| {},
+        );
+        assert!(self_res.is_err());
+
+        // 2. 正常に ZIP を作成
+        let arc_path = base.join("sample.zip");
+        let ok_res = compress_to_archive(
+            &src_dir,
+            &["folder".to_string()],
+            &arc_path,
+            &no_cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(ok_res, ArchiveOutcome::Completed);
+
+        // 3. list_directory_detailed_cancellable の書庫一覧取得へキャンセルが伝播する
+        let cancelled_list = list_directory_detailed_cancellable(&arc_path, &pre_cancel);
+        assert!(matches!(cancelled_list, Err(DirectoryLoadError::Cancelled)));
+
+        // 4. 書庫内リネーム・新規作成のキャンセル版が事前キャンセル時に Cancelled を返す
+        let loc = parse_archive_location(&arc_path).unwrap();
+        assert_eq!(
+            rename_in_archive_cancellable(&loc, "folder", "folder2", &pre_cancel, &mut |_| {})
+                .unwrap(),
+            ArchiveOutcome::Cancelled
+        );
+        assert_eq!(
+            create_folder_in_archive_cancellable(&loc, "new_dir", &pre_cancel, &mut |_| {})
+                .unwrap(),
+            ArchiveOutcome::Cancelled
+        );
+        assert_eq!(
+            create_empty_file_in_archive_cancellable(&loc, "new.txt", &pre_cancel, &mut |_| {})
+                .unwrap(),
+            ArchiveOutcome::Cancelled
+        );
+
+        // 5. 通常実行（キャンセルなし）で作成・リネームが成功する
+        assert_eq!(
+            create_folder_in_archive_cancellable(&loc, "new_dir", &no_cancel, &mut |_| {}).unwrap(),
+            ArchiveOutcome::Completed
+        );
+        assert_eq!(
+            create_empty_file_in_archive_cancellable(&loc, "new.txt", &no_cancel, &mut |_| {})
+                .unwrap(),
+            ArchiveOutcome::Completed
+        );
+        assert_eq!(
+            rename_in_archive_cancellable(&loc, "new.txt", "renamed.txt", &no_cancel, &mut |_| {})
+                .unwrap(),
+            ArchiveOutcome::Completed
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -324,7 +324,7 @@ pub(crate) fn action_zip_compress() {
     let Some(input_name) = prompt_input(
         hwnd_main,
         "書庫の作成 (ZIP / 7z / TAR)",
-        "作成する書庫ファイル名を入力してください (.zip / .7z / .tar):",
+        "作成する書庫ファイル名を入力してください (.zip / .7z / .tar)(&N):",
         &initial_name,
         true,
     ) else {
@@ -454,7 +454,7 @@ pub(crate) fn action_zip_extract() {
     let Some(target_input) = prompt_input(
         hwnd_main,
         "書庫ファイルの展開",
-        "展開先フォルダ名またはパスを入力してください:",
+        "展開先フォルダ名またはパスを入力してください(&P):",
         &default_folder,
         false,
     ) else {

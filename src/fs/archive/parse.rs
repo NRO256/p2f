@@ -1,13 +1,16 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::super::entry::FileEntry;
 use super::super::{
-    SelectionStats, components_equal_ignore_case, format_size, local_ymdhms_to_unix_ms,
+    DirectoryLoadError, SelectionStats, components_equal_ignore_case, format_size,
+    local_ymdhms_to_unix_ms,
 };
 use super::command::{
-    NON_INTERACTIVE_7Z_PASS_ARG, abs_path, find_7z_exe, find_tar_exe, run_output_command,
+    NON_INTERACTIVE_7Z_PASS_ARG, abs_path, find_7z_exe, find_tar_exe,
+    run_output_command_cancellable,
 };
 use super::{
     ArchiveLocation, archive_rel_is_same_or_descendant, is_compound_tar_name,
@@ -670,6 +673,18 @@ pub(super) fn validate_archive_selected_extract_limits(
 }
 
 pub fn list_archive_raw_entries(archive_path: &Path) -> Result<Vec<RawArchiveEntry>, String> {
+    let cancel = AtomicBool::new(false);
+    list_archive_raw_entries_cancellable(archive_path, &cancel)
+        .map_err(DirectoryLoadError::into_message)
+}
+
+pub fn list_archive_raw_entries_cancellable(
+    archive_path: &Path,
+    cancel: &AtomicBool,
+) -> Result<Vec<RawArchiveEntry>, DirectoryLoadError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(DirectoryLoadError::Cancelled);
+    }
     let abs_archive = abs_path(archive_path);
     if !is_compound_tar_name(&abs_archive.to_string_lossy())
         && let Some(exe_7z) = find_7z_exe()
@@ -677,16 +692,23 @@ pub fn list_archive_raw_entries(archive_path: &Path) -> Result<Vec<RawArchiveEnt
         let mut cmd = Command::new(exe_7z);
         cmd.args(["l", "-slt", "-sccUTF-8", NON_INTERACTIVE_7Z_PASS_ARG, "--"])
             .arg(&abs_archive);
-        let stdout = run_output_command(&mut cmd, "書庫一覧の取得に失敗しました")?;
+        let stdout =
+            run_output_command_cancellable(&mut cmd, cancel, "書庫一覧の取得に失敗しました")?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(DirectoryLoadError::Cancelled);
+        }
         let text = String::from_utf8_lossy(&stdout);
-        return parse_7z_slt_output(&text);
+        return parse_7z_slt_output(&text).map_err(DirectoryLoadError::Other);
     }
 
     let mut cmd = Command::new(find_tar_exe());
     cmd.arg("-tvf").arg(&abs_archive);
-    let stdout = run_output_command(&mut cmd, "書庫一覧の取得に失敗しました")?;
+    let stdout = run_output_command_cancellable(&mut cmd, cancel, "書庫一覧の取得に失敗しました")?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(DirectoryLoadError::Cancelled);
+    }
     let text = decode_tar_output(&stdout);
-    parse_tar_list_output(&text)
+    parse_tar_list_output(&text).map_err(DirectoryLoadError::Other)
 }
 
 fn archive_rel_paths_equal(a: &str, b: &str) -> bool {
@@ -726,7 +748,15 @@ fn strip_archive_dir_prefix<'a>(path: &'a str, dir_prefix: &str) -> Option<&'a s
 }
 
 pub fn list_archive_directory(loc: &ArchiveLocation) -> Result<Vec<FileEntry>, String> {
-    let raw_entries = list_archive_raw_entries(&loc.archive_path)?;
+    let cancel = AtomicBool::new(false);
+    list_archive_directory_cancellable(loc, &cancel).map_err(DirectoryLoadError::into_message)
+}
+
+pub fn list_archive_directory_cancellable(
+    loc: &ArchiveLocation,
+    cancel: &AtomicBool,
+) -> Result<Vec<FileEntry>, DirectoryLoadError> {
+    let raw_entries = list_archive_raw_entries_cancellable(&loc.archive_path, cancel)?;
     let mut entries: Vec<FileEntry> = Vec::new();
     let parent_path = loc
         .parent_path()
@@ -738,6 +768,9 @@ pub fn list_archive_directory(loc: &ArchiveLocation) -> Result<Vec<FileEntry>, S
     let mut dir_found = loc.inner_dir.is_empty();
 
     for raw in raw_entries {
+        if cancel.load(Ordering::Acquire) {
+            return Err(DirectoryLoadError::Cancelled);
+        }
         if !loc.inner_dir.is_empty() && archive_rel_paths_equal(&raw.path, &loc.inner_dir) {
             if raw.is_dir {
                 dir_found = true;
@@ -796,7 +829,9 @@ pub fn list_archive_directory(loc: &ArchiveLocation) -> Result<Vec<FileEntry>, S
     }
 
     if !dir_found {
-        return Err("書庫内の指定されたフォルダが見つかりません".to_string());
+        return Err(DirectoryLoadError::Other(
+            "書庫内の指定されたフォルダが見つかりません".to_string(),
+        ));
     }
 
     entries.extend(children);

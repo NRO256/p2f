@@ -23,6 +23,15 @@ fn apply_filter_change_now(hwnd: HWND) {
         let matched = (state.on_change)(&query);
         let label = format_filter_label(matched, state.total_count);
         set_window_text(state.hwnd_label, &label);
+        if state.last_matched != matched {
+            state.last_matched = matched;
+            let notice = if matched == 0 {
+                "絞り込み結果: 一致する項目はありません".to_string()
+            } else {
+                format!("絞り込み結果: {} 件中 {matched} 件一致", state.total_count)
+            };
+            super::super::a11y::notify_screen_reader(hwnd, &notice);
+        }
         FILTER_STATE.with(|s| *s.borrow_mut() = Some(state));
     }
 }
@@ -31,6 +40,7 @@ struct FilterDialogState {
     hwnd_label: HWND,
     hwnd_edit: HWND,
     total_count: usize,
+    last_matched: usize,
     on_change: Box<dyn FnMut(&str) -> usize>,
 }
 
@@ -155,6 +165,7 @@ pub(crate) fn prompt_filter_keyword(
             hwnd_label: h_label,
             hwnd_edit: h_edit,
             total_count,
+            last_matched: initial_matched,
             on_change,
         });
     });

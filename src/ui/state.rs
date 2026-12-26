@@ -285,6 +285,15 @@ impl AppState {
         }
         for list_hwnd in [self.left_pane.hwnd_list, self.right_pane.hwnd_list] {
             if list_hwnd != 0 {
+                let gridlines = if dark { 0 } else { LVS_EX_GRIDLINES };
+                unsafe {
+                    SendMessageW(
+                        list_hwnd,
+                        LVM_SETEXTENDEDLISTVIEWSTYLE,
+                        LVS_EX_GRIDLINES as WPARAM,
+                        gridlines as LPARAM,
+                    );
+                }
                 let h_header = unsafe { SendMessageW(list_hwnd, LVM_GETHEADER, 0, 0) as HWND };
                 if h_header != 0 {
                     super::helpers::apply_control_theme(h_header, dark);
@@ -447,28 +456,28 @@ impl AppState {
                 format!("{} 項目", active.entries.len())
             };
 
-            let sel_text = match active.selected_count() {
-                0 => "選択なし".to_string(),
-                1 => match active.first_selected_entry() {
-                    Some(entry) => format!("選択: {}", entry.name),
-                    None => "選択: 1 件".to_string(),
-                },
-                n => {
-                    let (files, dirs, bytes) = active.selected_summary();
-                    let size_str = crate::fs::format_size(bytes);
-                    let breakdown = match (files, dirs) {
-                        (f, 0) => format!("ファイル {f} / {size_str}"),
-                        (0, d) => format!("フォルダ {d}"),
-                        (f, d) => format!("ファイル {f}, フォルダ {d} / {size_str}"),
-                    };
-                    match active.get_selected_entry() {
-                        Some(focused) => {
-                            format!("選択: {n} 件 ({breakdown}) (フォーカス: {})", focused.name)
-                        }
-                        None => format!("選択: {n} 件 ({breakdown})"),
-                    }
-                }
+            let (files, dirs, bytes) = active.selected_summary();
+            let actionable_count = files + dirs;
+            let raw_selected_count = active.selected_count();
+            let single_name = if actionable_count == 1 {
+                active
+                    .get_actionable_selected_entries()
+                    .first()
+                    .map(|e| e.name.as_str())
+            } else if raw_selected_count == 1 {
+                active.first_selected_entry().map(|e| e.name.as_str())
+            } else {
+                None
             };
+            let focused_name = active.get_selected_entry().map(|e| e.name.as_str());
+            let sel_text = format_selection_status(
+                raw_selected_count,
+                files,
+                dirs,
+                bytes,
+                single_name,
+                focused_name,
+            );
 
             let disk_info = match active.cached_disk_space {
                 Some((free_bytes, _)) => {
@@ -494,6 +503,47 @@ impl AppState {
     pub(crate) fn update_title_and_status(&self) {
         self.update_title();
         self.update_status();
+    }
+}
+
+fn format_selection_status(
+    raw_selected_count: usize,
+    files: usize,
+    dirs: usize,
+    bytes: u64,
+    single_name: Option<&str>,
+    focused_name: Option<&str>,
+) -> String {
+    let actionable_count = files + dirs;
+    match actionable_count {
+        0 => {
+            if raw_selected_count > 0 {
+                match single_name {
+                    Some(name) => format!("選択: {name}"),
+                    None => "選択: ..".to_string(),
+                }
+            } else {
+                "選択なし".to_string()
+            }
+        }
+        1 => match single_name {
+            Some(name) => format!("選択: {name}"),
+            None => "選択: 1 件".to_string(),
+        },
+        n => {
+            let size_str = crate::fs::format_size(bytes);
+            let breakdown = match (files, dirs) {
+                (f, 0) => format!("ファイル {f} / {size_str}"),
+                (0, d) => format!("フォルダ {d}"),
+                (f, d) => format!("ファイル {f}, フォルダ {d} / {size_str}"),
+            };
+            match focused_name {
+                Some(focused) => {
+                    format!("選択: {n} 件 ({breakdown}) (フォーカス: {focused})")
+                }
+                None => format!("選択: {n} 件 ({breakdown})"),
+            }
+        }
     }
 }
 
@@ -558,5 +608,23 @@ mod tests {
         assert!(!out.right_sort_asc);
         assert!(!out.confirm_transfer);
         assert!(out.completion_sound);
+    }
+
+    #[test]
+    fn test_format_selection_status_excludes_parent_dotdot_mismatch() {
+        assert_eq!(format_selection_status(0, 0, 0, 0, None, None), "選択なし");
+        assert_eq!(
+            format_selection_status(1, 0, 0, 0, Some(".."), Some("..")),
+            "選択: .."
+        );
+        // ".." と 1 ファイルを選択した場合、件数と内訳の食い違いが起きず単一ファイル名表示になる
+        assert_eq!(
+            format_selection_status(2, 1, 0, 1024, Some("readme.txt"), Some("readme.txt")),
+            "選択: readme.txt"
+        );
+        // ".." + 1 ファイル + 1 フォルダ → 件数は実体 2 件で内訳 (ファイル 1, フォルダ 1) と一致
+        let s = format_selection_status(3, 1, 1, 2048, None, Some("sub"));
+        assert!(s.starts_with("選択: 2 件 (ファイル 1, フォルダ 1 / "));
+        assert!(s.ends_with("(フォーカス: sub)"));
     }
 }

@@ -734,11 +734,14 @@ where
     discovered
 }
 
-fn enum_shell_network_computers_once(folder: *mut IShellItem) -> Vec<String> {
+fn enum_shell_network_computers_once(folder: *mut IShellItem, cancel: &AtomicBool) -> Vec<String> {
     const SIGDN_DESKTOPABSOLUTEPARSING: u32 = 0x8002_8000;
     const MAX_SHELL_ITEMS: usize = 512;
 
     let mut found: Vec<String> = Vec::new();
+    if cancel.load(Ordering::Acquire) {
+        return found;
+    }
     let mut enum_raw: *mut c_void = null_mut();
     let hr = unsafe {
         ((*(*folder).lpVtbl).BindToHandler)(
@@ -755,6 +758,9 @@ fn enum_shell_network_computers_once(folder: *mut IShellItem) -> Vec<String> {
     let enumerator = EnumShellItemsGuard(enum_raw.cast::<IEnumShellItems>());
 
     for _ in 0..MAX_SHELL_ITEMS {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
         let mut item_ptr: *mut IShellItem = null_mut();
         let mut fetched: u32 = 0;
         let hr = unsafe {
@@ -817,7 +823,7 @@ fn collect_shell_network_computers(cancel: &AtomicBool, out: &mut Vec<String>) {
     // Function Discovery 等) を開始し、1 回目の列挙では空キャッシュを即座に返す。
     // folder を保持したまま一定間隔でポーリングし、発見後の安定化またはタイムアウトまで待機する。
     let discovered = poll_shell_network_computers(cancel, ShellDiscoveryTiming::default(), || {
-        enum_shell_network_computers_once(folder.0)
+        enum_shell_network_computers_once(folder.0, cancel)
     });
     out.extend(discovered);
 }
@@ -828,10 +834,23 @@ pub fn list_network_computers_cancellable(
     const RESOURCE_CONNECTED: u32 = 0x0000_0001;
     const RESOURCE_REMEMBERED: u32 = 0x0000_0003;
 
+    if cancel.load(Ordering::Acquire) {
+        return Err(DirectoryLoadError::Cancelled);
+    }
+
     let mut raw_servers: Vec<String> = Vec::new();
     collect_wnet_servers_for_scope(RESOURCE_CONNECTED, cancel, &mut raw_servers);
+    if cancel.load(Ordering::Acquire) {
+        return Err(DirectoryLoadError::Cancelled);
+    }
     collect_wnet_servers_for_scope(RESOURCE_REMEMBERED, cancel, &mut raw_servers);
+    if cancel.load(Ordering::Acquire) {
+        return Err(DirectoryLoadError::Cancelled);
+    }
     collect_shell_network_computers(cancel, &mut raw_servers);
+    if cancel.load(Ordering::Acquire) {
+        return Err(DirectoryLoadError::Cancelled);
+    }
 
     let servers = merge_unique_server_names(raw_servers);
     let entries = servers
@@ -1219,5 +1238,12 @@ mod tests {
         });
         assert!(calls >= 2);
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_list_network_computers_cancellable_returns_cancelled() {
+        let cancel = AtomicBool::new(true);
+        let res = list_network_computers_cancellable(&cancel);
+        assert!(matches!(res, Err(DirectoryLoadError::Cancelled)));
     }
 }

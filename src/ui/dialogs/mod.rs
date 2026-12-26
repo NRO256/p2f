@@ -372,7 +372,7 @@ pub(super) fn create_modal_dialog_window(
     }
 
     let dpi = get_window_dpi(hwnd_parent);
-    let style = WS_OVERLAPPEDWINDOW & !(WS_THICKFRAME | WS_MAXIMIZEBOX);
+    let style = WS_OVERLAPPEDWINDOW & !(WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX);
     let client_w = scale_for_dpi(base_client_w, dpi);
     let client_h = scale_for_dpi(base_client_h, dpi);
     let (dlg_w, dlg_h) = calc_window_size(client_w, client_h, style, dpi);

@@ -32,7 +32,7 @@ pub fn list_directory_detailed_cancellable(
     }
 
     if let Some(loc) = archive::parse_archive_location(dir) {
-        return archive::list_archive_directory(&loc).map_err(super::DirectoryLoadError::Other);
+        return archive::list_archive_directory_cancellable(&loc, cancel);
     }
 
     let read_dir = match fs::read_dir(dir) {

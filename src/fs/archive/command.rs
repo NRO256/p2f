@@ -3,11 +3,11 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::super::{ArchiveOutcome, paths_equal_ignore_case, system32_dir};
+use super::super::{ArchiveOutcome, DirectoryLoadError, paths_equal_ignore_case, system32_dir};
 
 pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub(super) const NON_INTERACTIVE_7Z_PASS_ARG: &str = "-p__P2F_NO_PASSWORD__";
@@ -211,43 +211,102 @@ fn read_pipe_with_limit<R: Read>(
     }
 }
 
-pub(super) fn run_output_command(cmd: &mut Command, err_prefix: &str) -> Result<Vec<u8>, String> {
+pub(super) fn run_output_command_cancellable(
+    cmd: &mut Command,
+    cancel: &AtomicBool,
+    err_prefix: &str,
+) -> Result<Vec<u8>, DirectoryLoadError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(DirectoryLoadError::Cancelled);
+    }
+
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("{err_prefix}: コマンドを起動できませんでした: {e}"))?;
+        .map_err(|e| {
+            DirectoryLoadError::Other(format!("{err_prefix}: コマンドを起動できませんでした: {e}"))
+        })?;
 
     let stderr_handle = spawn_stderr_drain(child.stderr.take());
-    let stdout_res = match child.stdout.take() {
-        Some(stdout_pipe) => read_pipe_with_limit(stdout_pipe, MAX_STDOUT_BYTES),
+    let stdout_pipe = child.stdout.take();
+    let stdout_aborted = Arc::new(AtomicBool::new(false));
+    let stdout_aborted_flag = Arc::clone(&stdout_aborted);
+    let stdout_handle = std::thread::spawn(move || match stdout_pipe {
+        Some(pipe) => {
+            let res = read_pipe_with_limit(pipe, MAX_STDOUT_BYTES);
+            if res.is_err() {
+                stdout_aborted_flag.store(true, Ordering::Release);
+            }
+            res
+        }
         None => Ok(Vec::new()),
+    });
+
+    let status = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(DirectoryLoadError::Cancelled);
+        }
+        if stdout_aborted.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_handle.join();
+            let stdout_res = stdout_handle
+                .join()
+                .unwrap_or_else(|_| Err(PipeReadError::Io("stdout スレッド異常終了".to_string())));
+            return match stdout_res {
+                Err(PipeReadError::LimitExceeded) => Err(DirectoryLoadError::Other(format!(
+                    "{err_prefix}: コマンド出力が上限（{} MB）を超過したため中止しました",
+                    MAX_STDOUT_BYTES / (1024 * 1024)
+                ))),
+                Err(PipeReadError::Io(e)) => Err(DirectoryLoadError::Other(format!(
+                    "{err_prefix}: 出力の読み込みに失敗しました: {e}"
+                ))),
+                Ok(_) => Err(DirectoryLoadError::Other(format!(
+                    "{err_prefix}: 出力の読み込みが中断されました"
+                ))),
+            };
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(DirectoryLoadError::Other(format!(
+                    "{err_prefix}: 待機に失敗しました: {e}"
+                )));
+            }
+        }
     };
 
-    let stdout_bytes = match stdout_res {
+    let stdout_bytes = match stdout_handle
+        .join()
+        .unwrap_or_else(|_| Err(PipeReadError::Io("stdout スレッド異常終了".to_string())))
+    {
         Ok(bytes) => bytes,
         Err(PipeReadError::LimitExceeded) => {
-            let _ = child.kill();
-            let _ = child.wait();
             let _ = stderr_handle.join();
-            return Err(format!(
+            return Err(DirectoryLoadError::Other(format!(
                 "{err_prefix}: コマンド出力が上限（{} MB）を超過したため中止しました",
                 MAX_STDOUT_BYTES / (1024 * 1024)
-            ));
+            )));
         }
         Err(PipeReadError::Io(e)) => {
-            let _ = child.kill();
-            let _ = child.wait();
             let _ = stderr_handle.join();
-            return Err(format!("{err_prefix}: 出力の読み込みに失敗しました: {e}"));
+            return Err(DirectoryLoadError::Other(format!(
+                "{err_prefix}: 出力の読み込みに失敗しました: {e}"
+            )));
         }
     };
-
-    let status = child
-        .wait()
-        .map_err(|e| format!("{err_prefix}: 待機に失敗しました: {e}"))?;
     let stderr_msg = stderr_handle.join().unwrap_or_default();
 
     if status.success() {
@@ -266,7 +325,9 @@ pub(super) fn run_output_command(cmd: &mut Command, err_prefix: &str) -> Result<
                 .map_or_else(|| "不明".to_string(), |c| c.to_string())
         )
     };
-    Err(format_archive_error(err_prefix, &detail))
+    Err(DirectoryLoadError::Other(format_archive_error(
+        err_prefix, &detail,
+    )))
 }
 
 pub(super) fn to_os_arg(rel: &str) -> String {

@@ -18,11 +18,13 @@ pub use archive::{
     TempDirGuard, add_entries_to_archive, archive_preview_root, archive_preview_root_in,
     archive_rel_is_same_or_descendant, calculate_archive_selection_stats, cleanup_p2f_temp_dirs_in,
     cleanup_stale_p2f_temp_dirs, cleanup_stale_p2f_temp_dirs_in, compress_to_archive,
-    create_empty_file_in_archive, create_folder_in_archive, delete_from_archive, extract_archive,
-    extract_archive_items_to_temp, is_archive_file_name, is_archive_self_or_ancestor,
-    is_extractable_archive_name, is_navigable_path, is_safe_archive_rel_path,
-    is_under_archive_preview_root, list_archive_raw_entries, normalize_archive_filename,
-    parse_archive_location, rename_in_archive, replace_file_safely, strip_archive_extension,
+    create_empty_file_in_archive, create_empty_file_in_archive_cancellable,
+    create_folder_in_archive, create_folder_in_archive_cancellable, delete_from_archive,
+    extract_archive, extract_archive_items_to_temp, is_archive_file_name,
+    is_archive_self_or_ancestor, is_extractable_archive_name, is_navigable_path,
+    is_safe_archive_rel_path, is_under_archive_preview_root, list_archive_raw_entries,
+    list_archive_raw_entries_cancellable, normalize_archive_filename, parse_archive_location,
+    rename_in_archive, rename_in_archive_cancellable, replace_file_safely, strip_archive_extension,
     validate_archive_entry_name, validate_archive_extract_limits,
 };
 pub(crate) use drive::list_drives;
