@@ -46,11 +46,8 @@ impl DirectoryLoadError {
 
 fn to_normalized_unc_tail(raw: &str) -> Option<String> {
     let unified = raw.replace('/', "\\");
-    if let Some(rest) = unified
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| unified.strip_prefix(r"\\?\unc\"))
-    {
-        return Some(rest.to_string());
+    if unified.len() >= 8 && unified[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        return Some(unified[8..].to_string());
     }
     if unified.starts_with(r"\\?\") || unified.starts_with(r"\\.\") {
         return None;

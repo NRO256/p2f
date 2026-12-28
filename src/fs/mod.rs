@@ -59,7 +59,8 @@ pub use transfer::{
     estimate_operation_totals, move_entry_with_progress,
 };
 pub(crate) use transfer::{
-    components_equal_ignore_case, is_same_or_descendant, paths_equal_ignore_case,
+    components_equal_ignore_case, is_same_or_descendant, is_same_or_descendant_lexical,
+    paths_equal_ignore_case,
 };
 
 pub(crate) fn with_wide_z<F, R>(s: &str, f: F) -> R

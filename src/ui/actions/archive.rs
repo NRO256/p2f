@@ -8,7 +8,7 @@ use super::super::helpers::{
     ask_confirm_default_no_dialog, play_completion_sound, show_error_dialog, show_info_dialog,
 };
 use super::super::state::{with_state, with_state_mut};
-use super::{refresh_both_if_same, selected_single_entry};
+use super::{refresh_panes_with_affected, selected_single_entry};
 use crate::fs;
 
 const DANGEROUS_ARCHIVE_EXTENSIONS: &[&str] = &[
@@ -198,6 +198,7 @@ pub(super) struct ArchiveTaskSpec<'a> {
     pub initial_detail: &'a str,
     pub progress_detail: String,
     pub select_name: Option<&'a str>,
+    pub affected_paths: &'a [PathBuf],
     pub success_notice: &'a str,
     pub cancel_notice: &'a str,
     pub err_title: &'a str,
@@ -237,20 +238,20 @@ where
 
     match res {
         Some(Ok(fs::ArchiveOutcome::Completed)) => {
-            refresh_both_if_same(spec.select_name);
+            refresh_panes_with_affected(spec.select_name, spec.affected_paths);
             with_state_mut(|state| {
                 state.set_status_notice(spec.success_notice);
             });
             play_completion_sound();
         }
         Some(Ok(fs::ArchiveOutcome::Cancelled)) => {
-            refresh_both_if_same(None);
+            refresh_panes_with_affected(None, spec.affected_paths);
             with_state_mut(|state| {
                 state.set_status_notice(spec.cancel_notice);
             });
         }
         Some(Err(e)) => {
-            refresh_both_if_same(None);
+            refresh_panes_with_affected(None, spec.affected_paths);
             show_error_dialog(spec.err_title, &e);
         }
         None => {}
@@ -376,6 +377,7 @@ pub(crate) fn action_zip_compress() {
         std::process::id(),
         archive_name
     ));
+    let affected = [dst_archive.clone()];
     run_archive_task(
         hwnd_main,
         ArchiveTaskSpec {
@@ -383,6 +385,7 @@ pub(crate) fn action_zip_compress() {
             initial_detail: &format!("圧縮先: {archive_name}"),
             progress_detail: format!("{archive_name} に {item_count} 件を圧縮中..."),
             select_name: Some(&archive_name),
+            affected_paths: &affected,
             success_notice: &format!("書庫圧縮完了: {archive_name}"),
             cancel_notice: "書庫圧縮をキャンセルしました",
             err_title: "書庫圧縮エラー",
@@ -486,6 +489,7 @@ pub(crate) fn action_zip_extract() {
         .map(|n| n.to_string_lossy().into_owned());
 
     let dst_display = dst_dir.to_string_lossy().into_owned();
+    let affected = [dst_dir.clone()];
     run_archive_task(
         hwnd_main,
         ArchiveTaskSpec {
@@ -493,6 +497,7 @@ pub(crate) fn action_zip_extract() {
             initial_detail: &format!("展開中: {archive_name}"),
             progress_detail: format!("{archive_name} を展開中..."),
             select_name: focus_name.as_deref(),
+            affected_paths: &affected,
             success_notice: &format!("書庫展開完了: {dst_display}"),
             cancel_notice: "書庫展開をキャンセルしました",
             err_title: "書庫展開エラー",

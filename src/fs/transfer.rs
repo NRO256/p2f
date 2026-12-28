@@ -138,20 +138,19 @@ pub(crate) fn components_equal_ignore_case(a: &str, b: &str) -> bool {
 }
 
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc}"))
+    let s = path.to_string_lossy().replace('/', "\\");
+    if s.len() >= 8 && s[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", &s[8..]))
     } else if let Some(rest) = s.strip_prefix(r"\\?\") {
         PathBuf::from(rest)
     } else {
-        path.to_path_buf()
+        PathBuf::from(s)
     }
 }
 
-fn lexical_normalize(path: &Path) -> PathBuf {
+fn normalize_lexical_components(path: &Path) -> PathBuf {
     use std::path::Component;
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let stripped = strip_verbatim_prefix(&abs);
+    let stripped = strip_verbatim_prefix(path);
     let mut out = PathBuf::new();
     for comp in stripped.components() {
         match comp {
@@ -159,7 +158,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
             Component::ParentDir => {
                 if !matches!(
                     out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
+                    Some(Component::RootDir | Component::Prefix(_)) | None
                 ) {
                     out.pop();
                 }
@@ -168,6 +167,11 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    normalize_lexical_components(&abs)
 }
 
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
@@ -221,24 +225,37 @@ pub(crate) fn same_physical_path(a: &Path, b: &Path) -> bool {
     paths_equal_ignore_case(&canonicalize_best_effort(a), &canonicalize_best_effort(b))
 }
 
-pub(crate) fn is_same_or_descendant(src: &Path, dst_dir: &Path) -> bool {
-    let src_abs = canonicalize_best_effort(src);
-    let dst_abs = canonicalize_best_effort(dst_dir);
-    let mut src_it = src_abs.components();
-    let mut dst_it = dst_abs.components();
+fn components_is_same_or_descendant(anc: &Path, path: &Path) -> bool {
+    let mut anc_it = anc.components();
+    let mut path_it = path.components();
+    let mut has_any = false;
     loop {
-        match (src_it.next(), dst_it.next()) {
-            (None, _) => return true,
+        match (anc_it.next(), path_it.next()) {
+            (None, _) => return has_any,
             (Some(_), None) => return false,
-            (Some(sc), Some(dc)) => {
-                let s = sc.as_os_str().to_string_lossy();
-                let d = dc.as_os_str().to_string_lossy();
+            (Some(ac), Some(pc)) => {
+                has_any = true;
+                let s = ac.as_os_str().to_string_lossy();
+                let d = pc.as_os_str().to_string_lossy();
                 if !components_equal_ignore_case(&s, &d) {
                     return false;
                 }
             }
         }
     }
+}
+
+/// ファイルシステム I/O を一切行わず、字句ベースで `path` が `ancestor` 自身またはその配下かを判定する。
+pub(crate) fn is_same_or_descendant_lexical(ancestor: &Path, path: &Path) -> bool {
+    let anc_norm = normalize_lexical_components(ancestor);
+    let path_norm = normalize_lexical_components(path);
+    components_is_same_or_descendant(&anc_norm, &path_norm)
+}
+
+pub(crate) fn is_same_or_descendant(src: &Path, dst_dir: &Path) -> bool {
+    let src_abs = canonicalize_best_effort(src);
+    let dst_abs = canonicalize_best_effort(dst_dir);
+    components_is_same_or_descendant(&src_abs, &dst_abs)
 }
 
 fn resolve_transfer_target(src: &Path, dst_dir: &Path, op_label: &str) -> Result<PathBuf, String> {
@@ -712,9 +729,41 @@ mod tests {
             Path::new("C:\\Work\\Docs"),
             Path::new("c:\\work\\docs")
         ));
+        assert!(paths_equal_ignore_case(
+            Path::new(r"\\?\unc\NAS\Share\Docs"),
+            Path::new(r"\\nas\share\docs")
+        ));
         assert!(!paths_equal_ignore_case(
             Path::new("C:\\Work"),
             Path::new("C:\\Work\\Docs")
+        ));
+    }
+
+    #[test]
+    fn test_is_same_or_descendant_lexical_edge_cases() {
+        assert!(!is_same_or_descendant_lexical(
+            Path::new(""),
+            Path::new(r"C:\Work")
+        ));
+        assert!(is_same_or_descendant_lexical(
+            Path::new(r"C:\Work"),
+            Path::new(r"c:\work\sub\file.txt")
+        ));
+        assert!(!is_same_or_descendant_lexical(
+            Path::new(r"C:\Work"),
+            Path::new(r"C:\Work2")
+        ));
+        assert!(is_same_or_descendant_lexical(
+            Path::new(r"C:\Work\data.zip"),
+            Path::new(r"C:\Work\data.zip\docs\sub")
+        ));
+        assert!(is_same_or_descendant_lexical(
+            Path::new(r"\\?\unc\NAS\Share"),
+            Path::new(r"\\nas\share\sub")
+        ));
+        assert!(is_same_or_descendant_lexical(
+            Path::new(r"C:\"),
+            Path::new(r"C:\a.txt")
         ));
     }
 

@@ -8,7 +8,9 @@ use super::super::helpers::*;
 use super::super::state::{with_state, with_state_mut};
 use super::archive::{ArchiveTaskSpec, run_archive_task};
 use super::archive_transfer::run_archive_extract_step;
-use super::{ProgressTotals, refresh_both_if_same, selected_single_entry};
+use super::{
+    ProgressTotals, refresh_both_if_same, refresh_panes_with_affected, selected_single_entry,
+};
 use crate::fs;
 
 fn ensure_writable_target(path: &std::path::Path, err_title: &str) -> bool {
@@ -75,6 +77,7 @@ pub(crate) fn action_rename() {
                     initial_detail: &format!("「{old_name}」の名前を変更中..."),
                     progress_detail: format!("「{old_name}」→「{trimmed_name}」へ変更中..."),
                     select_name: Some(trimmed_name),
+                    affected_paths: &[],
                     success_notice: &success_notice,
                     cancel_notice: "書庫内の名前変更をキャンセルしました",
                     err_title: "名前の変更に失敗しました",
@@ -94,7 +97,11 @@ pub(crate) fn action_rename() {
 
         match fs::rename_entry(&old_path, trimmed_name).map(|_| ()) {
             Ok(()) => {
-                refresh_both_if_same(Some(trimmed_name));
+                let mut affected = vec![old_path.clone()];
+                if let Some(parent) = old_path.parent() {
+                    affected.push(parent.join(trimmed_name));
+                }
+                refresh_panes_with_affected(Some(trimmed_name), &affected);
                 with_state_mut(|state| {
                     state.set_status_notice(format!("名前を「{trimmed_name}」に変更しました"));
                 });
@@ -150,6 +157,7 @@ fn create_new_entry(
                 initial_detail: &initial_detail,
                 progress_detail: initial_detail.clone(),
                 select_name: Some(trimmed_name),
+                affected_paths: &[],
                 success_notice: &success_notice,
                 cancel_notice: &cancel_notice,
                 err_title,
@@ -290,6 +298,7 @@ fn execute_archive_delete(
             initial_detail: &format!("対象書庫: {arc_name}"),
             progress_detail: format!("{arc_name} から {count} 件を削除中..."),
             select_name: next_focus_name,
+            affected_paths: &[],
             success_notice: &format!("書庫から {count} 件を削除しました"),
             cancel_notice: "書庫内項目の削除をキャンセルしました",
             err_title: "書庫内項目の削除に失敗しました",
@@ -396,6 +405,7 @@ fn execute_local_delete(
     } else {
         "ごみ箱へ移動中"
     };
+    let affected: Vec<PathBuf> = targets.iter().map(|(p, _, _)| p.clone()).collect();
     let report = run_with_progress_dialog(
         hwnd_main,
         progress_title,
@@ -419,12 +429,15 @@ fn execute_local_delete(
         return;
     };
 
-    if report.completed > 0 || report.cancelled {
-        refresh_both_if_same(if report.completed > 0 {
-            next_focus_name
-        } else {
-            None
-        });
+    if report.completed > 0 || report.cancelled || report.first_error.is_some() {
+        refresh_panes_with_affected(
+            if report.completed > 0 {
+                next_focus_name
+            } else {
+                None
+            },
+            &affected,
+        );
     }
 
     if let Some(e) = report.first_error {

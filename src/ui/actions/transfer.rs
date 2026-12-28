@@ -6,11 +6,11 @@ use super::super::helpers::{
     ask_confirm_default_no_dialog, play_completion_sound, show_error_dialog,
 };
 use super::super::state::{with_state, with_state_mut};
-use super::ProgressTotals;
 use super::archive_transfer::{
     execute_archive_to_archive_transfer, execute_archive_to_local_transfer,
     execute_local_to_archive_transfer,
 };
+use super::{ProgressTotals, refresh_pane_with_parent_fallback};
 use crate::fs;
 
 #[derive(Default)]
@@ -364,15 +364,15 @@ pub(crate) fn action_transfer_to_opposite(is_move: bool) {
         }
     };
 
-    if report.total_completed > 0 || (is_move && report.first_error.is_none()) {
+    if report.total_completed > 0 || report.first_error.is_some() || report.cancelled {
         with_state_mut(|state| {
-            if is_move || report.total_completed > 0 {
-                let _ = state.active_pane_mut().refresh();
+            if is_move || report.total_completed > 0 || report.first_error.is_some() {
+                refresh_pane_with_parent_fallback(state.active_pane_mut());
             }
             if let Some(ref name) = report.last_completed_name {
                 state.opposite_pane_mut().last_entered_dir_name = Some(name.clone());
             }
-            let _ = state.opposite_pane_mut().refresh();
+            refresh_pane_with_parent_fallback(state.opposite_pane_mut());
             state.update_title_and_status();
         });
     }

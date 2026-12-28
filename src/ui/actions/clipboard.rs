@@ -6,7 +6,7 @@ use super::super::ffi::HWND;
 use super::super::helpers::*;
 use super::super::state::{with_state, with_state_mut};
 use super::archive_transfer::{execute_local_to_archive_transfer, run_archive_extract_step};
-use super::refresh_both_if_same;
+use super::refresh_panes_with_affected;
 use super::transfer::{
     TransferNoticeLabels, execute_transfer_batch, finalize_transfer_report,
     guard_local_to_archive_add,
@@ -306,8 +306,26 @@ pub(crate) fn action_paste() {
         execute_transfer_batch(hwnd_main, &items, &dst_dir, is_cut)
     };
 
-    if report.total_completed > 0 {
-        refresh_both_if_same(report.last_completed_name.as_deref());
+    let local_cut_sources: &[PathBuf] = if is_cut && matching_archive_cut.is_none() {
+        &src_paths
+    } else {
+        &[]
+    };
+    let mut paste_affected: Vec<PathBuf> = local_cut_sources.to_vec();
+    if !dst_is_archive {
+        paste_affected.extend(items.iter().map(|(_, name)| dst_dir.join(name)));
+    }
+
+    let will_delete_source_archive = matching_archive_cut.is_some()
+        && report.total_completed > 0
+        && report.total_skipped == 0
+        && report.first_error.is_none()
+        && !report.cancelled;
+
+    if !will_delete_source_archive
+        && (report.total_completed > 0 || (is_cut && report.first_error.is_some()))
+    {
+        refresh_panes_with_affected(report.last_completed_name.as_deref(), &paste_affected);
     }
 
     let paste_labels = TransferNoticeLabels {
@@ -331,8 +349,10 @@ pub(crate) fn action_paste() {
 
     let has_matching_archive_cut = matching_archive_cut.is_some();
     if let Some((src_arc_path, inner_paths)) = matching_archive_cut
+        && report.total_completed > 0
         && report.total_skipped == 0
     {
+        let src_arc_for_refresh = src_arc_path.clone();
         let arc_name = src_arc_path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -350,7 +370,8 @@ pub(crate) fn action_paste() {
                 )
             },
         );
-        refresh_both_if_same(report.last_completed_name.as_deref());
+        paste_affected.push(src_arc_for_refresh);
+        refresh_panes_with_affected(report.last_completed_name.as_deref(), &paste_affected);
         match classify_archive_cut_delete_result(del_res) {
             ArchiveCutDeleteStatus::Completed => {}
             ArchiveCutDeleteStatus::Cancelled => {
@@ -411,7 +432,9 @@ pub(crate) fn action_accept_dropped_files(src_paths: Vec<PathBuf>) {
         return;
     }
 
-    let report = if let Some(dst_loc) = fs::parse_archive_location(&dst_dir) {
+    let dst_archive_loc = fs::parse_archive_location(&dst_dir);
+    let dst_is_archive = dst_archive_loc.is_some();
+    let report = if let Some(dst_loc) = dst_archive_loc {
         if !guard_local_to_archive_add(&items, &dst_loc, "ドロップエラー") {
             return;
         }
@@ -430,7 +453,12 @@ pub(crate) fn action_accept_dropped_files(src_paths: Vec<PathBuf>) {
     };
 
     if report.total_completed > 0 {
-        refresh_both_if_same(report.last_completed_name.as_deref());
+        let drop_affected: Vec<PathBuf> = if dst_is_archive {
+            Vec::new()
+        } else {
+            items.iter().map(|(_, name)| dst_dir.join(name)).collect()
+        };
+        refresh_panes_with_affected(report.last_completed_name.as_deref(), &drop_affected);
     }
 
     finalize_transfer_report(
