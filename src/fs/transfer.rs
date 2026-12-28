@@ -139,7 +139,10 @@ pub(crate) fn components_equal_ignore_case(a: &str, b: &str) -> bool {
 
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let s = path.to_string_lossy().replace('/', "\\");
-    if s.len() >= 8 && s[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    if s.as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
         PathBuf::from(format!(r"\\{}", &s[8..]))
     } else if let Some(rest) = s.strip_prefix(r"\\?\") {
         PathBuf::from(rest)
@@ -764,6 +767,15 @@ mod tests {
         assert!(is_same_or_descendant_lexical(
             Path::new(r"C:\"),
             Path::new(r"C:\a.txt")
+        ));
+        // 8 バイト目が日本語文字の途中になるパスでもパニックしない
+        assert!(is_same_or_descendant_lexical(
+            Path::new(r"C:\テスト"),
+            Path::new(r"C:\テスト\資料.txt")
+        ));
+        assert!(paths_equal_ignore_case(
+            Path::new(r"D:\ソフト\p2f"),
+            Path::new(r"d:\ソフト\p2f")
         ));
     }
 

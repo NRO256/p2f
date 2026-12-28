@@ -46,7 +46,11 @@ impl DirectoryLoadError {
 
 fn to_normalized_unc_tail(raw: &str) -> Option<String> {
     let unified = raw.replace('/', "\\");
-    if unified.len() >= 8 && unified[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    if unified
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
         return Some(unified[8..].to_string());
     }
     if unified.starts_with(r"\\?\") || unified.starts_with(r"\\.\") {
@@ -1242,5 +1246,25 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let res = list_network_computers_cancellable(&cancel);
         assert!(matches!(res, Err(DirectoryLoadError::Cancelled)));
+    }
+
+    #[test]
+    fn test_classify_network_path_handles_multibyte_across_byte_8() {
+        // "C:\テスト" は 8 バイト目が 'ス' の途中になるため、文字境界未確認のスライスでパニックする回帰防止
+        assert_eq!(
+            classify_network_path(Path::new(r"C:\テスト")),
+            NetworkPathKind::Local
+        );
+        assert_eq!(
+            classify_network_path(Path::new(r"D:\ソフト\p2f")),
+            NetworkPathKind::Local
+        );
+        assert_eq!(
+            classify_network_path(Path::new(r"\\?\Unc\サーバー\共有")),
+            NetworkPathKind::SharePath {
+                server: "サーバー".to_string(),
+                share: "共有".to_string(),
+            }
+        );
     }
 }
