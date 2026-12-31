@@ -162,7 +162,15 @@ pub(crate) fn action_show_shortcuts() {
 const PORTAL_URL: &str = "https://nro256.github.io/portal/";
 const RELEASES_URL: &str = "https://github.com/NRO256/p2f/releases";
 
+fn is_allowed_external_url(url: &str) -> bool {
+    url.starts_with("https://")
+}
+
 fn open_external_url(url: &str, err_title: &str) {
+    if !is_allowed_external_url(url) {
+        show_error_dialog(err_title, "安全な HTTPS 以外の URL は開けません。");
+        return;
+    }
     let hwnd_main = with_state(|state| state.hwnd_main).unwrap_or(0);
     let op_w = to_pcwstr("open");
     let url_w = to_pcwstr(url);
@@ -362,11 +370,16 @@ pub(crate) fn action_power_shutdown() {
 
 #[cfg(test)]
 mod tests {
-    use super::{PORTAL_URL, RELEASES_URL};
+    use super::{PORTAL_URL, RELEASES_URL, is_allowed_external_url};
 
     #[test]
     fn test_help_external_urls() {
         assert_eq!(PORTAL_URL, "https://nro256.github.io/portal/");
         assert_eq!(RELEASES_URL, "https://github.com/NRO256/p2f/releases");
+        assert!(is_allowed_external_url(PORTAL_URL));
+        assert!(is_allowed_external_url(RELEASES_URL));
+        assert!(!is_allowed_external_url("http://example.com"));
+        assert!(!is_allowed_external_url("file:///C:/Windows/notepad.exe"));
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
     }
 }

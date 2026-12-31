@@ -626,7 +626,16 @@ pub(crate) fn action_show_selection_info() {
             "選択項目のファイル数と合計サイズを集計しています...",
             move |cancel| {
                 if let Some(loc) = archive_loc {
-                    fs::calculate_archive_selection_stats(&loc, &arc_items, MAX_SCAN_ITEMS)
+                    match fs::calculate_archive_selection_stats_cancellable(
+                        &loc,
+                        &arc_items,
+                        MAX_SCAN_ITEMS,
+                        cancel,
+                    ) {
+                        Ok(Some(stats)) => Ok(stats),
+                        Ok(None) => Err("キャンセルされました".to_string()),
+                        Err(e) => Err(e),
+                    }
                 } else {
                     fs::calculate_selection_stats_cancellable(&items, MAX_SCAN_ITEMS, cancel)
                         .ok_or_else(|| "キャンセルされました".to_string())

@@ -21,7 +21,7 @@ pub fn estimate_operation_totals(
         };
         let ft = meta.file_type();
         if ft.is_dir() {
-            if !ft.is_symlink() {
+            if !super::is_link_or_junction(path, &meta) {
                 stack.push(path.clone());
             }
             count += 1;
@@ -49,7 +49,7 @@ pub fn estimate_operation_totals(
             let ft = meta.file_type();
             count += 1;
             if ft.is_dir() {
-                if !ft.is_symlink() {
+                if !super::is_link_or_junction(&p, &meta) {
                     stack.push(p);
                 }
             } else if ft.is_file() {
@@ -137,7 +137,7 @@ pub(crate) fn components_equal_ignore_case(a: &str, b: &str) -> bool {
     }
 }
 
-fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let s = path.to_string_lossy().replace('/', "\\");
     if s.as_bytes()
         .get(..8)
@@ -272,7 +272,7 @@ fn resolve_transfer_target(src: &Path, dst_dir: &Path, op_label: &str) -> Result
         return Err(format!("同一フォルダへの{op_label}はできません"));
     }
     let is_real_dir = fs::symlink_metadata(src)
-        .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink());
+        .is_ok_and(|m| m.file_type().is_dir() && !super::is_link_or_junction(src, &m));
     if is_real_dir && is_same_or_descendant(src, dst_dir) {
         return Err(format!(
             "自分自身またはそのサブフォルダへ{op_label}することはできません"
@@ -422,9 +422,9 @@ where
         .unwrap_or_default();
 
     if let Ok(dst_meta) = fs::symlink_metadata(dst) {
-        if dst_meta.file_type().is_symlink() {
+        if super::is_link_or_junction(dst, &dst_meta) {
             return Err(format!(
-                "操作先がシンボリックリンクのため上書きできません: {}",
+                "操作先がシンボリックリンクまたはジャンクションのため上書きできません: {}",
                 dst.display()
             ));
         }
@@ -527,7 +527,7 @@ where
 
     match fs::symlink_metadata(dst) {
         Ok(dst_meta) => {
-            if dst_meta.file_type().is_symlink() {
+            if super::is_link_or_junction(dst, &dst_meta) {
                 return Err(format!(
                     "操作先がシンボリックリンクまたはジャンクションのためフォルダを統合できません: {}",
                     dst.display()
@@ -612,7 +612,7 @@ where
 {
     let src_meta = fs::symlink_metadata(src).map_err(|e| format!("操作元の参照失敗: {e}"))?;
     let ft = src_meta.file_type();
-    if ft.is_symlink() {
+    if super::is_link_or_junction(src, &src_meta) {
         if is_move && fs::symlink_metadata(dst).is_err() && fs::rename(src, dst).is_ok() {
             let name = src
                 .file_name()

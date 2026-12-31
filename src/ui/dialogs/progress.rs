@@ -11,8 +11,9 @@ use super::super::ffi::*;
 use super::super::helpers::set_window_text;
 use super::overwrite::prompt_overwrite_confirm;
 use super::{
-    DialogChildSpec, close_dialog, create_dialog_child, create_modal_dialog_window, guard_wnd_proc,
-    handle_common_dialog_msg, push_dialog_def_id, run_modal_message_loop,
+    DialogChildSpec, cleanup_unshown_modal_dialog, close_dialog, create_dialog_child,
+    create_modal_dialog_window, guard_wnd_proc, handle_common_dialog_msg, push_dialog_def_id,
+    run_modal_message_loop,
 };
 
 thread_local! {
@@ -271,15 +272,23 @@ where
         hwnd_dlg,
     };
 
-    let join_handle = std::thread::spawn(move || {
-        let _finish_guard = WorkerFinishGuard {
-            tx: ev_tx,
-            wakeup_queued,
-            hwnd_dlg,
-        };
-        let value = worker_fn(reporter);
-        let _ = res_tx.send(value);
-    });
+    let Ok(join_handle) = std::thread::Builder::new()
+        .name("p2f-progress-worker".to_string())
+        .spawn(move || {
+            let _finish_guard = WorkerFinishGuard {
+                tx: ev_tx,
+                wakeup_queued,
+                hwnd_dlg,
+            };
+            let value = worker_fn(reporter);
+            let _ = res_tx.send(value);
+        })
+    else {
+        cancel_flag.store(true, Ordering::Release);
+        PROGRESS_UI_STATE.with(|s| *s.borrow_mut() = None);
+        cleanup_unshown_modal_dialog(hwnd_dlg, hfont);
+        return None;
+    };
 
     run_modal_message_loop(hwnd_dlg, hwnd_parent, hfont, h_cancel, prev_focus);
     cancel_flag.store(true, Ordering::Release);

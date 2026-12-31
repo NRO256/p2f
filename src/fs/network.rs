@@ -69,9 +69,15 @@ pub fn classify_network_path(path: &Path) -> NetworkPathKind {
     let Some(server) = parts.next() else {
         return NetworkPathKind::NetworkRoot;
     };
+    if !is_safe_share_name(server) {
+        return NetworkPathKind::Local;
+    }
     let Some(share) = parts.next() else {
         return NetworkPathKind::Server(server.to_string());
     };
+    if !is_safe_share_name(share) {
+        return NetworkPathKind::Local;
+    }
     NetworkPathKind::SharePath {
         server: server.to_string(),
         share: share.to_string(),
@@ -138,9 +144,15 @@ pub fn normalize_user_path(input: &str) -> PathBuf {
         let Some(server) = raw_parts.next() else {
             return PathBuf::from(NETWORK_ROOT_STR);
         };
+        if !is_safe_share_name(server) {
+            return PathBuf::new();
+        }
         let Some(share) = raw_parts.next() else {
             return PathBuf::from(format!(r"\\{server}"));
         };
+        if !is_safe_share_name(share) {
+            return PathBuf::new();
+        }
         let mut sub_parts: Vec<&str> = Vec::new();
         for seg in raw_parts {
             match seg {
@@ -1266,5 +1278,32 @@ mod tests {
                 share: "共有".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn test_invalid_unc_server_and_share_segments_rejected() {
+        for bad in [
+            r"\\.",
+            r"\\..",
+            r"\\.\share",
+            r"\\..\share",
+            r"\\NAS01\.",
+            r"\\NAS01\..",
+            "\\\\NAS01\\bad\nshare",
+            "\\\\bad\tserver\\share",
+        ] {
+            assert_eq!(
+                classify_network_path(Path::new(bad)),
+                NetworkPathKind::Local,
+                "classify_network_path should treat {bad:?} as Local"
+            );
+            if !bad.starts_with(r"\\.\") {
+                assert_eq!(
+                    normalize_user_path(bad),
+                    PathBuf::new(),
+                    "normalize_user_path should return empty path for {bad:?}"
+                );
+            }
+        }
     }
 }

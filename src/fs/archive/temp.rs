@@ -32,6 +32,7 @@ fn remove_temp_dir_safely(path: &Path) {
 
 pub struct TempDirGuard {
     path: PathBuf,
+    active: bool,
 }
 
 impl TempDirGuard {
@@ -57,7 +58,7 @@ impl TempDirGuard {
             let token = token_gen();
             let path = base_dir.join(format!("{prefix}_{pid}_{token}"));
             match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self { path }),
+                Ok(()) => return Ok(Self { path, active: true }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("一時作業フォルダを作成できません: {e}")),
             }
@@ -68,11 +69,19 @@ impl TempDirGuard {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// 自動削除を抑止し、作成済みの一時フォルダの所有権を呼び出し元へ移す。
+    pub fn into_path(mut self) -> PathBuf {
+        self.active = false;
+        std::mem::take(&mut self.path)
+    }
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        remove_temp_dir_safely(&self.path);
+        if self.active && !self.path.as_os_str().is_empty() {
+            remove_temp_dir_safely(&self.path);
+        }
     }
 }
 
@@ -219,6 +228,22 @@ mod tests {
         drop(guard);
         assert!(!created_path.exists());
         assert!(pre_existing.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_temp_dir_guard_into_path_keeps_directory() {
+        let base = std::env::temp_dir().join("p2f_temp_guard_into_path_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let guard = TempDirGuard::new_in(&base, "p2f_clip").unwrap();
+        let file = guard.path().join("kept.txt");
+        fs::write(&file, b"keep-me").unwrap();
+        let kept = guard.into_path();
+        assert!(kept.is_dir());
+        assert_eq!(fs::read(&file).unwrap(), b"keep-me");
 
         let _ = fs::remove_dir_all(&base);
     }

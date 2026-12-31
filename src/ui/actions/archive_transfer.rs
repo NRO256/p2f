@@ -65,7 +65,7 @@ where
 
         let meta = std::fs::symlink_metadata(src).map_err(|e| format!("操作元の参照失敗: {e}"))?;
         let ft = meta.file_type();
-        if ft.is_symlink() {
+        if fs::is_link_or_junction(src, &meta) {
             return Err(format!(
                 "シンボリックリンクまたはジャンクションは書庫へ追加できません: {}",
                 src.display()
@@ -227,10 +227,17 @@ fn stage_and_add_to_archive(
 ) -> BatchTransferReport {
     let mut report = BatchTransferReport::default();
 
-    let raw_entries = match fs::list_archive_raw_entries(&dst_loc.archive_path) {
+    let raw_entries = match fs::list_archive_raw_entries_cancellable(
+        &dst_loc.archive_path,
+        reporter.cancel_flag(),
+    ) {
         Ok(e) => e,
+        Err(fs::DirectoryLoadError::Cancelled) => {
+            report.cancelled = true;
+            return report;
+        }
         Err(e) => {
-            report.first_error = Some(e);
+            report.first_error = Some(e.into_message());
             return report;
         }
     };

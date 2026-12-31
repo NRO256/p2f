@@ -13,8 +13,8 @@ use super::command::{
     to_os_arg,
 };
 use super::parse::{
-    list_archive_directory_cancellable, list_archive_raw_entries, validate_archive_extract_limits,
-    validate_archive_selected_extract_limits,
+    list_archive_directory_cancellable, list_archive_raw_entries_cancellable,
+    validate_archive_extract_limits, validate_archive_selected_extract_limits,
 };
 use super::temp::TempDirGuard;
 use super::{
@@ -81,7 +81,11 @@ pub fn extract_archive(
 ) -> Result<ArchiveOutcome, String> {
     let abs_archive = abs_path(archive_path);
     // 展開前にZip Slip検証・暗号化ヘッダ確認・Zip Bomb上限検査を実施
-    let raw_entries = list_archive_raw_entries(&abs_archive)?;
+    let raw_entries = match list_archive_raw_entries_cancellable(&abs_archive, cancel) {
+        Ok(entries) => entries,
+        Err(DirectoryLoadError::Cancelled) => return Ok(ArchiveOutcome::Cancelled),
+        Err(e) => return Err(e.into_message()),
+    };
     validate_archive_extract_limits(&raw_entries)?;
     fs::create_dir_all(dst_dir).map_err(|e| format!("展開先フォルダを作成できません: {e}"))?;
 
@@ -140,7 +144,11 @@ pub fn extract_archive_items_to_temp(
         }
     }
     let abs_archive = abs_path(archive_path);
-    let raw_entries = list_archive_raw_entries(&abs_archive)?;
+    let raw_entries = match list_archive_raw_entries_cancellable(&abs_archive, cancel) {
+        Ok(entries) => entries,
+        Err(DirectoryLoadError::Cancelled) => return Ok(ArchiveOutcome::Cancelled),
+        Err(e) => return Err(e.into_message()),
+    };
     validate_archive_selected_extract_limits(&raw_entries, inner_paths)?;
     fs::create_dir_all(temp_dir).map_err(|e| format!("一時展開フォルダを作成できません: {e}"))?;
 
@@ -181,7 +189,7 @@ fn copy_path_into_stage(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<b
     }
     let meta = fs::symlink_metadata(src).map_err(|e| format!("追加元の参照失敗: {e}"))?;
     let ft = meta.file_type();
-    if ft.is_symlink() {
+    if crate::fs::is_link_or_junction(src, &meta) {
         return Err(format!(
             "シンボリックリンクまたはジャンクションは書庫へ追加できません: {}",
             src.display()
@@ -300,7 +308,7 @@ fn repack_with_tar(
 fn ensure_no_symlinks_recursive(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("追加元の参照失敗: {e}"))?;
     let ft = meta.file_type();
-    if ft.is_symlink() {
+    if crate::fs::is_link_or_junction(path, &meta) {
         return Err(format!(
             "シンボリックリンクまたはジャンクションは書庫へ追加できません: {}",
             path.display()
@@ -335,7 +343,11 @@ pub fn add_entries_to_archive(
 
     if let Some(exe_7z) = find_7z_exe() {
         if abs_archive.is_file() {
-            let _ = list_archive_raw_entries(&abs_archive)?;
+            match list_archive_raw_entries_cancellable(&abs_archive, cancel) {
+                Ok(_) => {}
+                Err(DirectoryLoadError::Cancelled) => return Ok(ArchiveOutcome::Cancelled),
+                Err(e) => return Err(e.into_message()),
+            }
         }
         let common_parent = src_paths[0].parent().filter(|p| {
             loc.inner_dir.is_empty()
@@ -443,15 +455,8 @@ pub fn delete_from_archive(
     }
     for rel in inner_paths {
         let target = stage.path().join(to_os_arg(rel));
-        if let Ok(meta) = fs::symlink_metadata(&target) {
-            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-                crate::fs::remove_dir_all_safely(&target)
-                    .map_err(|e| format!("書庫内項目の削除失敗: {e}"))?;
-            } else {
-                crate::fs::remove_file_clearing_readonly(&target)
-                    .map_err(|e| format!("書庫内項目の削除失敗: {e}"))?;
-            }
-        }
+        crate::fs::remove_dir_all_safely(&target)
+            .map_err(|e| format!("書庫内項目の削除失敗: {e}"))?;
     }
     repack_with_tar(
         stage.path(),
@@ -616,4 +621,73 @@ pub fn create_empty_file_in_archive_cancellable(
     f.flush().map_err(|e| format!("ファイル作成失敗: {e}"))?;
     drop(f);
     add_entries_to_archive(loc, &[file_path], cancel, on_tick)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::calculate_archive_selection_stats_cancellable;
+
+    #[test]
+    fn test_archive_ops_respect_pre_cancelled_flag() {
+        let base = std::env::temp_dir().join(format!("p2f_arc_cancel_test_{}", std::process::id()));
+        let _ = crate::fs::remove_dir_all_safely(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let src_file = base.join("sample.txt");
+        fs::write(&src_file, b"hello").unwrap();
+        let archive_path = base.join("sample.zip");
+        let no_cancel = AtomicBool::new(false);
+        assert_eq!(
+            compress_to_archive(
+                &base,
+                &["sample.txt".to_string()],
+                &archive_path,
+                &no_cancel,
+                &mut |_| {},
+            )
+            .unwrap(),
+            ArchiveOutcome::Completed
+        );
+
+        let cancelled = AtomicBool::new(true);
+        let dst_dir = base.join("out");
+        assert_eq!(
+            extract_archive(&archive_path, &dst_dir, &cancelled, &mut |_| {}).unwrap(),
+            ArchiveOutcome::Cancelled
+        );
+        assert_eq!(
+            extract_archive_items_to_temp(
+                &archive_path,
+                &["sample.txt".to_string()],
+                &dst_dir,
+                &cancelled,
+                &mut |_| {},
+            )
+            .unwrap(),
+            ArchiveOutcome::Cancelled
+        );
+
+        let loc = ArchiveLocation {
+            archive_path: archive_path.clone(),
+            inner_dir: String::new(),
+        };
+        let extra = base.join("extra.txt");
+        fs::write(&extra, b"more").unwrap();
+        assert_eq!(
+            add_entries_to_archive(&loc, &[extra], &cancelled, &mut |_| {}).unwrap(),
+            ArchiveOutcome::Cancelled
+        );
+
+        let stats_res = calculate_archive_selection_stats_cancellable(
+            &loc,
+            &[("sample.txt".to_string(), false, 5)],
+            100,
+            &cancelled,
+        )
+        .unwrap();
+        assert!(stats_res.is_none());
+
+        let _ = crate::fs::remove_dir_all_safely(&base);
+    }
 }

@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use super::super::controls::apply_font_to_controls;
 use super::super::ffi::*;
 use super::{
-    DialogChildSpec, close_dialog, create_dialog_child, create_modal_dialog_window, guard_wnd_proc,
-    handle_common_dialog_msg, push_dialog_def_id, run_modal_message_loop,
+    DialogChildSpec, cleanup_unshown_modal_dialog, close_dialog, create_dialog_child,
+    create_modal_dialog_window, guard_wnd_proc, handle_common_dialog_msg, push_dialog_def_id,
+    run_modal_message_loop,
 };
 
 struct WaitDialogState {
@@ -30,14 +31,24 @@ struct WaitFinishGuard {
 impl Drop for WaitFinishGuard {
     fn drop(&mut self) {
         self.done_flag.store(true, Ordering::Release);
-        if self.closed.load(Ordering::Acquire) {
-            return;
-        }
-        let guard = self.target_hwnd.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hwnd) = *guard {
-            unsafe {
-                PostMessageW(hwnd, WM_APP_WORKER_WAKEUP, 0, 0);
+        for _ in 0..5 {
+            if self.closed.load(Ordering::Acquire) {
+                return;
             }
+            let hwnd = {
+                let guard = self.target_hwnd.lock().unwrap_or_else(|e| e.into_inner());
+                *guard
+            };
+            let Some(hwnd) = hwnd else {
+                return;
+            };
+            if unsafe { IsWindow(hwnd) == 0 } {
+                return;
+            }
+            if unsafe { PostMessageW(hwnd, WM_APP_WORKER_WAKEUP, 0, 0) != 0 } {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 }
@@ -186,17 +197,26 @@ where
     let worker_closed = Arc::clone(&closed);
     let worker_done = Arc::clone(&done_flag);
     let worker_target = Arc::clone(&target_hwnd);
-    std::thread::spawn(move || {
-        let _finish_guard = WaitFinishGuard {
-            closed: Arc::clone(&worker_closed),
-            done_flag: worker_done,
-            target_hwnd: worker_target,
-        };
-        let result = worker(&worker_closed);
-        if !worker_closed.load(Ordering::Acquire) {
-            let _ = tx.send(result);
-        }
-    });
+    let spawn_res = std::thread::Builder::new()
+        .name("p2f-wait-worker".to_string())
+        .spawn(move || {
+            let _finish_guard = WaitFinishGuard {
+                closed: Arc::clone(&worker_closed),
+                done_flag: worker_done,
+                target_hwnd: worker_target,
+            };
+            let result = worker(&worker_closed);
+            if !worker_closed.load(Ordering::Acquire) {
+                let _ = tx.send(result);
+            }
+        });
+    if spawn_res.is_err() {
+        closed.store(true, Ordering::Release);
+        clear_target_hwnd(&target_hwnd);
+        WAIT_DLG_STATE.with(|s| *s.borrow_mut() = None);
+        cleanup_unshown_modal_dialog(hwnd_dlg, hfont);
+        return None;
+    }
 
     let _def_id_guard = push_dialog_def_id(IDCANCEL);
     run_modal_message_loop(hwnd_dlg, hwnd_parent, hfont, h_cancel, prev_focus);

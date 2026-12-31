@@ -106,26 +106,28 @@ pub(super) fn format_archive_error(err_prefix: &str, detail: &str) -> String {
 
 fn spawn_stderr_drain(
     stderr: Option<std::process::ChildStderr>,
-) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
-        let Some(mut pipe) = stderr else {
-            return String::new();
-        };
-        let mut collected = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if collected.len() < MAX_STDERR_BYTES {
-                        let remain = MAX_STDERR_BYTES - collected.len();
-                        collected.extend_from_slice(&chunk[..n.min(remain)]);
+) -> std::io::Result<std::thread::JoinHandle<String>> {
+    std::thread::Builder::new()
+        .name("p2f-archive-stderr".to_string())
+        .spawn(move || {
+            let Some(mut pipe) = stderr else {
+                return String::new();
+            };
+            let mut collected = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if collected.len() < MAX_STDERR_BYTES {
+                            let remain = MAX_STDERR_BYTES - collected.len();
+                            collected.extend_from_slice(&chunk[..n.min(remain)]);
+                        }
                     }
                 }
             }
-        }
-        String::from_utf8_lossy(&collected).trim().to_string()
-    })
+            String::from_utf8_lossy(&collected).trim().to_string()
+        })
 }
 
 pub(crate) fn run_command_with_cancel(
@@ -143,7 +145,16 @@ pub(crate) fn run_command_with_cancel(
         .spawn()
         .map_err(|e| format!("{err_prefix}: 実行コマンドを起動できませんでした: {e}"))?;
 
-    let stderr_handle = spawn_stderr_drain(child.stderr.take());
+    let stderr_handle = match spawn_stderr_drain(child.stderr.take()) {
+        Ok(handle) => handle,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{err_prefix}: 出力監視スレッドを作成できませんでした: {e}"
+            ));
+        }
+    };
     let started = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -230,20 +241,41 @@ pub(super) fn run_output_command_cancellable(
             DirectoryLoadError::Other(format!("{err_prefix}: コマンドを起動できませんでした: {e}"))
         })?;
 
-    let stderr_handle = spawn_stderr_drain(child.stderr.take());
+    let stderr_handle = match spawn_stderr_drain(child.stderr.take()) {
+        Ok(handle) => handle,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(DirectoryLoadError::Other(format!(
+                "{err_prefix}: エラー出力監視スレッドを作成できませんでした: {e}"
+            )));
+        }
+    };
     let stdout_pipe = child.stdout.take();
     let stdout_aborted = Arc::new(AtomicBool::new(false));
     let stdout_aborted_flag = Arc::clone(&stdout_aborted);
-    let stdout_handle = std::thread::spawn(move || match stdout_pipe {
-        Some(pipe) => {
-            let res = read_pipe_with_limit(pipe, MAX_STDOUT_BYTES);
-            if res.is_err() {
-                stdout_aborted_flag.store(true, Ordering::Release);
+    let stdout_handle = match std::thread::Builder::new()
+        .name("p2f-archive-stdout".to_string())
+        .spawn(move || match stdout_pipe {
+            Some(pipe) => {
+                let res = read_pipe_with_limit(pipe, MAX_STDOUT_BYTES);
+                if res.is_err() {
+                    stdout_aborted_flag.store(true, Ordering::Release);
+                }
+                res
             }
-            res
+            None => Ok(Vec::new()),
+        }) {
+        Ok(handle) => handle,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_handle.join();
+            return Err(DirectoryLoadError::Other(format!(
+                "{err_prefix}: 出力監視スレッドを作成できませんでした: {e}"
+            )));
         }
-        None => Ok(Vec::new()),
-    });
+    };
 
     let status = loop {
         if cancel.load(Ordering::Acquire) {

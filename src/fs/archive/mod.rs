@@ -16,10 +16,10 @@ pub use ops::{
 };
 pub use parse::{
     MAX_ARCHIVE_EXTRACT_ENTRIES, MAX_ARCHIVE_EXTRACT_TOTAL_BYTES, RawArchiveEntry,
-    calculate_archive_selection_stats, format_archive_entry_brief, list_archive_directory,
-    list_archive_directory_cancellable, list_archive_raw_entries,
-    list_archive_raw_entries_cancellable, parse_7z_slt_output, parse_tar_list_output,
-    validate_archive_extract_limits,
+    calculate_archive_selection_stats, calculate_archive_selection_stats_cancellable,
+    format_archive_entry_brief, list_archive_directory, list_archive_directory_cancellable,
+    list_archive_raw_entries, list_archive_raw_entries_cancellable, parse_7z_slt_output,
+    parse_tar_list_output, validate_archive_extract_limits,
 };
 pub use temp::{
     TempDirGuard, archive_preview_root, archive_preview_root_in, cleanup_p2f_temp_dirs_in,
@@ -204,7 +204,9 @@ pub fn is_safe_archive_rel_path(rel: &str) -> bool {
         if part.ends_with('.') || part.ends_with(char::is_whitespace) {
             return false;
         }
-        if part.chars().any(char::is_control) {
+        if part.chars().any(|c| {
+            c.is_control() || super::ops::is_bidi_control(c) || matches!(c, '<' | '>' | '"' | '|')
+        }) {
             return false;
         }
         if super::ops::is_windows_reserved_name(part) {
@@ -269,5 +271,16 @@ mod tests {
         assert_eq!(normalize_archive_filename("backup"), "backup.zip");
         assert_eq!(normalize_archive_filename("backup.7z"), "backup.7z");
         assert_eq!(normalize_archive_filename("backup.tar"), "backup.tar");
+    }
+
+    #[test]
+    fn test_is_safe_archive_rel_path_rejects_forbidden_and_bidi_chars() {
+        assert!(is_safe_archive_rel_path("docs/readme.txt"));
+        assert!(!is_safe_archive_rel_path("docs/bad<name>.txt"));
+        assert!(!is_safe_archive_rel_path("docs/bad\"quote.txt"));
+        assert!(!is_safe_archive_rel_path("docs/bad|pipe.txt"));
+        assert!(!is_safe_archive_rel_path("docs/spoof\u{202E}fdp.exe"));
+        assert!(!is_safe_archive_rel_path("docs/mark\u{200F}.txt"));
+        assert!(!is_safe_archive_rel_path("docs/iso\u{2069}.txt"));
     }
 }

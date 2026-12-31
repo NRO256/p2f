@@ -92,6 +92,12 @@ pub(crate) unsafe extern "system" fn wnd_proc(
             on_startup_network_load();
             0
         }
+        WM_CLOSE => {
+            if unsafe { IsWindowEnabled(hwnd) == 0 } {
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_DESTROY => {
             on_destroy(hwnd);
             0
@@ -133,6 +139,9 @@ fn on_set_focus(hwnd: HWND) {
 
 fn on_command(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if lparam == 0 {
+        if unsafe { IsWindowEnabled(hwnd) == 0 } {
+            return 0;
+        }
         let cmd_id = wparam & 0xFFFF;
         menu::handle_menu_command(hwnd, cmd_id);
         return 0;
@@ -477,15 +486,22 @@ fn paint_pane_focus_frame(hwnd_main: HWND, hdc: HDC, hwnd_edit: HWND, hwnd_list:
     }
 }
 
-fn extract_window_placement_dims(
-    wp: &WINDOWPLACEMENT,
-) -> (bool, Option<i32>, Option<i32>, Option<i32>, Option<i32>) {
-    let maximized = wp.showCmd == SW_SHOWMAXIMIZED
-        || (wp.showCmd == SW_SHOWMINIMIZED && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
-    let x = wp.rcNormalPosition.left;
-    let y = wp.rcNormalPosition.top;
-    let w = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
-    let h = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+fn workspace_rect_to_screen_rect(rc: RECT, rc_monitor: RECT, rc_work: RECT) -> RECT {
+    let dx = rc_work.left - rc_monitor.left;
+    let dy = rc_work.top - rc_monitor.top;
+    RECT {
+        left: rc.left.saturating_add(dx),
+        top: rc.top.saturating_add(dy),
+        right: rc.right.saturating_add(dx),
+        bottom: rc.bottom.saturating_add(dy),
+    }
+}
+
+fn extract_window_rect_dims(rc: RECT) -> (Option<i32>, Option<i32>, Option<i32>, Option<i32>) {
+    let x = rc.left;
+    let y = rc.top;
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
     let coord_x = (crate::config::MIN_WINDOW_COORD..=crate::config::MAX_WINDOW_COORD)
         .contains(&x)
         .then_some(x);
@@ -498,6 +514,16 @@ fn extract_window_placement_dims(
     let height = (crate::config::MIN_WINDOW_HEIGHT..=crate::config::MAX_WINDOW_DIM)
         .contains(&h)
         .then_some(h);
+    (coord_x, coord_y, width, height)
+}
+
+fn extract_window_placement_dims(
+    wp: &WINDOWPLACEMENT,
+    screen_rc: RECT,
+) -> (bool, Option<i32>, Option<i32>, Option<i32>, Option<i32>) {
+    let maximized = wp.showCmd == SW_SHOWMAXIMIZED
+        || (wp.showCmd == SW_SHOWMINIMIZED && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
+    let (coord_x, coord_y, width, height) = extract_window_rect_dims(screen_rc);
     (maximized, coord_x, coord_y, width, height)
 }
 
@@ -507,7 +533,27 @@ fn capture_window_placement(hwnd: HWND, state: &mut super::state::AppState) {
     }
     let mut wp = WINDOWPLACEMENT::default();
     if unsafe { GetWindowPlacement(hwnd, &raw mut wp) } != 0 {
-        let (maximized, coord_x, coord_y, width, height) = extract_window_placement_dims(&wp);
+        let is_normal = wp.showCmd != SW_SHOWMAXIMIZED && wp.showCmd != SW_SHOWMINIMIZED;
+        let screen_rc = if is_normal {
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &raw mut rect) } != 0 {
+                rect
+            } else {
+                wp.rcNormalPosition
+            }
+        } else {
+            let hmon = unsafe {
+                MonitorFromRect(&raw const wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST)
+            };
+            let mut mi = MONITORINFO::default();
+            if hmon != 0 && unsafe { GetMonitorInfoW(hmon, &raw mut mi) } != 0 {
+                workspace_rect_to_screen_rect(wp.rcNormalPosition, mi.rcMonitor, mi.rcWork)
+            } else {
+                wp.rcNormalPosition
+            }
+        };
+        let (maximized, coord_x, coord_y, width, height) =
+            extract_window_placement_dims(&wp, screen_rc);
         state.window_maximized = maximized;
         if let (Some(x), Some(y)) = (coord_x, coord_y) {
             state.window_x = Some(x);
@@ -522,6 +568,12 @@ fn capture_window_placement(hwnd: HWND, state: &mut super::state::AppState) {
     }
 }
 
+fn cap_min_track_size_to_work_area(min_w: i32, min_h: i32, work: RECT) -> (i32, i32) {
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    (min_w.min(work_w), min_h.min(work_h))
+}
+
 fn on_move(hwnd: HWND) {
     with_state_mut(|state| {
         capture_window_placement(hwnd, state);
@@ -533,8 +585,15 @@ fn on_get_min_max_info(hwnd: HWND, lparam: LPARAM) {
         return;
     }
     let dpi = get_window_dpi(hwnd);
-    let min_w = super::dialogs::scale_for_dpi(crate::config::MIN_WINDOW_WIDTH, dpi);
-    let min_h = super::dialogs::scale_for_dpi(crate::config::MIN_WINDOW_HEIGHT, dpi);
+    let mut min_w = super::dialogs::scale_for_dpi(crate::config::MIN_WINDOW_WIDTH, dpi);
+    let mut min_h = super::dialogs::scale_for_dpi(crate::config::MIN_WINDOW_HEIGHT, dpi);
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO::default();
+    if hmon != 0 && unsafe { GetMonitorInfoW(hmon, &raw mut mi) } != 0 {
+        let (capped_w, capped_h) = cap_min_track_size_to_work_area(min_w, min_h, mi.rcWork);
+        min_w = capped_w;
+        min_h = capped_h;
+    }
     let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
     mmi.ptMinTrackSize.x = min_w;
     mmi.ptMinTrackSize.y = min_h;
@@ -560,6 +619,12 @@ fn on_size(hwnd: HWND, reset_columns: bool) {
 
 fn on_drop_files(hwnd_main: HWND, h_drop: HANDLE) {
     if h_drop == 0 {
+        return;
+    }
+    if unsafe { IsWindowEnabled(hwnd_main) == 0 } {
+        unsafe {
+            DragFinish(h_drop);
+        }
         return;
     }
     let mut pt = POINT::default();
@@ -661,7 +726,10 @@ fn on_notify(_hwnd: HWND, lparam: LPARAM) -> LRESULT {
             0
         }
         NM_DBLCLK => {
-            handle_item_activated(side);
+            let item = unsafe { &*(lparam as *const NMITEMACTIVATE) };
+            if item.iItem >= 0 {
+                handle_item_activated(side);
+            }
             0
         }
         NM_RETURN => {
@@ -1081,7 +1149,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            extract_window_placement_dims(&normal),
+            extract_window_placement_dims(&normal, normal.rcNormalPosition),
             (false, Some(100), Some(80), Some(1100), Some(720))
         );
 
@@ -1096,7 +1164,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            extract_window_placement_dims(&maximized),
+            extract_window_placement_dims(&maximized, maximized.rcNormalPosition),
             (true, Some(50), Some(50), Some(1000), Some(650))
         );
 
@@ -1113,7 +1181,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            extract_window_placement_dims(&minimized_from_max),
+            extract_window_placement_dims(&minimized_from_max, minimized_from_max.rcNormalPosition),
             (true, Some(0), Some(0), Some(1280), Some(760))
         );
 
@@ -1130,7 +1198,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            extract_window_placement_dims(&minimized_from_normal),
+            extract_window_placement_dims(
+                &minimized_from_normal,
+                minimized_from_normal.rcNormalPosition
+            ),
             (false, Some(0), Some(0), Some(900), Some(600))
         );
     }
@@ -1218,5 +1289,64 @@ mod tests {
             0,
             prefix_only.as_ptr() as isize
         ));
+    }
+
+    #[test]
+    fn test_workspace_rect_to_screen_rect_and_min_track_cap() {
+        use super::{cap_min_track_size_to_work_area, workspace_rect_to_screen_rect};
+
+        // 上タスクバー (高さ 48px)
+        let rc_ws = RECT {
+            left: 100,
+            top: 20,
+            right: 1100,
+            bottom: 670,
+        };
+        let mon_top = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let work_top = RECT {
+            left: 0,
+            top: 48,
+            right: 1920,
+            bottom: 1080,
+        };
+        let scr_top = workspace_rect_to_screen_rect(rc_ws, mon_top, work_top);
+        assert_eq!(
+            (scr_top.left, scr_top.top, scr_top.right, scr_top.bottom),
+            (100, 68, 1100, 718)
+        );
+
+        // 左タスクバー (幅 64px)
+        let work_left = RECT {
+            left: 64,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let scr_left = workspace_rect_to_screen_rect(rc_ws, mon_top, work_left);
+        assert_eq!(
+            (scr_left.left, scr_left.top, scr_left.right, scr_left.bottom),
+            (164, 20, 1164, 670)
+        );
+
+        // 狭小ワークエリアに対する最小トラックサイズの上限キャップ
+        let narrow = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 560,
+        };
+        assert_eq!(
+            cap_min_track_size_to_work_area(960, 630, narrow),
+            (800, 560)
+        );
+        assert_eq!(
+            cap_min_track_size_to_work_area(640, 420, narrow),
+            (640, 420)
+        );
     }
 }

@@ -140,6 +140,20 @@ pub(crate) struct NMLISTVIEW {
     pub lParam: LPARAM,
 }
 
+#[repr(C)]
+#[allow(dead_code)]
+pub(crate) struct NMITEMACTIVATE {
+    pub hdr: NMHDR,
+    pub iItem: i32,
+    pub iSubItem: i32,
+    pub uNewState: UINT,
+    pub uOldState: UINT,
+    pub uChanged: UINT,
+    pub ptAction: POINT,
+    pub lParam: LPARAM,
+    pub uKeyFlags: UINT,
+}
+
 #[repr(C, packed(1))]
 #[allow(dead_code)]
 pub(crate) struct NMLVKEYDOWN {
@@ -456,5 +470,16 @@ mod tests {
         assert_eq!(offset_of!(NMLVKEYDOWN, wVKey), size_of::<NMHDR>());
         assert_eq!(offset_of!(NMLVKEYDOWN, flags), size_of::<NMHDR>() + 2);
         assert_eq!(size_of::<NMLVKEYDOWN>(), size_of::<NMHDR>() + 2 + 4);
+    }
+
+    #[test]
+    fn test_nmitemactivate_abi_x64() {
+        assert_eq!(size_of::<NMHDR>(), 24);
+        assert_eq!(offset_of!(NMITEMACTIVATE, iItem), 24);
+        assert_eq!(offset_of!(NMITEMACTIVATE, iSubItem), 28);
+        assert_eq!(offset_of!(NMITEMACTIVATE, ptAction), 44);
+        assert_eq!(offset_of!(NMITEMACTIVATE, lParam), 56);
+        assert_eq!(offset_of!(NMITEMACTIVATE, uKeyFlags), 64);
+        assert_eq!(size_of::<NMITEMACTIVATE>(), 72);
     }
 }

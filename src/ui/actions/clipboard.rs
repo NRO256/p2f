@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::super::dialogs::run_with_progress_dialog;
 use super::super::ffi::HWND;
@@ -70,10 +69,14 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
             );
             return;
         }
-        static CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage_dir =
-            std::env::temp_dir().join(format!("p2f_clip_{}_{}", std::process::id(), seq));
+        let stage_guard = match fs::TempDirGuard::new("p2f_clip") {
+            Ok(g) => g,
+            Err(e) => {
+                show_error_dialog("クリップボードエラー", &e);
+                return;
+            }
+        };
+        let stage_dir = stage_guard.path().to_path_buf();
         let inner_paths: Vec<String> = names.iter().map(|n| loc.join_inner(n)).collect();
         let arc_path = loc.archive_path.clone();
         let inner_clone = inner_paths.clone();
@@ -96,14 +99,12 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
         match ext_res {
             Some(Ok(fs::ArchiveOutcome::Completed)) => {}
             Some(Ok(fs::ArchiveOutcome::Cancelled)) | None => {
-                let _ = fs::remove_dir_all_safely(&stage_dir);
                 with_state_mut(|state| {
                     state.set_status_notice("クリップボード操作をキャンセルしました");
                 });
                 return;
             }
             Some(Err(e)) => {
-                let _ = fs::remove_dir_all_safely(&stage_dir);
                 show_error_dialog("クリップボードエラー", &e);
                 return;
             }
@@ -116,7 +117,6 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
             .filter(|p| p.exists())
             .collect();
         if extracted_paths.is_empty() {
-            let _ = fs::remove_dir_all_safely(&stage_dir);
             show_error_dialog(
                 "クリップボードエラー",
                 "書庫から項目を抽出できませんでした。",
@@ -126,6 +126,7 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
 
         match copy_files_to_clipboard(hwnd_main, &extracted_paths, is_cut) {
             Ok(()) => {
+                let kept_stage = stage_guard.into_path();
                 let mut prev_paths = Vec::new();
                 with_state_mut(|state| {
                     let count = extracted_paths.len();
@@ -140,11 +141,10 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
                         "{count} 件を書庫からクリップボードへ{op}しました"
                     ));
                 });
-                cleanup_prev_clip_stage(&prev_paths, Some(&stage_dir));
+                cleanup_prev_clip_stage(&prev_paths, Some(&kept_stage));
                 play_completion_sound();
             }
             Err(e) => {
-                let _ = fs::remove_dir_all_safely(&stage_dir);
                 show_error_dialog("クリップボードエラー", &e);
             }
         }

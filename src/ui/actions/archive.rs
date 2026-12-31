@@ -265,6 +265,9 @@ fn is_self_compress_target(item_names: &[String], archive_name: &str) -> bool {
 }
 
 fn validate_extract_destination(dst_dir: &Path) -> Result<(), &'static str> {
+    if dst_dir.as_os_str().is_empty() {
+        return Err("展開先パスが無効です。");
+    }
     if fs::is_virtual_network_path(dst_dir) {
         return Err(
             "ネットワーク一覧やサーバー一覧へは展開できません。共有フォルダを指定してください。",
@@ -348,10 +351,10 @@ pub(crate) fn action_zip_compress() {
 
     let overwrite_existing = match std::fs::symlink_metadata(&dst_archive) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if fs::is_link_or_junction(&dst_archive, &meta) {
                 show_error_dialog(
                     "書庫圧縮エラー",
-                    "出力先がシンボリックリンクのため上書きできません。",
+                    "出力先がシンボリックリンクまたはジャンクションのため上書きできません。",
                 );
                 return;
             }
@@ -371,10 +374,13 @@ pub(crate) fn action_zip_compress() {
         Err(_) => false,
     };
 
+    static COMPRESS_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = COMPRESS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let item_count = item_names.len();
     let tmp_archive = current_dir.join(format!(
-        ".p2f_compress_{}_{}",
+        ".p2f_compress_{}_{}_{}",
         std::process::id(),
+        seq,
         archive_name
     ));
     let affected = [dst_archive.clone()];
@@ -554,6 +560,7 @@ mod tests {
             "data.zip"
         ));
 
+        assert!(validate_extract_destination(Path::new("")).is_err());
         assert!(validate_extract_destination(Path::new(NETWORK_ROOT_STR)).is_err());
         assert!(validate_extract_destination(Path::new(r"\\SERVER01")).is_err());
         assert!(

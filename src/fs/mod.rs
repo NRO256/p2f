@@ -16,7 +16,8 @@ use std::sync::atomic::AtomicBool;
 pub use archive::{
     ArchiveLocation, MAX_ARCHIVE_EXTRACT_ENTRIES, MAX_ARCHIVE_EXTRACT_TOTAL_BYTES, RawArchiveEntry,
     TempDirGuard, add_entries_to_archive, archive_preview_root, archive_preview_root_in,
-    archive_rel_is_same_or_descendant, calculate_archive_selection_stats, cleanup_p2f_temp_dirs_in,
+    archive_rel_is_same_or_descendant, calculate_archive_selection_stats,
+    calculate_archive_selection_stats_cancellable, cleanup_p2f_temp_dirs_in,
     cleanup_stale_p2f_temp_dirs, cleanup_stale_p2f_temp_dirs_in, compress_to_archive,
     create_empty_file_in_archive, create_empty_file_in_archive_cancellable,
     create_folder_in_archive, create_folder_in_archive_cancellable, delete_from_archive,
@@ -85,6 +86,77 @@ where
 const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+/// Windows `IsReparseTagNameSurrogate(tag)` 相当のビットマスク（Bit 29）。
+/// シンボリックリンク（`0xA000_000C`）や NTFS ジャンクション／マウントポイント（`0xA000_0003`）を捕捉し、
+/// OneDrive ファイルオンデマンド（`0x9000_xxxx`）等は除外する。
+const REPARSE_TAG_NAME_SURROGATE_MASK: u32 = 0x2000_0000;
+
+pub(crate) fn is_reparse_tag_name_surrogate(tag: u32) -> bool {
+    (tag & REPARSE_TAG_NAME_SURROGATE_MASK) != 0
+}
+
+fn query_reparse_tag(path: &Path) -> Option<u32> {
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    struct WIN32_FIND_DATAW {
+        dw_file_attributes: u32,
+        ft_creation_time: [u32; 2],
+        ft_last_access_time: [u32; 2],
+        ft_last_write_time: [u32; 2],
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        dw_reserved0: u32,
+        dw_reserved1: u32,
+        c_file_name: [u16; 260],
+        c_alternate_file_name: [u16; 14],
+    }
+    const _: () = assert!(std::mem::size_of::<WIN32_FIND_DATAW>() == 592);
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FindFirstFileW(lpFileName: *const u16, lpFindFileData: *mut WIN32_FIND_DATAW) -> isize;
+        fn FindClose(hFindFile: isize) -> i32;
+    }
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    while wide.len() > 1
+        && (wide[wide.len() - 1] == b'\\' as u16 || wide[wide.len() - 1] == b'/' as u16)
+    {
+        // "C:\" のようなドライブルートは末尾の区切りを削らない
+        if wide.len() == 3 && wide[1] == b':' as u16 {
+            break;
+        }
+        wide.pop();
+    }
+    wide.push(0);
+
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    unsafe {
+        FindClose(handle);
+    }
+    Some(data.dw_reserved0)
+}
+
+/// 対象パスがシンボリックリンク、NTFS ジャンクション、またはマウントポイント等の
+/// 名前代理リパースポイントであるかを判定する。
+/// 通常ファイル・通常フォルダでは追加 API を呼ばず、OneDrive 等の非代理リパースポイントは `false` を返す。
+pub(crate) fn is_link_or_junction(path: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+        return false;
+    }
+    // リパースタグ取得に失敗した場合は安全側（リンク扱い）へ倒して再帰追従を防ぐ
+    query_reparse_tag(path).is_none_or(is_reparse_tag_name_surrogate)
+}
 
 fn set_win32_file_attributes(path: &Path, attrs: u32) -> std::io::Result<()> {
     #[link(name = "kernel32")]
@@ -107,7 +179,7 @@ pub(crate) fn clear_readonly_if_regular_file(path: &Path) -> bool {
         return false;
     };
     let ft = meta.file_type();
-    if ft.is_symlink() || !ft.is_file() {
+    if is_link_or_junction(path, &meta) || !ft.is_file() {
         return false;
     }
     let attrs = meta.file_attributes();
@@ -129,7 +201,7 @@ fn restore_readonly_if_regular_file(path: &Path) {
         return;
     };
     let ft = meta.file_type();
-    if ft.is_symlink() || !ft.is_file() {
+    if is_link_or_junction(path, &meta) || !ft.is_file() {
         return;
     }
     let attrs = meta.file_attributes();
@@ -143,7 +215,7 @@ fn clear_readonly_if_regular_dir(path: &Path) -> bool {
         return false;
     };
     let ft = meta.file_type();
-    if ft.is_symlink() || !ft.is_dir() {
+    if is_link_or_junction(path, &meta) || !ft.is_dir() {
         return false;
     }
     let attrs = meta.file_attributes();
@@ -197,7 +269,7 @@ pub(crate) fn remove_dir_all_safely(path: &Path) -> std::io::Result<()> {
         Err(e) => return Err(e),
     };
     let ft = meta.file_type();
-    if ft.is_symlink() {
+    if is_link_or_junction(path, &meta) {
         if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
             return std::fs::remove_dir(path);
         }
@@ -218,6 +290,7 @@ pub(crate) fn move_file_replace_existing(src: &Path, dst: &Path) -> Result<(), S
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -246,7 +319,7 @@ pub(crate) fn move_file_replace_existing(src: &Path, dst: &Path) -> Result<(), S
         let io_err = std::io::Error::last_os_error();
         let retryable = matches!(
             io_err.raw_os_error(),
-            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
         );
         last_err = io_err.to_string();
         if retryable && attempt < 2 {
@@ -349,6 +422,184 @@ mod tests {
         assert_ne!(attrs & FILE_ATTRIBUTE_READONLY, 0);
 
         // 読み取り専用ファイルを含むディレクトリを安全に再帰削除できる
+        remove_dir_all_safely(&base).unwrap();
+        assert!(!base.exists());
+    }
+
+    #[test]
+    fn test_is_reparse_tag_name_surrogate() {
+        // シンボリックリンク / NTFS ジャンクション（マウントポイント）
+        assert!(is_reparse_tag_name_surrogate(0xA000_000C));
+        assert!(is_reparse_tag_name_surrogate(0xA000_0003));
+        // OneDrive ファイルオンデマンド (IO_REPARSE_TAG_CLOUD*) や AppExecLink 等は非代理
+        assert!(!is_reparse_tag_name_surrogate(0x9000_001A));
+        assert!(!is_reparse_tag_name_surrogate(0x9000_101A));
+        assert!(!is_reparse_tag_name_surrogate(0x9000_201A));
+        assert!(!is_reparse_tag_name_surrogate(0x8000_001B));
+        assert!(!is_reparse_tag_name_surrogate(0));
+    }
+
+    #[test]
+    fn test_ntfs_junction_protection_end_to_end() {
+        let base =
+            std::env::temp_dir().join(format!("p2f_junction_protect_test_{}", std::process::id()));
+        let _ = remove_dir_all_safely(&base);
+        let victim = base.join("victim_dir");
+        let work = base.join("work");
+        let dst_dir = base.join("dst_dir");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let victim_file = victim.join("precious.txt");
+        std::fs::write(&victim_file, b"do-not-touch-or-delete").unwrap();
+
+        let make_junction = |link: &Path, target: &Path| {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("cmd /C mklink /J execution failed");
+            assert!(status.success(), "mklink /J failed for {}", link.display());
+        };
+
+        let junc = work.join("link_to_victim");
+        make_junction(&junc, &victim);
+
+        // 1. リパースポイント判定
+        let junc_meta = std::fs::symlink_metadata(&junc).unwrap();
+        let victim_meta = std::fs::symlink_metadata(&victim).unwrap();
+        assert!(is_link_or_junction(&junc, &junc_meta));
+        assert!(!is_link_or_junction(&victim, &victim_meta));
+
+        // 2. 選択統計・見積もりがジャンクション先へ潜らないこと
+        let stats = calculate_selection_stats(&[(junc.clone(), true, 0)], 100);
+        assert_eq!(stats.selected_dirs, 1);
+        assert_eq!(stats.nested_files, 0);
+        assert_eq!(stats.total_bytes, 0);
+
+        let cancel = AtomicBool::new(false);
+        let (est_count, est_bytes) =
+            estimate_operation_totals(std::slice::from_ref(&junc), &cancel, 100);
+        assert_eq!(est_count, 1);
+        assert_eq!(est_bytes, 0);
+
+        // 3. コピー元がジャンクションの場合は拒否されること
+        let mut session = TransferSession::new();
+        let copy_res = copy_entry_with_progress(
+            &junc,
+            &dst_dir,
+            &mut session,
+            &cancel,
+            &mut |_, _| ConflictAction::Overwrite,
+            &mut |_, _, _| {},
+        );
+        assert!(copy_res.is_err());
+
+        // 4. 操作先に同名ジャンクションがあるフォルダ統合・ファイル上書きは拒否されリンク先無傷であること
+        let src_folder = work.join("incoming");
+        std::fs::create_dir_all(&src_folder).unwrap();
+        std::fs::write(src_folder.join("evil.txt"), b"overwrite").unwrap();
+        let dst_junc = dst_dir.join("incoming");
+        make_junction(&dst_junc, &victim);
+
+        let mut session2 = TransferSession::new();
+        let merge_res = copy_entry_with_progress(
+            &src_folder,
+            &dst_dir,
+            &mut session2,
+            &cancel,
+            &mut |_, _| ConflictAction::Overwrite,
+            &mut |_, _, _| {},
+        );
+        assert!(merge_res.is_err());
+        assert!(!victim.join("evil.txt").exists());
+        assert_eq!(
+            std::fs::read(&victim_file).unwrap(),
+            b"do-not-touch-or-delete"
+        );
+
+        // 4b. move_entry_with_progress でも操作先同名ジャンクションおよび操作元ジャンクションの上書き移動が拒否されること
+        let mut session3 = TransferSession::new();
+        let move_merge_res = move_entry_with_progress(
+            &src_folder,
+            &dst_dir,
+            &mut session3,
+            &cancel,
+            &mut |_, _| ConflictAction::Overwrite,
+            &mut |_, _, _| {},
+        );
+        assert!(move_merge_res.is_err());
+        assert!(src_folder.is_dir());
+        assert!(!victim.join("evil.txt").exists());
+        assert_eq!(
+            std::fs::read(&victim_file).unwrap(),
+            b"do-not-touch-or-delete"
+        );
+
+        // 操作元がジャンクションかつ操作先に既存項目がある場合の上書き移動拒否
+        let existing_dst_link_target = dst_dir.join("link_to_victim");
+        std::fs::create_dir_all(&existing_dst_link_target).unwrap();
+        let mut session4 = TransferSession::new();
+        let move_junc_overwrite_res = move_entry_with_progress(
+            &junc,
+            &dst_dir,
+            &mut session4,
+            &cancel,
+            &mut |_, _| ConflictAction::Overwrite,
+            &mut |_, _, _| {},
+        );
+        assert!(move_junc_overwrite_res.is_err());
+        assert!(std::fs::symlink_metadata(&junc).is_ok());
+        assert_eq!(
+            std::fs::read(&victim_file).unwrap(),
+            b"do-not-touch-or-delete"
+        );
+
+        // 5. 書庫圧縮・書庫追加がジャンクションを含むフォルダを拒否すること
+        let arc_out = base.join("out.zip");
+        let comp_res = compress_to_archive(
+            &work,
+            &["link_to_victim".to_string()],
+            &arc_out,
+            &cancel,
+            &mut |_| {},
+        );
+        assert!(comp_res.is_err());
+
+        let loc = ArchiveLocation {
+            archive_path: arc_out.clone(),
+            inner_dir: String::new(),
+        };
+        let add_res =
+            add_entries_to_archive(&loc, std::slice::from_ref(&junc), &cancel, &mut |_| {});
+        assert!(add_res.is_err());
+
+        // 6. 完全削除がジャンクション本体のみを削除し、リンク先と中身を無傷に保つこと
+        let del_ok = delete_permanently_with_progress(&junc, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(del_ok);
+        assert!(std::fs::symlink_metadata(&junc).is_err());
+        assert!(victim.is_dir());
+        assert_eq!(
+            std::fs::read(&victim_file).unwrap(),
+            b"do-not-touch-or-delete"
+        );
+
+        // 7. remove_dir_all_safely がジャンクション本体のみを削除し、リンク先と中身を無傷に保つこと
+        let parent_with_junc = base.join("parent_with_junc");
+        std::fs::create_dir_all(&parent_with_junc).unwrap();
+        let nested_junc = parent_with_junc.join("nested_link");
+        make_junction(&nested_junc, &victim);
+        remove_dir_all_safely(&parent_with_junc).unwrap();
+        assert!(!parent_with_junc.exists());
+        assert!(victim.is_dir());
+        assert_eq!(
+            std::fs::read(&victim_file).unwrap(),
+            b"do-not-touch-or-delete"
+        );
+
+        // 後片付け
         remove_dir_all_safely(&base).unwrap();
         assert!(!base.exists());
     }

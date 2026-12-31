@@ -863,11 +863,29 @@ pub fn calculate_archive_selection_stats(
     selected_items: &[(String, bool, u64)],
     max_items: usize,
 ) -> Result<SelectionStats, String> {
-    let raw_entries = list_archive_raw_entries(&loc.archive_path)?;
+    let cancel = AtomicBool::new(false);
+    calculate_archive_selection_stats_cancellable(loc, selected_items, max_items, &cancel)
+        .map(|opt| opt.unwrap_or_default())
+}
+
+pub fn calculate_archive_selection_stats_cancellable(
+    loc: &ArchiveLocation,
+    selected_items: &[(String, bool, u64)],
+    max_items: usize,
+    cancel: &AtomicBool,
+) -> Result<Option<SelectionStats>, String> {
+    let raw_entries = match list_archive_raw_entries_cancellable(&loc.archive_path, cancel) {
+        Ok(entries) => entries,
+        Err(DirectoryLoadError::Cancelled) => return Ok(None),
+        Err(e) => return Err(e.into_message()),
+    };
     let mut stats = SelectionStats::default();
     let mut selected_dir_prefixes: Vec<String> = Vec::new();
 
     for (name, is_dir, size) in selected_items {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         if *is_dir {
             stats.selected_dirs += 1;
             selected_dir_prefixes.push(loc.join_inner(name));
@@ -879,11 +897,14 @@ pub fn calculate_archive_selection_stats(
     }
 
     if selected_dir_prefixes.is_empty() {
-        return Ok(stats);
+        return Ok(Some(stats));
     }
 
     let mut visited = 0usize;
     for raw in raw_entries {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         if visited >= max_items {
             stats.truncated = true;
             break;
@@ -903,7 +924,7 @@ pub fn calculate_archive_selection_stats(
         }
     }
 
-    Ok(stats)
+    Ok(Some(stats))
 }
 
 #[cfg(test)]

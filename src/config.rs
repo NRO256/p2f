@@ -1,11 +1,12 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::fs::SortKey;
 
+pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_WINDOW_WIDTH: i32 = 1000;
 pub const DEFAULT_WINDOW_HEIGHT: i32 = 650;
 pub const MIN_WINDOW_WIDTH: i32 = 640;
@@ -185,6 +186,9 @@ pub fn resolve_cli_pane_path(raw: &OsStr) -> Option<PathBuf> {
     }
 
     let normalized = crate::fs::normalize_user_path(trimmed);
+    if normalized.as_os_str().is_empty() {
+        return None;
+    }
     if crate::fs::is_virtual_network_path(&normalized) {
         return Some(normalized);
     }
@@ -291,6 +295,10 @@ fn apply_config_entry(
     }
 }
 
+fn sanitize_ini_path(path: &Path) -> String {
+    path.to_string_lossy().replace(['\r', '\n', '\0'], "")
+}
+
 impl AppConfig {
     pub fn config_path() -> PathBuf {
         if let Ok(mut exe_path) = std::env::current_exe() {
@@ -327,13 +335,30 @@ impl AppConfig {
         config
     }
 
+    fn load_from_path_with_verify(path: &Path, verify_panes_exist: bool) -> Self {
+        let Ok(file) = fs::File::open(path) else {
+            return Self::default();
+        };
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return Self::default();
+        }
+        if buf.len() as u64 > MAX_CONFIG_BYTES {
+            return Self::default();
+        }
+        let Ok(content) = String::from_utf8(buf) else {
+            return Self::default();
+        };
+        Self::parse_from_str(&content, verify_panes_exist)
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(content) = fs::read_to_string(&path) {
-            Self::parse_from_str(&content, true)
-        } else {
-            Self::default()
-        }
+        Self::load_from_path_with_verify(&path, true)
     }
 
     pub fn apply_cli_paths(&mut self, args: &[OsString]) {
@@ -356,8 +381,8 @@ impl AppConfig {
         use std::fmt::Write;
 
         let mut out = String::from("# P2F Configuration File\n");
-        let _ = writeln!(out, "left_path={}", self.left_path.to_string_lossy());
-        let _ = writeln!(out, "right_path={}", self.right_path.to_string_lossy());
+        let _ = writeln!(out, "left_path={}", sanitize_ini_path(&self.left_path));
+        let _ = writeln!(out, "right_path={}", sanitize_ini_path(&self.right_path));
         let _ = writeln!(out, "show_hidden={}", self.show_hidden);
         let _ = writeln!(out, "left_sort_key={}", sort_key_to_str(self.left_sort_key));
         let _ = writeln!(out, "left_sort_asc={}", self.left_sort_asc);
@@ -379,8 +404,9 @@ impl AppConfig {
         let _ = writeln!(out, "window_height={}", self.window_height);
         let _ = writeln!(out, "window_maximized={}", self.window_maximized);
         for bm in &self.bookmarks {
-            let safe_name = bm.name.replace(['|', '\r', '\n'], "_");
-            let _ = writeln!(out, "bookmark={safe_name}|{}", bm.path.to_string_lossy());
+            let safe_name = bm.name.replace(['|', '\r', '\n', '\0'], "_");
+            let safe_path = sanitize_ini_path(&bm.path);
+            let _ = writeln!(out, "bookmark={safe_name}|{safe_path}");
         }
         out
     }
@@ -397,15 +423,35 @@ impl AppConfig {
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "config.ini".to_string());
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+        let pid = std::process::id();
+
+        let mut created: Option<(PathBuf, fs::File)> = None;
+        for _ in 0..64 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!("{file_name}.{pid}.{seq}.tmp"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("設定一時ファイルの作成に失敗しました: {e}")),
+            }
+        }
+        let Some((tmp_path, mut file)) = created else {
+            return Err("設定一時ファイルの作成に失敗しました（名前衝突上限超過）".to_string());
+        };
 
         let write_result = (|| -> std::io::Result<()> {
-            let mut file = fs::File::create(&tmp_path)?;
             file.write_all(self.serialize().as_bytes())?;
             file.sync_all()?;
             Ok(())
         })();
+        drop(file);
 
         if let Err(e) = write_result {
             let _ = fs::remove_file(&tmp_path);
@@ -701,6 +747,73 @@ window_maximized=yes
         // UNC 共有パスは正規化して受け入れる
         cfg.apply_cli_paths(&[OsString::from(r"\\SERVER01\Share\Sub\..")]);
         assert_eq!(cfg.left_path, PathBuf::from(r"\\SERVER01\Share"));
+
+        // 不正な UNC セグメントは拒否され既存設定を維持する
+        cfg.apply_cli_paths(&[OsString::from(r"\\NAS01\.."), OsString::from(r"\\..\Share")]);
+        assert_eq!(cfg.left_path, PathBuf::from(r"\\SERVER01\Share"));
+        assert_eq!(cfg.right_path, right_dir);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_config_load_enforces_max_size_and_serialize_sanitizes_newlines() {
+        let base =
+            std::env::temp_dir().join(format!("p2f_config_sec03_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // ちょうど MAX_CONFIG_BYTES バイトは正常に読み込まれる
+        let exact_path = base.join("exact_limit.ini");
+        let header = "show_hidden=false\nwindow_width=1200\n# ";
+        let mut exact = String::from(header);
+        exact.push_str(&"B".repeat(MAX_CONFIG_BYTES as usize - header.len()));
+        assert_eq!(exact.len() as u64, MAX_CONFIG_BYTES);
+        fs::write(&exact_path, exact.as_bytes()).unwrap();
+        let loaded_exact = AppConfig::load_from_path_with_verify(&exact_path, false);
+        assert!(!loaded_exact.show_hidden);
+        assert_eq!(loaded_exact.window_width, 1200);
+
+        // MAX_CONFIG_BYTES + 1 バイトはデフォルトへフォールバックする
+        let oversized_path = base.join("oversized.ini");
+        let mut oversized = exact;
+        oversized.push('C');
+        assert_eq!(oversized.len() as u64, MAX_CONFIG_BYTES + 1);
+        fs::write(&oversized_path, oversized.as_bytes()).unwrap();
+        let loaded_over = AppConfig::load_from_path_with_verify(&oversized_path, false);
+        assert!(loaded_over.show_hidden);
+        assert_eq!(loaded_over.window_width, DEFAULT_WINDOW_WIDTH);
+
+        // serialize がパスの改行・NUL を除去し INI インジェクションを防ぐ
+        let mut cfg = AppConfig {
+            left_path: PathBuf::from("C:\\Work\nshow_hidden=false"),
+            right_path: PathBuf::from("D:\\Data\r\nconfirm_transfer=false\0"),
+            show_hidden: true,
+            confirm_transfer: true,
+            ..AppConfig::default()
+        };
+        let _ = upsert_bookmark(
+            &mut cfg.bookmarks,
+            "BM\nName".to_string(),
+            PathBuf::from("C:\\BM\r\ncompletion_sound=true"),
+        );
+        let serialized = cfg.serialize();
+        let reparsed = AppConfig::parse_from_str(&serialized, false);
+        assert!(reparsed.show_hidden);
+        assert!(reparsed.confirm_transfer);
+        assert!(!reparsed.completion_sound);
+        assert_eq!(
+            reparsed.left_path,
+            PathBuf::from("C:\\Workshow_hidden=false")
+        );
+        assert_eq!(
+            reparsed.right_path,
+            PathBuf::from("D:\\Dataconfirm_transfer=false")
+        );
+        assert_eq!(
+            reparsed.bookmarks[0].path,
+            PathBuf::from("C:\\BMcompletion_sound=true")
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

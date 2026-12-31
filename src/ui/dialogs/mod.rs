@@ -436,6 +436,19 @@ pub(super) fn close_dialog(hwnd: HWND) {
     }
 }
 
+pub(super) fn cleanup_unshown_modal_dialog(hwnd_dlg: HWND, hfont: HFONT) {
+    unsafe {
+        if hwnd_dlg != 0 && IsWindow(hwnd_dlg) != 0 {
+            SetWindowLongPtrW(hwnd_dlg, GWLP_USERDATA, 0);
+            DestroyWindow(hwnd_dlg);
+        }
+        if hfont != 0 {
+            DeleteObject(hfont);
+        }
+    }
+    release_dialog_theme_brushes();
+}
+
 pub(super) fn run_modal_message_loop(
     hwnd_dlg: HWND,
     hwnd_parent: HWND,
@@ -467,7 +480,14 @@ pub(super) fn run_modal_message_loop(
             break;
         }
 
-        if msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN {
+        if msg.message == WM_KEYDOWN
+            && msg.wParam == VK_RETURN
+            && unsafe {
+                GetKeyState(VK_CONTROL) >= 0
+                    && GetKeyState(VK_MENU) >= 0
+                    && GetKeyState(VK_SHIFT) >= 0
+            }
+        {
             let focus = unsafe { GetFocus() };
             if focus != 0 && is_push_button_control(focus) {
                 if unsafe { IsWindowEnabled(focus) != 0 } {

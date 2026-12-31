@@ -152,7 +152,7 @@ pub fn run_app() -> Result<(), String> {
 
         // キーボードメッセージの先行インターセプト
         if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
-            && handle_pre_translate_key(&msg)
+            && handle_pre_translate_key(hwnd_main, &msg)
         {
             continue; // アプリ側で処理完了したためDispatchをスキップ
         }
@@ -172,7 +172,13 @@ enum FocusTarget {
     Other,
 }
 
-fn handle_pre_translate_key(msg: &MSG) -> bool {
+fn handle_pre_translate_key(hwnd_main: HWND, msg: &MSG) -> bool {
+    if hwnd_main == 0 || unsafe { IsWindowEnabled(hwnd_main) == 0 } {
+        return false;
+    }
+    if msg.hwnd != hwnd_main && unsafe { IsChild(hwnd_main, msg.hwnd) == 0 } {
+        return false;
+    }
     let vkey = msg.wParam;
     let is_alt = unsafe { GetKeyState(VK_MENU) < 0 };
     let is_ctrl = unsafe { GetKeyState(VK_CONTROL) < 0 };
@@ -322,10 +328,12 @@ fn clamp_window_rect_to_work_area(
 ) -> (i32, i32, i32, i32) {
     let min_w = dialogs::scale_for_dpi(crate::config::MIN_WINDOW_WIDTH, dpi);
     let min_h = dialogs::scale_for_dpi(crate::config::MIN_WINDOW_HEIGHT, dpi);
-    let work_w = (work.right - work.left).max(min_w);
-    let work_h = (work.bottom - work.top).max(min_h);
-    let clamped_w = w.clamp(min_w, work_w);
-    let clamped_h = h.clamp(min_h, work_h);
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let effective_min_w = min_w.min(work_w);
+    let effective_min_h = min_h.min(work_h);
+    let clamped_w = w.clamp(effective_min_w, work_w);
+    let clamped_h = h.clamp(effective_min_h, work_h);
     let max_x = (work.right - clamped_w).max(work.left);
     let max_y = (work.bottom - clamped_h).max(work.top);
     let clamped_x = x.clamp(work.left, max_x);
@@ -397,6 +405,17 @@ mod tests {
         assert_eq!(
             h144,
             super::dialogs::scale_for_dpi(crate::config::MIN_WINDOW_HEIGHT, 144)
+        );
+        // 狭小高 DPI モニタ（800x560 @ 150% DPI: min_w=960 > 800）でもはみ出さずパニックしない
+        let narrow_work = RECT {
+            left: 0,
+            top: 40,
+            right: 800,
+            bottom: 600,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(100, 100, 1000, 700, narrow_work, 144),
+            (0, 40, 800, 560)
         );
     }
 

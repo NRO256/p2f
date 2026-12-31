@@ -192,6 +192,13 @@ pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
     )
 }
 
+pub(crate) fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 pub(crate) fn validate_entry_name_common(name: &str) -> Result<&str, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -202,6 +209,7 @@ pub(crate) fn validate_entry_name_common(name: &str) -> Result<&str, String> {
     }
     if trimmed.chars().any(|c| {
         c.is_control()
+            || is_bidi_control(c)
             || matches!(
                 c,
                 '/' | '\\' | ':' | '\0' | '<' | '>' | '"' | '|' | '?' | '*'
@@ -274,6 +282,10 @@ fn format_recycle_bin_error(path_utf16_len: usize, code: i32) -> String {
     format!("ごみ箱への移動に失敗しました (エラーコード: {code})")
 }
 
+fn normalize_recycle_bin_path(path: &Path) -> PathBuf {
+    super::transfer::strip_verbatim_prefix(path)
+}
+
 pub(crate) fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
     #[repr(C)]
     #[allow(clippy::upper_case_acronyms)]
@@ -327,7 +339,8 @@ pub(crate) fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
 
     let _com_guard = ComAptGuard::init();
 
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let clean_path = normalize_recycle_bin_path(path);
+    let wide: Vec<u16> = clean_path.as_os_str().encode_wide().chain([0, 0]).collect();
     let path_utf16_len = wide.len().saturating_sub(2);
 
     let mut op = SHFILEOPSTRUCTW {
@@ -335,7 +348,7 @@ pub(crate) fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
         w_func: 0x0003, // FO_DELETE
         p_from: wide.as_ptr(),
         p_to: std::ptr::null(),
-        f_flags: 0x0040 | 0x0010 | 0x0400, // FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI
+        f_flags: 0x0004 | 0x0040 | 0x0010 | 0x0400, // FOF_SILENT | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI
         f_any_operations_aborted: 0,
         h_name_mappings: 0,
         lpsz_progress_title: std::ptr::null(),
@@ -369,8 +382,9 @@ where
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
     let ft = meta.file_type();
+    let is_link = super::is_link_or_junction(path, &meta);
 
-    if ft.is_dir() && !ft.is_symlink() {
+    if ft.is_dir() && !is_link {
         let entries = fs::read_dir(path).map_err(|e| format!("フォルダ読み込み失敗: {e}"))?;
         for entry_res in entries {
             if cancel.load(Ordering::Relaxed) {
@@ -383,7 +397,7 @@ where
         }
         super::remove_dir_clearing_readonly(path).map_err(|e| format!("フォルダ削除失敗: {e}"))?;
         on_progress(&name, 0, 1);
-    } else if ft.is_dir() || (ft.is_symlink() && (meta.file_attributes() & 0x10) != 0) {
+    } else if ft.is_dir() || (is_link && (meta.file_attributes() & 0x10) != 0) {
         // ジャンクション・ディレクトリシンボリックリンクは中身へ潜らずリンクのみ削除
         fs::remove_dir(path).map_err(|e| format!("リンク削除失敗: {e}"))?;
         on_progress(&name, 0, 1);
@@ -430,7 +444,7 @@ pub fn calculate_selection_stats_cancellable(
         if *is_dir {
             stats.selected_dirs += 1;
             if let Ok(meta) = fs::symlink_metadata(path)
-                && !meta.file_type().is_symlink()
+                && !super::is_link_or_junction(path, &meta)
             {
                 stack.push(path.clone());
             }
@@ -461,14 +475,15 @@ pub fn calculate_selection_stats_cancellable(
                 continue;
             };
             visited += 1;
-            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            let entry_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
                 continue;
             };
             let ft = meta.file_type();
             if ft.is_dir() {
                 stats.nested_dirs += 1;
-                if !ft.is_symlink() {
-                    stack.push(entry.path());
+                if !super::is_link_or_junction(&entry_path, &meta) {
+                    stack.push(entry_path);
                 }
             } else if ft.is_file() {
                 stats.nested_files += 1;
@@ -527,5 +542,30 @@ mod tests {
 
         let stats = calculate_selection_stats_cancellable(&[(cur, true, 0)], 100, &cancel);
         assert!(stats.is_none());
+    }
+
+    #[test]
+    fn test_validate_entry_name_rejects_bidi_controls() {
+        assert!(validate_entry_name_common("normal_file.txt").is_ok());
+        assert!(validate_entry_name_common("invoice_\u{202E}fdp.exe").is_err());
+        assert!(validate_entry_name_common("test\u{200E}name.txt").is_err());
+        assert!(validate_entry_name_common("test\u{2066}name.txt").is_err());
+        assert!(validate_entry_name_common("test\u{061C}name.txt").is_err());
+    }
+
+    #[test]
+    fn test_normalize_recycle_bin_path_strips_verbatim_prefix() {
+        assert_eq!(
+            normalize_recycle_bin_path(Path::new(r"\\?\C:\Work\sample.txt")),
+            PathBuf::from(r"C:\Work\sample.txt")
+        );
+        assert_eq!(
+            normalize_recycle_bin_path(Path::new(r"\\?\UNC\NAS01\Share\sample.txt")),
+            PathBuf::from(r"\\NAS01\Share\sample.txt")
+        );
+        assert_eq!(
+            normalize_recycle_bin_path(Path::new(r"C:\Work\日本語.txt")),
+            PathBuf::from(r"C:\Work\日本語.txt")
+        );
     }
 }
