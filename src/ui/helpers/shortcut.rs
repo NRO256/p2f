@@ -2,37 +2,7 @@ use std::path::{Path, PathBuf};
 
 use super::super::ffi::*;
 use super::text::{from_wide_ptr, to_pcwstr};
-
-struct ComInitGuard {
-    should_uninit: bool,
-}
-
-impl ComInitGuard {
-    fn new() -> Option<Self> {
-        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
-        if hr >= 0 {
-            Some(Self {
-                should_uninit: true,
-            })
-        } else if hr == RPC_E_CHANGED_MODE {
-            Some(Self {
-                should_uninit: false,
-            })
-        } else {
-            None
-        }
-    }
-}
-
-impl Drop for ComInitGuard {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
-}
+use crate::win32_common::ComStaGuard;
 
 struct ComPtr<T> {
     ptr: *mut T,
@@ -60,7 +30,7 @@ pub fn resolve_shortcut_target(lnk_path: &Path) -> Option<PathBuf> {
         return None;
     }
 
-    let _com_guard = ComInitGuard::new()?;
+    let _com_guard = ComStaGuard::init_strict()?;
 
     let mut shell_link_raw: *mut std::ffi::c_void = std::ptr::null_mut();
     let hr = unsafe {

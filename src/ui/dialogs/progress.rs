@@ -152,28 +152,20 @@ impl Drop for WorkerFinishGuard {
     }
 }
 
-pub(crate) fn run_with_progress_dialog<T, F>(
-    hwnd_parent: HWND,
-    title: &str,
+struct ProgressDialogControls {
+    detail: HWND,
+    summary: HWND,
+    progress: HWND,
+    cancel: HWND,
+}
+
+fn create_progress_dialog_controls(
+    hwnd_dlg: HWND,
+    hinst: HINSTANCE,
+    hfont: HFONT,
+    dpi: u32,
     initial_detail: &str,
-    worker_fn: F,
-) -> Option<T>
-where
-    T: Send + 'static,
-    F: FnOnce(ProgressReporter) -> T + Send + 'static,
-{
-    PROGRESS_UI_STATE.with(|s| *s.borrow_mut() = None);
-    let _def_id_guard = push_dialog_def_id(IDCANCEL);
-
-    let (hwnd_dlg, hinst, hfont, dpi, prev_focus) = create_modal_dialog_window(
-        hwnd_parent,
-        "P2F_ProgressDialogClass",
-        progress_wnd_proc,
-        title,
-        460,
-        154,
-    )?;
-
+) -> ProgressDialogControls {
     let h_detail = create_dialog_child(
         hwnd_dlg,
         hinst,
@@ -241,6 +233,38 @@ where
         SendMessageW(h_progress, PBM_SETPOS, 0, 0);
     }
 
+    ProgressDialogControls {
+        detail: h_detail,
+        summary: h_summary,
+        progress: h_progress,
+        cancel: h_cancel,
+    }
+}
+
+pub(crate) fn run_with_progress_dialog<T, F>(
+    hwnd_parent: HWND,
+    title: &str,
+    initial_detail: &str,
+    worker_fn: F,
+) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce(ProgressReporter) -> T + Send + 'static,
+{
+    PROGRESS_UI_STATE.with(|s| *s.borrow_mut() = None);
+    let _def_id_guard = push_dialog_def_id(IDCANCEL);
+
+    let (hwnd_dlg, hinst, hfont, dpi, prev_focus) = create_modal_dialog_window(
+        hwnd_parent,
+        "P2F_ProgressDialogClass",
+        progress_wnd_proc,
+        title,
+        460,
+        154,
+    )?;
+
+    let controls = create_progress_dialog_controls(hwnd_dlg, hinst, hfont, dpi, initial_detail);
+
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let wakeup_queued = Arc::new(AtomicBool::new(false));
     let (ev_tx, ev_rx) = mpsc::channel();
@@ -250,10 +274,10 @@ where
     PROGRESS_DEFERRED_CANCEL.with(|c| c.set(false));
     PROGRESS_UI_STATE.with(|s| {
         *s.borrow_mut() = Some(ProgressUiState {
-            hwnd_detail: h_detail,
-            hwnd_summary: h_summary,
-            hwnd_progress: h_progress,
-            hwnd_cancel: h_cancel,
+            hwnd_detail: controls.detail,
+            hwnd_summary: controls.summary,
+            hwnd_progress: controls.progress,
+            hwnd_cancel: controls.cancel,
             cancel_flag: Arc::clone(&cancel_flag),
             wakeup_queued: Arc::clone(&wakeup_queued),
             rx: ev_rx,
@@ -290,7 +314,7 @@ where
         return None;
     };
 
-    run_modal_message_loop(hwnd_dlg, hwnd_parent, hfont, h_cancel, prev_focus);
+    run_modal_message_loop(hwnd_dlg, hwnd_parent, hfont, controls.cancel, prev_focus);
     cancel_flag.store(true, Ordering::Release);
     PROGRESS_UI_STATE.with(|s| *s.borrow_mut() = None);
 
@@ -386,6 +410,125 @@ fn handle_progress_cancel_or_close(hwnd: HWND) {
     }
 }
 
+fn handle_progress_flush_timer(hwnd: HWND) {
+    PROGRESS_UI_STATE.with(|s| {
+        if let Ok(mut guard) = s.try_borrow_mut()
+            && let Some(ui) = guard.as_mut()
+        {
+            disarm_progress_flush_timer(hwnd, ui);
+            if let Some((detail, summary)) = ui.deferred_text.take() {
+                apply_progress_text_update(ui, &detail, &summary);
+                ui.last_text_update = Instant::now();
+                ui.has_drawn_initial_text = true;
+            }
+        }
+    });
+}
+
+fn drain_progress_worker_events(
+    hwnd: HWND,
+    ui: &mut ProgressUiState,
+) -> Option<(String, String, u32)> {
+    let mut pending_update: Option<(String, String, u32)> = None;
+    loop {
+        match ui.rx.try_recv() {
+            Ok(ProgressWorkerEvent::Update {
+                detail,
+                summary,
+                percent_x10,
+            }) => {
+                pending_update = Some((detail, summary, percent_x10));
+            }
+            Ok(ProgressWorkerEvent::ConflictRequest {
+                src,
+                dst,
+                is_move,
+                reply_tx,
+            }) => {
+                if let Some((d, sum, px)) = pending_update.take() {
+                    unsafe {
+                        SendMessageW(ui.hwnd_progress, PBM_SETPOS, px as WPARAM, 0);
+                    }
+                    flush_progress_text(hwnd, ui, &d, &sum);
+                } else if let Some((d, sum)) = ui.deferred_text.take() {
+                    flush_progress_text(hwnd, ui, &d, &sum);
+                }
+                let act = prompt_overwrite_confirm(hwnd, &src, &dst, is_move);
+                if act == ConflictAction::Cancel {
+                    request_progress_cancel(hwnd, ui);
+                }
+                let _ = reply_tx.send(act);
+            }
+            Ok(ProgressWorkerEvent::Finished) | Err(mpsc::TryRecvError::Disconnected) => {
+                ui.finished = true;
+                break;
+            }
+            Err(mpsc::TryRecvError::Empty) => break,
+        }
+    }
+    pending_update
+}
+
+fn apply_throttled_progress_update(
+    hwnd: HWND,
+    ui: &mut ProgressUiState,
+    pending_update: Option<(String, String, u32)>,
+) {
+    if let Some((detail, summary, percent_x10)) = pending_update {
+        unsafe {
+            SendMessageW(ui.hwnd_progress, PBM_SETPOS, percent_x10 as WPARAM, 0);
+        }
+        let now = Instant::now();
+        if ui.finished
+            || !ui.has_drawn_initial_text
+            || now.duration_since(ui.last_text_update)
+                >= Duration::from_millis(PROGRESS_TEXT_THROTTLE_MS)
+        {
+            flush_progress_text(hwnd, ui, &detail, &summary);
+        } else {
+            ui.deferred_text = Some((detail, summary));
+            if !ui.timer_armed {
+                let armed = unsafe {
+                    SetTimer(
+                        hwnd,
+                        TIMER_PROGRESS_FLUSH,
+                        PROGRESS_TEXT_THROTTLE_MS as UINT,
+                        std::ptr::null_mut(),
+                    )
+                };
+                ui.timer_armed = armed != 0;
+            }
+        }
+    } else if ui.finished
+        && let Some((detail, summary)) = ui.deferred_text.take()
+    {
+        flush_progress_text(hwnd, ui, &detail, &summary);
+    }
+}
+
+fn handle_progress_worker_wakeup(hwnd: HWND) {
+    let Some(mut ui) = PROGRESS_UI_STATE.with(|s| s.borrow_mut().take()) else {
+        return;
+    };
+    let _wakeup_guard = WakeupScopeGuard::enter();
+    ui.wakeup_queued.store(false, Ordering::Release);
+
+    let pending_update = drain_progress_worker_events(hwnd, &mut ui);
+
+    if PROGRESS_DEFERRED_CANCEL.with(|c| c.replace(false)) && !ui.finished {
+        request_progress_cancel(hwnd, &ui);
+    }
+
+    apply_throttled_progress_update(hwnd, &mut ui, pending_update);
+
+    let should_destroy = ui.finished;
+    PROGRESS_UI_STATE.with(|s| *s.borrow_mut() = Some(ui));
+
+    if should_destroy {
+        close_dialog(hwnd);
+    }
+}
+
 unsafe extern "system" fn progress_wnd_proc(
     hwnd: HWND,
     msg: UINT,
@@ -407,18 +550,7 @@ unsafe extern "system" fn progress_wnd_proc(
         }
         WM_TIMER => {
             if wparam == TIMER_PROGRESS_FLUSH {
-                PROGRESS_UI_STATE.with(|s| {
-                    if let Ok(mut guard) = s.try_borrow_mut()
-                        && let Some(ui) = guard.as_mut()
-                    {
-                        disarm_progress_flush_timer(hwnd, ui);
-                        if let Some((detail, summary)) = ui.deferred_text.take() {
-                            apply_progress_text_update(ui, &detail, &summary);
-                            ui.last_text_update = Instant::now();
-                            ui.has_drawn_initial_text = true;
-                        }
-                    }
-                });
+                handle_progress_flush_timer(hwnd);
                 return 0;
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -434,91 +566,7 @@ unsafe extern "system" fn progress_wnd_proc(
             0
         }
         WM_APP_WORKER_WAKEUP => {
-            let Some(mut ui) = PROGRESS_UI_STATE.with(|s| s.borrow_mut().take()) else {
-                return 0;
-            };
-            let _wakeup_guard = WakeupScopeGuard::enter();
-            ui.wakeup_queued.store(false, Ordering::Release);
-
-            let mut pending_update: Option<(String, String, u32)> = None;
-            loop {
-                match ui.rx.try_recv() {
-                    Ok(ProgressWorkerEvent::Update {
-                        detail,
-                        summary,
-                        percent_x10,
-                    }) => {
-                        pending_update = Some((detail, summary, percent_x10));
-                    }
-                    Ok(ProgressWorkerEvent::ConflictRequest {
-                        src,
-                        dst,
-                        is_move,
-                        reply_tx,
-                    }) => {
-                        if let Some((d, sum, px)) = pending_update.take() {
-                            unsafe {
-                                SendMessageW(ui.hwnd_progress, PBM_SETPOS, px as WPARAM, 0);
-                            }
-                            flush_progress_text(hwnd, &mut ui, &d, &sum);
-                        } else if let Some((d, sum)) = ui.deferred_text.take() {
-                            flush_progress_text(hwnd, &mut ui, &d, &sum);
-                        }
-                        let act = prompt_overwrite_confirm(hwnd, &src, &dst, is_move);
-                        if act == ConflictAction::Cancel {
-                            request_progress_cancel(hwnd, &ui);
-                        }
-                        let _ = reply_tx.send(act);
-                    }
-                    Ok(ProgressWorkerEvent::Finished) | Err(mpsc::TryRecvError::Disconnected) => {
-                        ui.finished = true;
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                }
-            }
-
-            if PROGRESS_DEFERRED_CANCEL.with(|c| c.replace(false)) && !ui.finished {
-                request_progress_cancel(hwnd, &ui);
-            }
-
-            if let Some((detail, summary, percent_x10)) = pending_update {
-                unsafe {
-                    SendMessageW(ui.hwnd_progress, PBM_SETPOS, percent_x10 as WPARAM, 0);
-                }
-                let now = Instant::now();
-                if ui.finished
-                    || !ui.has_drawn_initial_text
-                    || now.duration_since(ui.last_text_update)
-                        >= Duration::from_millis(PROGRESS_TEXT_THROTTLE_MS)
-                {
-                    flush_progress_text(hwnd, &mut ui, &detail, &summary);
-                } else {
-                    ui.deferred_text = Some((detail, summary));
-                    if !ui.timer_armed {
-                        let armed = unsafe {
-                            SetTimer(
-                                hwnd,
-                                TIMER_PROGRESS_FLUSH,
-                                PROGRESS_TEXT_THROTTLE_MS as UINT,
-                                std::ptr::null_mut(),
-                            )
-                        };
-                        ui.timer_armed = armed != 0;
-                    }
-                }
-            } else if ui.finished
-                && let Some((detail, summary)) = ui.deferred_text.take()
-            {
-                flush_progress_text(hwnd, &mut ui, &detail, &summary);
-            }
-
-            let should_destroy = ui.finished;
-            PROGRESS_UI_STATE.with(|s| *s.borrow_mut() = Some(ui));
-
-            if should_destroy {
-                close_dialog(hwnd);
-            }
+            handle_progress_worker_wakeup(hwnd);
             0
         }
         _ => handle_common_dialog_msg(hwnd, msg, wparam, lparam)

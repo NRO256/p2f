@@ -161,44 +161,21 @@ fn verify_entries(entries: &[(String, FileHashes)], expected_raw: &str) -> HashV
     }
 }
 
-pub(crate) fn show_hash_dialog(
-    hwnd_parent: HWND,
-    entries: &[HashDisplayEntry],
-    skipped_dirs: usize,
-) {
-    if entries.is_empty() {
-        return;
-    }
+struct HashDialogControls {
+    result: HWND,
+    verify_edit: HWND,
+    verify_status: HWND,
+    feedback: HWND,
+}
 
-    let _def_id_guard = push_dialog_def_id(IDOK);
-    HASH_DLG_STATE.with(|s| *s.borrow_mut() = None);
-
-    let title = if entries.len() == 1 {
-        format!("ハッシュ値の表示・改ざん検証 - {}", entries[0].name)
-    } else {
-        format!("ハッシュ値の表示・改ざん検証（{} 件）", entries.len())
-    };
-
-    let Some((hwnd_dlg, hinst, hfont, dpi, prev_focus)) = create_modal_dialog_window(
-        hwnd_parent,
-        "P2F_HashDialogClass",
-        hash_wnd_proc,
-        &title,
-        620,
-        470,
-    ) else {
-        return;
-    };
-
-    let report_text = format_hash_report(entries, skipped_dirs);
-    let sha256_copy_text = format_sha256_copy_text(entries);
-    let initial_verify_text = format_verification_status(&HashVerificationResult::Empty);
-    let sha256_btn_label = if entries.len() == 1 {
-        "SHA-256をコピー(&S)"
-    } else {
-        "SHA256一覧をコピー(&S)"
-    };
-
+fn create_hash_dialog_controls(
+    hwnd_dlg: HWND,
+    hinst: HINSTANCE,
+    hfont: HFONT,
+    dpi: u32,
+    initial_verify_text: &str,
+    sha256_btn_label: &str,
+) -> HashDialogControls {
     let h_result_label = create_dialog_child(
         hwnd_dlg,
         hinst,
@@ -288,7 +265,7 @@ pub(crate) fn show_hash_dialog(
         dpi,
         &DialogChildSpec {
             class_name: "Edit",
-            text: &initial_verify_text,
+            text: initial_verify_text,
             style: WS_CHILD
                 | WS_VISIBLE
                 | WS_TABSTOP
@@ -380,29 +357,92 @@ pub(crate) fn show_hash_dialog(
         hfont,
     );
 
-    if h_result != 0 {
+    HashDialogControls {
+        result: h_result,
+        verify_edit: h_verify_edit,
+        verify_status: h_verify_status,
+        feedback: h_feedback,
+    }
+}
+
+fn configure_hash_dialog_edits(hwnd_dlg: HWND, controls: &HashDialogControls, report_text: &str) {
+    if controls.result != 0 {
         unsafe {
             // 30,000文字の既定上限による切り捨てを防ぐため、上限拡張後に本文を設定する
-            SendMessageW(h_result, EM_SETLIMITTEXT, EDIT_MAX_TEXT_LIMIT, 0);
+            SendMessageW(controls.result, EM_SETLIMITTEXT, EDIT_MAX_TEXT_LIMIT, 0);
         }
-        set_window_text(h_result, &report_text);
-        attach_dialog_edit_subclass(hwnd_dlg, h_result, true);
+        set_window_text(controls.result, report_text);
+        attach_dialog_edit_subclass(hwnd_dlg, controls.result, true);
         unsafe {
-            SendMessageW(h_result, EM_SETSEL, 0, 0);
+            SendMessageW(controls.result, EM_SETSEL, 0, 0);
         }
     }
-    if h_verify_edit != 0 {
+    if controls.verify_edit != 0 {
         unsafe {
-            SendMessageW(h_verify_edit, EM_SETLIMITTEXT, EDIT_MAX_TEXT_LIMIT, 0);
+            SendMessageW(
+                controls.verify_edit,
+                EM_SETLIMITTEXT,
+                EDIT_MAX_TEXT_LIMIT,
+                0,
+            );
         }
-        attach_dialog_edit_subclass(hwnd_dlg, h_verify_edit, false);
+        attach_dialog_edit_subclass(hwnd_dlg, controls.verify_edit, false);
     }
-    if h_verify_status != 0 {
-        attach_dialog_edit_subclass(hwnd_dlg, h_verify_status, true);
+    if controls.verify_status != 0 {
+        attach_dialog_edit_subclass(hwnd_dlg, controls.verify_status, true);
         unsafe {
-            SendMessageW(h_verify_status, EM_SETSEL, 0, 0);
+            SendMessageW(controls.verify_status, EM_SETSEL, 0, 0);
         }
     }
+}
+
+pub(crate) fn show_hash_dialog(
+    hwnd_parent: HWND,
+    entries: &[HashDisplayEntry],
+    skipped_dirs: usize,
+) {
+    if entries.is_empty() {
+        return;
+    }
+
+    let _def_id_guard = push_dialog_def_id(IDOK);
+    HASH_DLG_STATE.with(|s| *s.borrow_mut() = None);
+
+    let title = if entries.len() == 1 {
+        format!("ハッシュ値の表示・改ざん検証 - {}", entries[0].name)
+    } else {
+        format!("ハッシュ値の表示・改ざん検証（{} 件）", entries.len())
+    };
+
+    let Some((hwnd_dlg, hinst, hfont, dpi, prev_focus)) = create_modal_dialog_window(
+        hwnd_parent,
+        "P2F_HashDialogClass",
+        hash_wnd_proc,
+        &title,
+        620,
+        470,
+    ) else {
+        return;
+    };
+
+    let report_text = format_hash_report(entries, skipped_dirs);
+    let sha256_copy_text = format_sha256_copy_text(entries);
+    let initial_verify_text = format_verification_status(&HashVerificationResult::Empty);
+    let sha256_btn_label = if entries.len() == 1 {
+        "SHA-256をコピー(&S)"
+    } else {
+        "SHA256一覧をコピー(&S)"
+    };
+
+    let controls = create_hash_dialog_controls(
+        hwnd_dlg,
+        hinst,
+        hfont,
+        dpi,
+        &initial_verify_text,
+        sha256_btn_label,
+    );
+    configure_hash_dialog_edits(hwnd_dlg, &controls, &report_text);
 
     let state_entries: Vec<(String, FileHashes)> = entries
         .iter()
@@ -410,9 +450,9 @@ pub(crate) fn show_hash_dialog(
         .collect();
     HASH_DLG_STATE.with(|s| {
         *s.borrow_mut() = Some(HashDialogState {
-            hwnd_verify_edit: h_verify_edit,
-            hwnd_verify_status: h_verify_status,
-            hwnd_feedback: h_feedback,
+            hwnd_verify_edit: controls.verify_edit,
+            hwnd_verify_status: controls.verify_status,
+            hwnd_feedback: controls.feedback,
             entries: state_entries,
             report_text,
             sha256_copy_text,
@@ -420,7 +460,7 @@ pub(crate) fn show_hash_dialog(
         });
     });
 
-    run_modal_message_loop(hwnd_dlg, hwnd_parent, hfont, h_result, prev_focus);
+    run_modal_message_loop(hwnd_dlg, hwnd_parent, hfont, controls.result, prev_focus);
 
     HASH_DLG_STATE.with(|s| *s.borrow_mut() = None);
 }

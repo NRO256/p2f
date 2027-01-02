@@ -256,12 +256,12 @@ unsafe extern "system" {
     pub(crate) fn InitCommonControlsEx(picce: *const INITCOMMONCONTROLSEX) -> BOOL;
 }
 
+pub(crate) use crate::win32_common::CoTaskMemFree;
+
 #[link(name = "ole32")]
 unsafe extern "system" {
     pub(crate) fn OleInitialize(pvReserved: *mut std::ffi::c_void) -> i32;
     pub(crate) fn OleUninitialize();
-    pub(crate) fn CoInitializeEx(pvReserved: *mut std::ffi::c_void, dwCoInit: DWORD) -> i32;
-    pub(crate) fn CoUninitialize();
     pub(crate) fn CoCreateInstance(
         rclsid: *const GUID,
         pUnkOuter: *mut std::ffi::c_void,
@@ -269,7 +269,6 @@ unsafe extern "system" {
         riid: *const GUID,
         ppv: *mut *mut std::ffi::c_void,
     ) -> i32;
-    pub(crate) fn CoTaskMemFree(pv: *mut std::ffi::c_void);
 }
 
 #[link(name = "winmm")]

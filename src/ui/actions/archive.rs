@@ -8,7 +8,10 @@ use super::super::helpers::{
     ask_confirm_default_no_dialog, play_completion_sound, show_error_dialog, show_info_dialog,
 };
 use super::super::state::{with_state, with_state_mut};
-use super::{refresh_panes_with_affected, selected_single_entry};
+use super::{
+    ArchiveTaskResult, WriteBlockReason, check_path_writable, classify_archive_task_result,
+    refresh_panes_with_affected, selected_single_entry,
+};
 use crate::fs;
 
 const DANGEROUS_ARCHIVE_EXTENSIONS: &[&str] = &[
@@ -74,6 +77,47 @@ fn propagate_zone_identifier(src_archive: &Path, dst_file: &Path) -> bool {
     std::fs::write(Path::new(&dst_ads), &data).is_ok()
 }
 
+fn archive_preview_dir_for(archive_path: &Path, inner_rel: &str) -> PathBuf {
+    let mut hasher = DefaultHasher::new();
+    archive_path
+        .to_string_lossy()
+        .to_lowercase()
+        .hash(&mut hasher);
+    inner_rel.to_lowercase().hash(&mut hasher);
+    fs::archive_preview_root().join(format!("{:016x}", hasher.finish()))
+}
+
+fn open_extracted_archive_entry(loc: &fs::ArchiveLocation, preview_root: &Path, entry_name: &str) {
+    let extracted = loc.temp_extract_base(preview_root).join(entry_name);
+    if !extracted.exists() {
+        show_error_dialog(
+            "書庫ファイルを開くエラー",
+            "書庫から該当ファイルを抽出できませんでした。",
+        );
+        return;
+    }
+    // 元書庫に Mark-of-the-Web (Zone.Identifier ADS) がある場合は展開先へ伝播する
+    let _ = propagate_zone_identifier(&loc.archive_path, &extracted);
+    if fs::is_archive_file_name(entry_name) && extracted.is_file() {
+        let nav_err = with_state_mut(|state| {
+            state.status_notice = None;
+            let pane = state.active_pane_mut();
+            let r = pane.load_directory(&extracted);
+            if r.is_ok() {
+                pane.set_focus();
+            }
+            state.update_title_and_status();
+            r.err()
+        })
+        .flatten();
+        if let Some(e) = nav_err {
+            show_error_dialog("書庫を開くエラー", &e);
+        }
+    } else {
+        super::super::wndproc::open_file_with_default_app(&extracted);
+    }
+}
+
 pub(crate) fn action_open_archive_file(loc: &fs::ArchiveLocation, entry_name: &str) {
     let hwnd_main = with_state(|state| state.hwnd_main).unwrap_or(0);
     if !fs::is_archive_file_name(entry_name) && is_potentially_dangerous_archive_entry(entry_name) {
@@ -89,14 +133,7 @@ pub(crate) fn action_open_archive_file(loc: &fs::ArchiveLocation, entry_name: &s
         }
     }
     let inner_rel = loc.join_inner(entry_name);
-
-    let mut hasher = DefaultHasher::new();
-    loc.archive_path
-        .to_string_lossy()
-        .to_lowercase()
-        .hash(&mut hasher);
-    inner_rel.to_lowercase().hash(&mut hasher);
-    let preview_root = fs::archive_preview_root().join(format!("{:016x}", hasher.finish()));
+    let preview_root = archive_preview_dir_for(&loc.archive_path, &inner_rel);
 
     let arc_path = loc.archive_path.clone();
     let rel_clone = inner_rel.clone();
@@ -131,43 +168,16 @@ pub(crate) fn action_open_archive_file(loc: &fs::ArchiveLocation, entry_name: &s
         },
     );
 
-    match res {
-        Some(Ok(fs::ArchiveOutcome::Completed)) => {
-            let extracted = loc.temp_extract_base(&preview_root).join(entry_name);
-            if !extracted.exists() {
-                show_error_dialog(
-                    "書庫ファイルを開くエラー",
-                    "書庫から該当ファイルを抽出できませんでした。",
-                );
-                return;
-            }
-            // 元書庫に Mark-of-the-Web (Zone.Identifier ADS) がある場合は展開先へ伝播する
-            let _ = propagate_zone_identifier(&loc.archive_path, &extracted);
-            if fs::is_archive_file_name(entry_name) && extracted.is_file() {
-                let nav_err = with_state_mut(|state| {
-                    state.status_notice = None;
-                    let pane = state.active_pane_mut();
-                    let r = pane.load_directory(&extracted);
-                    if r.is_ok() {
-                        pane.set_focus();
-                    }
-                    state.update_title_and_status();
-                    r.err()
-                })
-                .flatten();
-                if let Some(e) = nav_err {
-                    show_error_dialog("書庫を開くエラー", &e);
-                }
-            } else {
-                super::super::wndproc::open_file_with_default_app(&extracted);
-            }
+    match classify_archive_task_result(res) {
+        ArchiveTaskResult::Completed => {
+            open_extracted_archive_entry(loc, &preview_root, entry_name);
         }
-        Some(Ok(fs::ArchiveOutcome::Cancelled)) | None => {
+        ArchiveTaskResult::Cancelled | ArchiveTaskResult::DialogFailed => {
             with_state_mut(|state| {
                 state.set_status_notice("書庫ファイルの展開をキャンセルしました");
             });
         }
-        Some(Err(e)) => {
+        ArchiveTaskResult::Failed(e) => {
             show_error_dialog("書庫ファイルを開くエラー", &e);
         }
     }
@@ -236,25 +246,25 @@ where
         },
     );
 
-    match res {
-        Some(Ok(fs::ArchiveOutcome::Completed)) => {
+    match classify_archive_task_result(res) {
+        ArchiveTaskResult::Completed => {
             refresh_panes_with_affected(spec.select_name, spec.affected_paths);
             with_state_mut(|state| {
                 state.set_status_notice(spec.success_notice);
             });
             play_completion_sound();
         }
-        Some(Ok(fs::ArchiveOutcome::Cancelled)) => {
+        ArchiveTaskResult::Cancelled => {
             refresh_panes_with_affected(None, spec.affected_paths);
             with_state_mut(|state| {
                 state.set_status_notice(spec.cancel_notice);
             });
         }
-        Some(Err(e)) => {
+        ArchiveTaskResult::Failed(e) => {
             refresh_panes_with_affected(None, spec.affected_paths);
             show_error_dialog(spec.err_title, &e);
         }
-        None => {}
+        ArchiveTaskResult::DialogFailed => {}
     }
 }
 
@@ -285,6 +295,37 @@ fn validate_extract_destination(dst_dir: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn confirm_archive_overwrite(
+    hwnd_main: HWND,
+    dst_archive: &Path,
+    archive_name: &str,
+) -> Option<bool> {
+    match std::fs::symlink_metadata(dst_archive) {
+        Ok(meta) => {
+            if fs::is_link_or_junction(dst_archive, &meta) {
+                show_error_dialog(
+                    "書庫圧縮エラー",
+                    "出力先がシンボリックリンクまたはジャンクションのため上書きできません。",
+                );
+                return None;
+            }
+            if meta.is_dir() {
+                show_error_dialog(
+                    "書庫圧縮エラー",
+                    "出力先と同じ名前のフォルダが既に存在します。",
+                );
+                return None;
+            }
+            let msg = format!("「{archive_name}」は既に存在します。\n上書きしてもよろしいですか？");
+            if !ask_confirm_default_no_dialog(hwnd_main, "上書き確認", &msg, true) {
+                return None;
+            }
+            Some(true)
+        }
+        Err(_) => Some(false),
+    }
+}
+
 pub(crate) fn action_zip_compress() {
     let info = with_state(|state| {
         let pane = state.active_pane();
@@ -308,20 +349,22 @@ pub(crate) fn action_zip_compress() {
         return;
     };
 
-    if fs::is_virtual_network_path(&current_dir) {
-        show_error_dialog(
-            "書庫圧縮不可",
-            "ネットワーク一覧やサーバー一覧では書庫圧縮できません。",
-        );
-        return;
-    }
-
-    if fs::is_under_archive_preview_root(&current_dir) {
-        show_error_dialog(
-            "書庫圧縮不可",
-            "入れ子書庫（一時展開先）は読み取り専用のため書庫を作成できません。",
-        );
-        return;
+    match check_path_writable(&current_dir) {
+        Ok(()) => {}
+        Err(WriteBlockReason::VirtualNetwork) => {
+            show_error_dialog(
+                "書庫圧縮不可",
+                "ネットワーク一覧やサーバー一覧では書庫圧縮できません。",
+            );
+            return;
+        }
+        Err(WriteBlockReason::NestedArchivePreview) => {
+            show_error_dialog(
+                "書庫圧縮不可",
+                "入れ子書庫（一時展開先）は読み取り専用のため書庫を作成できません。",
+            );
+            return;
+        }
     }
 
     let initial_name = default_archive_name(&item_names, &current_dir);
@@ -349,29 +392,10 @@ pub(crate) fn action_zip_compress() {
     }
     let dst_archive = current_dir.join(&archive_name);
 
-    let overwrite_existing = match std::fs::symlink_metadata(&dst_archive) {
-        Ok(meta) => {
-            if fs::is_link_or_junction(&dst_archive, &meta) {
-                show_error_dialog(
-                    "書庫圧縮エラー",
-                    "出力先がシンボリックリンクまたはジャンクションのため上書きできません。",
-                );
-                return;
-            }
-            if meta.is_dir() {
-                show_error_dialog(
-                    "書庫圧縮エラー",
-                    "出力先と同じ名前のフォルダが既に存在します。",
-                );
-                return;
-            }
-            let msg = format!("「{archive_name}」は既に存在します。\n上書きしてもよろしいですか？");
-            if !ask_confirm_default_no_dialog(hwnd_main, "上書き確認", &msg, true) {
-                return;
-            }
-            true
-        }
-        Err(_) => false,
+    let Some(overwrite_existing) =
+        confirm_archive_overwrite(hwnd_main, &dst_archive, &archive_name)
+    else {
+        return;
     };
 
     static COMPRESS_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

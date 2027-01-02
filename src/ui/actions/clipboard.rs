@@ -5,10 +5,13 @@ use super::super::ffi::HWND;
 use super::super::helpers::*;
 use super::super::state::{with_state, with_state_mut};
 use super::archive_transfer::{execute_local_to_archive_transfer, run_archive_extract_step};
-use super::refresh_panes_with_affected;
 use super::transfer::{
     TransferNoticeLabels, execute_transfer_batch, finalize_transfer_report,
     guard_local_to_archive_add,
+};
+use super::{
+    ArchiveTaskResult, WriteBlockReason, check_path_writable, classify_archive_task_result,
+    refresh_panes_with_affected,
 };
 use crate::fs;
 
@@ -40,6 +43,117 @@ fn cleanup_prev_clip_stage(prev_paths: &[PathBuf], new_stage: Option<&Path>) {
     }
 }
 
+fn copy_archive_entries_to_clipboard(
+    hwnd_main: HWND,
+    loc: fs::ArchiveLocation,
+    names: &[String],
+    is_cut: bool,
+) {
+    if is_cut && fs::is_under_archive_preview_root(&loc.archive_path) {
+        show_error_dialog(
+            "切り取り不可",
+            "入れ子書庫（一時展開先）は読み取り専用のため切り取りできません。コピーのみ利用できます。",
+        );
+        return;
+    }
+    let stage_guard = match fs::TempDirGuard::new("p2f_clip") {
+        Ok(g) => g,
+        Err(e) => {
+            show_error_dialog("クリップボードエラー", &e);
+            return;
+        }
+    };
+    let stage_dir = stage_guard.path().to_path_buf();
+    let inner_paths: Vec<String> = names.iter().map(|n| loc.join_inner(n)).collect();
+    let arc_path = loc.archive_path.clone();
+    let inner_clone = inner_paths.clone();
+    let stage_clone = stage_dir.clone();
+
+    let ext_res = run_with_progress_dialog(
+        hwnd_main,
+        "クリップボード用に抽出中",
+        "書庫から選択項目を一時フォルダへ抽出しています...",
+        move |reporter| {
+            run_archive_extract_step(
+                &arc_path,
+                &inner_clone,
+                &stage_clone,
+                &reporter,
+                "クリップボード用抽出中...",
+            )
+        },
+    );
+    match classify_archive_task_result(ext_res) {
+        ArchiveTaskResult::Completed => {}
+        ArchiveTaskResult::Cancelled | ArchiveTaskResult::DialogFailed => {
+            with_state_mut(|state| {
+                state.set_status_notice("クリップボード操作をキャンセルしました");
+            });
+            return;
+        }
+        ArchiveTaskResult::Failed(e) => {
+            show_error_dialog("クリップボードエラー", &e);
+            return;
+        }
+    }
+
+    let temp_base = loc.temp_extract_base(&stage_dir);
+    let extracted_paths: Vec<PathBuf> = names
+        .iter()
+        .map(|n| temp_base.join(n))
+        .filter(|p| p.exists())
+        .collect();
+    if extracted_paths.is_empty() {
+        show_error_dialog(
+            "クリップボードエラー",
+            "書庫から項目を抽出できませんでした。",
+        );
+        return;
+    }
+
+    match copy_files_to_clipboard(hwnd_main, &extracted_paths, is_cut) {
+        Ok(()) => {
+            let kept_stage = stage_guard.into_path();
+            let mut prev_paths = Vec::new();
+            with_state_mut(|state| {
+                let count = extracted_paths.len();
+                prev_paths = std::mem::replace(&mut state.clipboard.paths, extracted_paths);
+                state.clipboard.archive_cut_source = if is_cut {
+                    Some((loc.archive_path, inner_paths))
+                } else {
+                    None
+                };
+                let op = if is_cut { "切り取り" } else { "コピー" };
+                state
+                    .set_status_notice(format!("{count} 件を書庫からクリップボードへ{op}しました"));
+            });
+            cleanup_prev_clip_stage(&prev_paths, Some(&kept_stage));
+            play_completion_sound();
+        }
+        Err(e) => {
+            show_error_dialog("クリップボードエラー", &e);
+        }
+    }
+}
+
+fn copy_local_entries_to_clipboard(hwnd_main: HWND, paths: Vec<PathBuf>, is_cut: bool) {
+    match copy_files_to_clipboard(hwnd_main, &paths, is_cut) {
+        Ok(()) => {
+            let mut prev_paths = Vec::new();
+            with_state_mut(|state| {
+                let count = paths.len();
+                prev_paths = std::mem::replace(&mut state.clipboard.paths, paths);
+                state.clipboard.archive_cut_source = None;
+                let op = if is_cut { "切り取り" } else { "コピー" };
+                state.set_status_notice(format!("{count} 件をクリップボードへ{op}しました"));
+            });
+            cleanup_prev_clip_stage(&prev_paths, None);
+            play_completion_sound();
+        }
+        Err(e) => show_error_dialog("クリップボードエラー", &e),
+    }
+}
+
 pub(crate) fn action_clipboard_copy(is_cut: bool) {
     let copy_req = with_state(|state| {
         let pane = state.active_pane();
@@ -62,109 +176,9 @@ pub(crate) fn action_clipboard_copy(is_cut: bool) {
     };
 
     if let Some(loc) = archive_loc {
-        if is_cut && fs::is_under_archive_preview_root(&loc.archive_path) {
-            show_error_dialog(
-                "切り取り不可",
-                "入れ子書庫（一時展開先）は読み取り専用のため切り取りできません。コピーのみ利用できます。",
-            );
-            return;
-        }
-        let stage_guard = match fs::TempDirGuard::new("p2f_clip") {
-            Ok(g) => g,
-            Err(e) => {
-                show_error_dialog("クリップボードエラー", &e);
-                return;
-            }
-        };
-        let stage_dir = stage_guard.path().to_path_buf();
-        let inner_paths: Vec<String> = names.iter().map(|n| loc.join_inner(n)).collect();
-        let arc_path = loc.archive_path.clone();
-        let inner_clone = inner_paths.clone();
-        let stage_clone = stage_dir.clone();
-
-        let ext_res = run_with_progress_dialog(
-            hwnd_main,
-            "クリップボード用に抽出中",
-            "書庫から選択項目を一時フォルダへ抽出しています...",
-            move |reporter| {
-                run_archive_extract_step(
-                    &arc_path,
-                    &inner_clone,
-                    &stage_clone,
-                    &reporter,
-                    "クリップボード用抽出中...",
-                )
-            },
-        );
-        match ext_res {
-            Some(Ok(fs::ArchiveOutcome::Completed)) => {}
-            Some(Ok(fs::ArchiveOutcome::Cancelled)) | None => {
-                with_state_mut(|state| {
-                    state.set_status_notice("クリップボード操作をキャンセルしました");
-                });
-                return;
-            }
-            Some(Err(e)) => {
-                show_error_dialog("クリップボードエラー", &e);
-                return;
-            }
-        }
-
-        let temp_base = loc.temp_extract_base(&stage_dir);
-        let extracted_paths: Vec<PathBuf> = names
-            .iter()
-            .map(|n| temp_base.join(n))
-            .filter(|p| p.exists())
-            .collect();
-        if extracted_paths.is_empty() {
-            show_error_dialog(
-                "クリップボードエラー",
-                "書庫から項目を抽出できませんでした。",
-            );
-            return;
-        }
-
-        match copy_files_to_clipboard(hwnd_main, &extracted_paths, is_cut) {
-            Ok(()) => {
-                let kept_stage = stage_guard.into_path();
-                let mut prev_paths = Vec::new();
-                with_state_mut(|state| {
-                    let count = extracted_paths.len();
-                    prev_paths = std::mem::replace(&mut state.clipboard_paths, extracted_paths);
-                    state.archive_cut_source = if is_cut {
-                        Some((loc.archive_path, inner_paths))
-                    } else {
-                        None
-                    };
-                    let op = if is_cut { "切り取り" } else { "コピー" };
-                    state.set_status_notice(format!(
-                        "{count} 件を書庫からクリップボードへ{op}しました"
-                    ));
-                });
-                cleanup_prev_clip_stage(&prev_paths, Some(&kept_stage));
-                play_completion_sound();
-            }
-            Err(e) => {
-                show_error_dialog("クリップボードエラー", &e);
-            }
-        }
-        return;
-    }
-
-    match copy_files_to_clipboard(hwnd_main, &paths, is_cut) {
-        Ok(()) => {
-            let mut prev_paths = Vec::new();
-            with_state_mut(|state| {
-                let count = paths.len();
-                prev_paths = std::mem::replace(&mut state.clipboard_paths, paths);
-                state.archive_cut_source = None;
-                let op = if is_cut { "切り取り" } else { "コピー" };
-                state.set_status_notice(format!("{count} 件をクリップボードへ{op}しました"));
-            });
-            cleanup_prev_clip_stage(&prev_paths, None);
-            play_completion_sound();
-        }
-        Err(e) => show_error_dialog("クリップボードエラー", &e),
+        copy_archive_entries_to_clipboard(hwnd_main, loc, &names, is_cut);
+    } else {
+        copy_local_entries_to_clipboard(hwnd_main, paths, is_cut);
     }
 }
 
@@ -195,10 +209,12 @@ enum ArchiveCutDeleteStatus {
 fn classify_archive_cut_delete_result(
     res: Option<Result<fs::ArchiveOutcome, String>>,
 ) -> ArchiveCutDeleteStatus {
-    match res {
-        Some(Ok(fs::ArchiveOutcome::Completed)) => ArchiveCutDeleteStatus::Completed,
-        Some(Ok(fs::ArchiveOutcome::Cancelled)) | None => ArchiveCutDeleteStatus::Cancelled,
-        Some(Err(e)) => ArchiveCutDeleteStatus::Failed(e),
+    match classify_archive_task_result(res) {
+        ArchiveTaskResult::Completed => ArchiveCutDeleteStatus::Completed,
+        ArchiveTaskResult::Cancelled | ArchiveTaskResult::DialogFailed => {
+            ArchiveCutDeleteStatus::Cancelled
+        }
+        ArchiveTaskResult::Failed(e) => ArchiveCutDeleteStatus::Failed(e),
     }
 }
 
@@ -227,11 +243,82 @@ fn check_archive_cut_to_archive_guard(
 fn clear_cut_clipboard_state(hwnd_main: HWND) {
     let mut prev_paths = Vec::new();
     with_state_mut(|state| {
-        prev_paths = std::mem::take(&mut state.clipboard_paths);
-        state.archive_cut_source = None;
+        prev_paths = std::mem::take(&mut state.clipboard.paths);
+        state.clipboard.archive_cut_source = None;
     });
     cleanup_prev_clip_stage(&prev_paths, None);
     clear_clipboard(hwnd_main);
+}
+
+fn find_matching_archive_cut(
+    is_cut: bool,
+    src_paths: &[PathBuf],
+) -> Option<(PathBuf, Vec<String>)> {
+    if !is_cut {
+        return None;
+    }
+    with_state(|state| {
+        if let Some(ref arc_src) = state.clipboard.archive_cut_source
+            && state.clipboard.paths.len() == src_paths.len()
+            && state
+                .clipboard
+                .paths
+                .iter()
+                .zip(src_paths.iter())
+                .all(|(a, b)| fs::paths_equal_ignore_case(a, b))
+        {
+            Some(arc_src.clone())
+        } else {
+            None
+        }
+    })
+    .flatten()
+}
+
+fn delete_cut_items_from_source_archive(
+    hwnd_main: HWND,
+    src_arc_path: PathBuf,
+    inner_paths: Vec<String>,
+    last_completed_name: Option<&str>,
+    paste_affected: &mut Vec<PathBuf>,
+) -> bool {
+    let src_arc_for_refresh = src_arc_path.clone();
+    let arc_name = src_arc_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "書庫".to_string());
+    let del_res = run_with_progress_dialog(
+        hwnd_main,
+        "切り取り元書庫を更新中",
+        &format!("{arc_name} から移動済み項目を削除しています..."),
+        move |reporter| {
+            fs::delete_from_archive(
+                &src_arc_path,
+                &inner_paths,
+                reporter.cancel_flag(),
+                &mut |_| {},
+            )
+        },
+    );
+    paste_affected.push(src_arc_for_refresh);
+    refresh_panes_with_affected(last_completed_name, paste_affected);
+    match classify_archive_cut_delete_result(del_res) {
+        ArchiveCutDeleteStatus::Completed => true,
+        ArchiveCutDeleteStatus::Cancelled => {
+            clear_cut_clipboard_state(hwnd_main);
+            with_state_mut(|state| {
+                state.set_status_notice(
+                    "貼り付けは完了しましたが、元書庫からの削除をキャンセルしました",
+                );
+            });
+            false
+        }
+        ArchiveCutDeleteStatus::Failed(e) => {
+            clear_cut_clipboard_state(hwnd_main);
+            show_error_dialog("切り取り元書庫の更新エラー", &e);
+            false
+        }
+    }
 }
 
 pub(crate) fn action_paste() {
@@ -241,20 +328,22 @@ pub(crate) fn action_paste() {
         return;
     };
 
-    if fs::is_virtual_network_path(&dst_dir) {
-        show_error_dialog(
-            "貼り付け不可",
-            "ネットワーク一覧やサーバー一覧へは貼り付けできません。共有フォルダを開いてから操作してください。",
-        );
-        return;
-    }
-
-    if fs::is_under_archive_preview_root(&dst_dir) {
-        show_error_dialog(
-            "貼り付け不可",
-            "入れ子書庫（一時展開先）は読み取り専用のため貼り付けできません。",
-        );
-        return;
+    match check_path_writable(&dst_dir) {
+        Ok(()) => {}
+        Err(WriteBlockReason::VirtualNetwork) => {
+            show_error_dialog(
+                "貼り付け不可",
+                "ネットワーク一覧やサーバー一覧へは貼り付けできません。共有フォルダを開いてから操作してください。",
+            );
+            return;
+        }
+        Err(WriteBlockReason::NestedArchivePreview) => {
+            show_error_dialog(
+                "貼り付け不可",
+                "入れ子書庫（一時展開先）は読み取り専用のため貼り付けできません。",
+            );
+            return;
+        }
     }
 
     let Some((src_paths, is_cut)) = read_files_from_clipboard(hwnd_main) else {
@@ -266,25 +355,7 @@ pub(crate) fn action_paste() {
         return;
     }
 
-    let matching_archive_cut = if is_cut {
-        with_state(|state| {
-            if let Some(ref arc_src) = state.archive_cut_source
-                && state.clipboard_paths.len() == src_paths.len()
-                && state
-                    .clipboard_paths
-                    .iter()
-                    .zip(src_paths.iter())
-                    .all(|(a, b)| fs::paths_equal_ignore_case(a, b))
-            {
-                Some(arc_src.clone())
-            } else {
-                None
-            }
-        })
-        .flatten()
-    } else {
-        None
-    };
+    let matching_archive_cut = find_matching_archive_cut(is_cut, &src_paths);
 
     let dst_archive_loc = fs::parse_archive_location(&dst_dir);
     let dst_is_archive = dst_archive_loc.is_some();
@@ -351,44 +422,15 @@ pub(crate) fn action_paste() {
     if let Some((src_arc_path, inner_paths)) = matching_archive_cut
         && report.total_completed > 0
         && report.total_skipped == 0
-    {
-        let src_arc_for_refresh = src_arc_path.clone();
-        let arc_name = src_arc_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "書庫".to_string());
-        let del_res = run_with_progress_dialog(
+        && !delete_cut_items_from_source_archive(
             hwnd_main,
-            "切り取り元書庫を更新中",
-            &format!("{arc_name} から移動済み項目を削除しています..."),
-            move |reporter| {
-                fs::delete_from_archive(
-                    &src_arc_path,
-                    &inner_paths,
-                    reporter.cancel_flag(),
-                    &mut |_| {},
-                )
-            },
-        );
-        paste_affected.push(src_arc_for_refresh);
-        refresh_panes_with_affected(report.last_completed_name.as_deref(), &paste_affected);
-        match classify_archive_cut_delete_result(del_res) {
-            ArchiveCutDeleteStatus::Completed => {}
-            ArchiveCutDeleteStatus::Cancelled => {
-                clear_cut_clipboard_state(hwnd_main);
-                with_state_mut(|state| {
-                    state.set_status_notice(
-                        "貼り付けは完了しましたが、元書庫からの削除をキャンセルしました",
-                    );
-                });
-                return;
-            }
-            ArchiveCutDeleteStatus::Failed(e) => {
-                clear_cut_clipboard_state(hwnd_main);
-                show_error_dialog("切り取り元書庫の更新エラー", &e);
-                return;
-            }
-        }
+            src_arc_path,
+            inner_paths,
+            report.last_completed_name.as_deref(),
+            &mut paste_affected,
+        )
+    {
+        return;
     }
 
     finalize_transfer_report(&report, &paste_labels);
@@ -411,20 +453,22 @@ pub(crate) fn action_accept_dropped_files(src_paths: Vec<PathBuf>) {
         return;
     };
 
-    if fs::is_virtual_network_path(&dst_dir) {
-        show_error_dialog(
-            "ドロップ不可",
-            "ネットワーク一覧やサーバー一覧へはドロップできません。共有フォルダを開いてから操作してください。",
-        );
-        return;
-    }
-
-    if fs::is_under_archive_preview_root(&dst_dir) {
-        show_error_dialog(
-            "ドロップ不可",
-            "入れ子書庫（一時展開先）は読み取り専用のため追加できません。",
-        );
-        return;
+    match check_path_writable(&dst_dir) {
+        Ok(()) => {}
+        Err(WriteBlockReason::VirtualNetwork) => {
+            show_error_dialog(
+                "ドロップ不可",
+                "ネットワーク一覧やサーバー一覧へはドロップできません。共有フォルダを開いてから操作してください。",
+            );
+            return;
+        }
+        Err(WriteBlockReason::NestedArchivePreview) => {
+            show_error_dialog(
+                "ドロップ不可",
+                "入れ子書庫（一時展開先）は読み取り専用のため追加できません。",
+            );
+            return;
+        }
     }
 
     let items = collect_transfer_items(&src_paths);

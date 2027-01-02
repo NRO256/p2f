@@ -2,10 +2,7 @@ use super::super::ffi::*;
 use super::super::state::APP_STATE;
 
 pub(crate) fn to_pcwstr(s: &str) -> Vec<u16> {
-    let mut v = Vec::with_capacity(s.len() + 1);
-    v.extend(s.encode_utf16());
-    v.push(0);
-    v
+    crate::win32_common::to_wide_null(s)
 }
 
 pub(crate) fn encode_utf16_into(s: &str, buf: &mut Vec<u16>) -> *mut u16 {
@@ -18,40 +15,16 @@ pub(crate) fn encode_utf16_into(s: &str, buf: &mut Vec<u16>) -> *mut u16 {
 /// # Safety
 /// `ptr` must be null or point to a valid null-terminated UTF-16 sequence.
 pub(crate) unsafe fn from_wide_ptr(ptr: *const u16) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    let mut len = 0;
-    unsafe {
-        while *ptr.add(len) != 0 {
-            len += 1;
-        }
-        let slice = std::slice::from_raw_parts(ptr, len);
-        String::from_utf16_lossy(slice)
-    }
+    unsafe { crate::win32_common::wide_ptr_to_string(ptr) }
 }
 
 pub(crate) fn set_window_text(hwnd: HWND, text: &str) {
     if hwnd == 0 {
         return;
     }
-    let mut stack_buf = [0u16; 256];
-    let mut len = 0usize;
-    for unit in text.encode_utf16() {
-        if len + 1 >= stack_buf.len() {
-            let wide = to_pcwstr(text);
-            unsafe {
-                SetWindowTextW(hwnd, wide.as_ptr());
-            }
-            return;
-        }
-        stack_buf[len] = unit;
-        len += 1;
-    }
-    stack_buf[len] = 0;
-    unsafe {
-        SetWindowTextW(hwnd, stack_buf.as_ptr());
-    }
+    crate::win32_common::with_wide_null(text, |ptr| unsafe {
+        SetWindowTextW(hwnd, ptr);
+    });
 }
 
 pub(crate) fn get_window_text(hwnd: HWND) -> String {

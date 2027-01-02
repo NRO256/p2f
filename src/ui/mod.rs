@@ -28,28 +28,18 @@ impl Drop for OleGuard {
     }
 }
 
-pub fn run_app() -> Result<(), String> {
-    unsafe {
-        // COM/OLE STA初期化
-        let ole_res = OleInitialize(null_mut());
-        if ole_res < 0 {
-            return Err(format!("OleInitialize failed: {ole_res}"));
-        }
+fn init_common_controls() -> Result<(), String> {
+    let icce = INITCOMMONCONTROLSEX {
+        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as DWORD,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS,
+    };
+    if unsafe { InitCommonControlsEx(&raw const icce) } == 0 {
+        return Err("InitCommonControlsEx に失敗しました".to_string());
     }
-    let _ole_guard = OleGuard;
+    Ok(())
+}
 
-    unsafe {
-        let icce = INITCOMMONCONTROLSEX {
-            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as DWORD,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS,
-        };
-        if InitCommonControlsEx(&raw const icce) == 0 {
-            return Err("InitCommonControlsEx に失敗しました".to_string());
-        }
-    }
-
-    let hinst = unsafe { GetModuleHandleW(null_mut()) };
-    let class_name = to_pcwstr("P2F_MainWindowClass");
+fn register_main_window_class(hinst: HINSTANCE, class_name: &[u16]) -> Result<(), String> {
     let hicon_big = unsafe {
         LoadImageW(
             hinst,
@@ -86,21 +76,14 @@ pub fn run_app() -> Result<(), String> {
     if reg == 0 {
         return Err("RegisterClassExW に失敗しました".to_string());
     }
+    Ok(())
+}
 
-    // 前回異常終了時などに残留した終了済みPIDの一時作業フォルダを清掃
-    crate::fs::cleanup_stale_p2f_temp_dirs();
-
-    // 設定読み込み（前回の左右パスを復元し、起動時パス引数があれば優先適用）
-    let mut config = crate::config::AppConfig::load();
-    let cli_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    config.apply_cli_paths(&cli_args);
-
-    // CreateWindowExW呼出時に同期的に送られるWM_CREATEでon_createが呼ばれるため、
-    // CreateWindowExWより前にAPP_STATEを初期化しておく
-    APP_STATE.with(|cell| {
-        *cell.borrow_mut() = Some(AppState::from_config(0, &config));
-    });
-
+fn create_main_window(
+    hinst: HINSTANCE,
+    class_name: &[u16],
+    config: &crate::config::AppConfig,
+) -> Result<HWND, String> {
     let title = to_pcwstr("P2F - 2-Pane Filer");
     let (win_x, win_y, win_w, win_h) = resolve_initial_window_rect(
         config.window_x,
@@ -108,7 +91,6 @@ pub fn run_app() -> Result<(), String> {
         config.window_width,
         config.window_height,
     );
-    let win_max = config.window_maximized;
     let hwnd_main = unsafe {
         CreateWindowExW(
             WS_EX_CLIENTEDGE,
@@ -125,12 +107,68 @@ pub fn run_app() -> Result<(), String> {
             null_mut(),
         )
     };
-
     if hwnd_main == 0 {
         return Err("メインウィンドウの作成に失敗しました".to_string());
     }
+    Ok(hwnd_main)
+}
 
-    let show_cmd = if win_max { SW_MAXIMIZE } else { SW_SHOW };
+fn run_message_loop(hwnd_main: HWND) {
+    let mut msg = MSG::default();
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
+        if ret <= 0 {
+            break;
+        }
+        // キーボードメッセージの先行インターセプト
+        if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
+            && handle_pre_translate_key(hwnd_main, &msg)
+        {
+            continue;
+        }
+        unsafe {
+            TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
+        }
+    }
+}
+
+pub fn run_app() -> Result<(), String> {
+    unsafe {
+        // COM/OLE STA初期化
+        let ole_res = OleInitialize(null_mut());
+        if ole_res < 0 {
+            return Err(format!("OleInitialize failed: {ole_res}"));
+        }
+    }
+    let _ole_guard = OleGuard;
+
+    init_common_controls()?;
+
+    let hinst = unsafe { GetModuleHandleW(null_mut()) };
+    let class_name = to_pcwstr("P2F_MainWindowClass");
+    register_main_window_class(hinst, &class_name)?;
+
+    // 前回異常終了時などに残留した終了済みPIDの一時作業フォルダを清掃
+    crate::fs::cleanup_stale_p2f_temp_dirs();
+
+    // 設定読み込み（前回の左右パスを復元し、起動時パス引数があれば優先適用）
+    let mut config = crate::config::AppConfig::load();
+    let cli_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    config.apply_cli_paths(&cli_args);
+
+    // CreateWindowExW呼出時に同期的に送られるWM_CREATEでon_createが呼ばれるため、
+    // CreateWindowExWより前にAPP_STATEを初期化しておく
+    APP_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(AppState::from_config(0, &config));
+    });
+
+    let hwnd_main = create_main_window(hinst, &class_name, &config)?;
+    let show_cmd = if config.window_maximized {
+        SW_MAXIMIZE
+    } else {
+        SW_SHOW
+    };
     unsafe {
         ShowWindow(hwnd_main, show_cmd);
         UpdateWindow(hwnd_main);
@@ -141,28 +179,7 @@ pub fn run_app() -> Result<(), String> {
         state.left_pane.set_focus();
     });
 
-    // メッセージループ（先行キーボードインターセプト）
-    let mut msg = MSG::default();
-
-    loop {
-        let ret = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
-        if ret <= 0 {
-            break;
-        }
-
-        // キーボードメッセージの先行インターセプト
-        if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)
-            && handle_pre_translate_key(hwnd_main, &msg)
-        {
-            continue; // アプリ側で処理完了したためDispatchをスキップ
-        }
-
-        unsafe {
-            TranslateMessage(&raw const msg);
-            DispatchMessageW(&raw const msg);
-        }
-    }
-
+    run_message_loop(hwnd_main);
     Ok(())
 }
 

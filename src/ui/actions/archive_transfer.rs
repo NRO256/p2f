@@ -219,6 +219,129 @@ fn cleanup_moved_local_sources(
     Ok(())
 }
 
+struct CollectedStageItems {
+    staged_top_items: Vec<PathBuf>,
+    completed_items: usize,
+    files_to_remove: Vec<PathBuf>,
+    dirs_to_remove_if_empty: Vec<PathBuf>,
+}
+
+fn collect_staged_archive_items(
+    items: &[(PathBuf, String)],
+    stage_root: &Path,
+    dst_loc: &fs::ArchiveLocation,
+    existing_map: &HashMap<String, bool>,
+    is_move: bool,
+    reporter: &ProgressReporter,
+    report: &mut BatchTransferReport,
+) -> Option<CollectedStageItems> {
+    let mut session = fs::TransferSession::new();
+    let mut collector = ArchiveStageCollector {
+        session: &mut session,
+        cancel: reporter.cancel_flag(),
+        dst_loc,
+        existing_map,
+        on_conflict: |s: &Path, d: &Path| {
+            reporter.ask_overwrite(s.to_path_buf(), d.to_path_buf(), is_move)
+        },
+        on_progress: |name: &str| {
+            reporter.update(
+                &format!("準備中: {name}"),
+                "書庫追加用に準備しています...",
+                250,
+                1000,
+            );
+        },
+        completed_items: 0,
+        skipped_items: 0,
+        cancelled: false,
+        files_to_remove: Vec::new(),
+        dirs_to_remove_if_empty: Vec::new(),
+    };
+
+    let mut staged_top_items: Vec<PathBuf> = Vec::new();
+    for (src_path, name) in items {
+        let stage_dst = stage_root.join(name);
+        let arc_rel = dst_loc.join_inner(name);
+        match collector.collect_entry(src_path, &stage_dst, &arc_rel) {
+            Ok(outcome) => {
+                if outcome.staged_any && stage_dst.exists() {
+                    staged_top_items.push(stage_dst);
+                    report.last_completed_name = Some(name.clone());
+                }
+            }
+            Err(e) => {
+                report.first_error = Some(e);
+                return None;
+            }
+        }
+        if collector.cancelled {
+            report.cancelled = true;
+            report.total_skipped = collector.skipped_items;
+            return None;
+        }
+    }
+
+    report.total_skipped = collector.skipped_items;
+    Some(CollectedStageItems {
+        staged_top_items,
+        completed_items: collector.completed_items,
+        files_to_remove: collector.files_to_remove,
+        dirs_to_remove_if_empty: collector.dirs_to_remove_if_empty,
+    })
+}
+
+fn commit_staged_items_to_archive(
+    dst_loc: &fs::ArchiveLocation,
+    staged: &CollectedStageItems,
+    is_move: bool,
+    reporter: &ProgressReporter,
+    report: &mut BatchTransferReport,
+) {
+    let arc_name = dst_loc
+        .archive_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "書庫".to_string());
+    let mut last_tick = 0u64;
+    match fs::add_entries_to_archive(
+        dst_loc,
+        &staged.staged_top_items,
+        reporter.cancel_flag(),
+        &mut |elapsed_ms| {
+            let secs = elapsed_ms / 100;
+            if secs != last_tick || last_tick == 0 {
+                last_tick = secs;
+                let bar = 300 + ((elapsed_ms / 120) % 70) * 10;
+                reporter.update(
+                    &format!("{arc_name} へ書庫追加中..."),
+                    &format!("経過時間: {:.1} 秒", elapsed_ms as f64 / 1000.0),
+                    bar,
+                    1000,
+                );
+            }
+        },
+    ) {
+        Ok(fs::ArchiveOutcome::Completed) => {
+            report.total_completed = staged.completed_items;
+            if is_move
+                && let Err(e) = cleanup_moved_local_sources(
+                    &staged.files_to_remove,
+                    &staged.dirs_to_remove_if_empty,
+                )
+            {
+                report.first_error = Some(e);
+            }
+        }
+        Ok(fs::ArchiveOutcome::Cancelled) => {
+            report.cancelled = true;
+        }
+        Err(e) => {
+            report.first_error = Some(e);
+        }
+    }
+}
+
 fn stage_and_add_to_archive(
     items: &[(PathBuf, String)],
     dst_loc: &fs::ArchiveLocation,
@@ -250,101 +373,23 @@ fn stage_and_add_to_archive(
         }
     };
 
-    let mut session = fs::TransferSession::new();
-    let mut collector = ArchiveStageCollector {
-        session: &mut session,
-        cancel: reporter.cancel_flag(),
+    let Some(staged) = collect_staged_archive_items(
+        items,
+        stage.path(),
         dst_loc,
-        existing_map: &existing_map,
-        on_conflict: |s: &Path, d: &Path| {
-            reporter.ask_overwrite(s.to_path_buf(), d.to_path_buf(), is_move)
-        },
-        on_progress: |name: &str| {
-            reporter.update(
-                &format!("準備中: {name}"),
-                "書庫追加用に準備しています...",
-                250,
-                1000,
-            );
-        },
-        completed_items: 0,
-        skipped_items: 0,
-        cancelled: false,
-        files_to_remove: Vec::new(),
-        dirs_to_remove_if_empty: Vec::new(),
+        &existing_map,
+        is_move,
+        reporter,
+        &mut report,
+    ) else {
+        return report;
     };
 
-    let mut staged_top_items: Vec<PathBuf> = Vec::new();
-    for (src_path, name) in items {
-        let stage_dst = stage.path().join(name);
-        let arc_rel = dst_loc.join_inner(name);
-        match collector.collect_entry(src_path, &stage_dst, &arc_rel) {
-            Ok(outcome) => {
-                if outcome.staged_any && stage_dst.exists() {
-                    staged_top_items.push(stage_dst);
-                    report.last_completed_name = Some(name.clone());
-                }
-            }
-            Err(e) => {
-                report.first_error = Some(e);
-                return report;
-            }
-        }
-        if collector.cancelled {
-            report.cancelled = true;
-            report.total_skipped = collector.skipped_items;
-            return report;
-        }
-    }
-
-    report.total_skipped = collector.skipped_items;
-    if staged_top_items.is_empty() {
+    if staged.staged_top_items.is_empty() {
         return report;
     }
 
-    let arc_name = dst_loc
-        .archive_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "書庫".to_string());
-    let mut last_tick = 0u64;
-    match fs::add_entries_to_archive(
-        dst_loc,
-        &staged_top_items,
-        reporter.cancel_flag(),
-        &mut |elapsed_ms| {
-            let secs = elapsed_ms / 100;
-            if secs != last_tick || last_tick == 0 {
-                last_tick = secs;
-                let bar = 300 + ((elapsed_ms / 120) % 70) * 10;
-                reporter.update(
-                    &format!("{arc_name} へ書庫追加中..."),
-                    &format!("経過時間: {:.1} 秒", elapsed_ms as f64 / 1000.0),
-                    bar,
-                    1000,
-                );
-            }
-        },
-    ) {
-        Ok(fs::ArchiveOutcome::Completed) => {
-            report.total_completed = collector.completed_items;
-            if is_move
-                && let Err(e) = cleanup_moved_local_sources(
-                    &collector.files_to_remove,
-                    &collector.dirs_to_remove_if_empty,
-                )
-            {
-                report.first_error = Some(e);
-            }
-        }
-        Ok(fs::ArchiveOutcome::Cancelled) => {
-            report.cancelled = true;
-        }
-        Err(e) => {
-            report.first_error = Some(e);
-        }
-    }
-
+    commit_staged_items_to_archive(dst_loc, &staged, is_move, reporter, &mut report);
     report
 }
 

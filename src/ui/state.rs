@@ -89,8 +89,21 @@ where
     })
 }
 
-pub(crate) struct AppState {
-    pub hwnd_main: HWND,
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WindowGeometry {
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+}
+
+/// メインウィンドウが所有する GDI / アイコンリソース。
+///
+/// DPI 変更時の「新リソース適用後に旧リソース破棄」順序・終了時の二重解放防止・
+/// ブラシ解放直後の `sync_render_snapshot()` 同期を維持するため、`Drop` は実装せず明示管理する。
+#[derive(Default)]
+pub(crate) struct UiResources {
     pub hfont: HFONT,
     pub hicon_big: HICON,
     pub hicon_small: HICON,
@@ -98,6 +111,52 @@ pub(crate) struct AppState {
     pub hbr_inactive_edit: HBRUSH,
     pub hbr_window_bg: HBRUSH,
     pub hbr_accent_border: HBRUSH,
+}
+
+impl UiResources {
+    pub(crate) fn release_theme_brushes(&mut self) {
+        for hbr in [
+            &mut self.hbr_active_edit,
+            &mut self.hbr_inactive_edit,
+            &mut self.hbr_window_bg,
+            &mut self.hbr_accent_border,
+        ] {
+            if *hbr != 0 {
+                unsafe {
+                    DeleteObject(*hbr);
+                }
+                *hbr = 0;
+            }
+        }
+    }
+
+    pub(crate) fn release_font_and_icons(&mut self) {
+        if self.hfont != 0 {
+            unsafe {
+                DeleteObject(self.hfont);
+            }
+            self.hfont = 0;
+        }
+        for hicon in [&mut self.hicon_big, &mut self.hicon_small] {
+            if *hicon != 0 {
+                unsafe {
+                    DestroyIcon(*hicon);
+                }
+                *hicon = 0;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ClipboardState {
+    pub paths: Vec<PathBuf>,
+    pub archive_cut_source: Option<(PathBuf, Vec<String>)>,
+}
+
+pub(crate) struct AppState {
+    pub hwnd_main: HWND,
+    pub resources: UiResources,
     pub h_drive_menu: HMENU,
     pub h_bookmark_menu: HMENU,
     pub left_pane: Pane,
@@ -105,18 +164,13 @@ pub(crate) struct AppState {
     pub active_side: PaneSide,
     pub hwnd_status: HWND,
     pub last_focus: HWND,
-    pub clipboard_paths: Vec<PathBuf>,
-    pub archive_cut_source: Option<(PathBuf, Vec<String>)>,
+    pub clipboard: ClipboardState,
     pub status_notice: Option<String>,
     pub bookmarks: Vec<Bookmark>,
     pub show_hidden: bool,
     pub confirm_transfer: bool,
     pub completion_sound: bool,
-    pub window_x: Option<i32>,
-    pub window_y: Option<i32>,
-    pub window_width: i32,
-    pub window_height: i32,
-    pub window_maximized: bool,
+    pub window: WindowGeometry,
 }
 
 impl AppState {
@@ -131,13 +185,7 @@ impl AppState {
 
         let mut state = Self {
             hwnd_main,
-            hfont: 0,
-            hicon_big: 0,
-            hicon_small: 0,
-            hbr_active_edit: 0,
-            hbr_inactive_edit: 0,
-            hbr_window_bg: 0,
-            hbr_accent_border: 0,
+            resources: UiResources::default(),
             h_drive_menu: 0,
             h_bookmark_menu: 0,
             left_pane,
@@ -145,18 +193,19 @@ impl AppState {
             active_side: PaneSide::Left,
             hwnd_status: 0,
             last_focus: 0,
-            clipboard_paths: Vec::new(),
-            archive_cut_source: None,
+            clipboard: ClipboardState::default(),
             status_notice: None,
             bookmarks: config.bookmarks.clone(),
             show_hidden: config.show_hidden,
             confirm_transfer: config.confirm_transfer,
             completion_sound: config.completion_sound,
-            window_x: config.window_x,
-            window_y: config.window_y,
-            window_width: config.window_width,
-            window_height: config.window_height,
-            window_maximized: config.window_maximized,
+            window: WindowGeometry {
+                x: config.window_x,
+                y: config.window_y,
+                width: config.window_width,
+                height: config.window_height,
+                maximized: config.window_maximized,
+            },
         };
         state.apply_show_hidden_to_panes(false);
         state
@@ -174,11 +223,11 @@ impl AppState {
             right_sort_asc: self.right_pane.sort_asc,
             confirm_transfer: self.confirm_transfer,
             completion_sound: self.completion_sound,
-            window_x: self.window_x,
-            window_y: self.window_y,
-            window_width: self.window_width,
-            window_height: self.window_height,
-            window_maximized: self.window_maximized,
+            window_x: self.window.x,
+            window_y: self.window.y,
+            window_width: self.window.width,
+            window_height: self.window.height,
+            window_maximized: self.window.maximized,
         }
     }
 
@@ -236,28 +285,16 @@ impl AppState {
                 left_list: self.left_pane.hwnd_list,
                 right_edit: self.right_pane.hwnd_edit,
                 right_list: self.right_pane.hwnd_list,
-                hbr_active_edit: self.hbr_active_edit,
-                hbr_inactive_edit: self.hbr_inactive_edit,
-                hbr_window_bg: self.hbr_window_bg,
-                hbr_accent_border: self.hbr_accent_border,
+                hbr_active_edit: self.resources.hbr_active_edit,
+                hbr_inactive_edit: self.resources.hbr_inactive_edit,
+                hbr_window_bg: self.resources.hbr_window_bg,
+                hbr_accent_border: self.resources.hbr_accent_border,
             });
         });
     }
 
     pub(crate) fn release_theme_brushes(&mut self) {
-        for hbr in [
-            &mut self.hbr_active_edit,
-            &mut self.hbr_inactive_edit,
-            &mut self.hbr_window_bg,
-            &mut self.hbr_accent_border,
-        ] {
-            if *hbr != 0 {
-                unsafe {
-                    DeleteObject(*hbr);
-                }
-                *hbr = 0;
-            }
-        }
+        self.resources.release_theme_brushes();
     }
 
     pub(crate) fn refresh_theme_resources(&mut self) {
@@ -267,10 +304,10 @@ impl AppState {
             false
         } else {
             let colors = super::helpers::current_pane_theme_colors();
-            self.hbr_active_edit = unsafe { CreateSolidBrush(colors.active_bg) };
-            self.hbr_inactive_edit = unsafe { CreateSolidBrush(colors.inactive_bg) };
-            self.hbr_window_bg = unsafe { CreateSolidBrush(colors.window_bg) };
-            self.hbr_accent_border = unsafe { CreateSolidBrush(colors.accent_border) };
+            self.resources.hbr_active_edit = unsafe { CreateSolidBrush(colors.active_bg) };
+            self.resources.hbr_inactive_edit = unsafe { CreateSolidBrush(colors.inactive_bg) };
+            self.resources.hbr_window_bg = unsafe { CreateSolidBrush(colors.window_bg) };
+            self.resources.hbr_accent_border = unsafe { CreateSolidBrush(colors.accent_border) };
             colors.is_dark
         };
         super::helpers::apply_window_dark_mode(self.hwnd_main, dark);

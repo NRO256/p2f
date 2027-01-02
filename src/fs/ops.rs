@@ -307,37 +307,7 @@ pub(crate) fn delete_to_recycle_bin(path: &Path) -> Result<(), String> {
         fn SHFileOperationW(lpFileOp: *mut SHFILEOPSTRUCTW) -> i32;
     }
 
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoInitializeEx(pvReserved: *mut std::ffi::c_void, dwCoInit: u32) -> i32;
-        fn CoUninitialize();
-    }
-
-    struct ComAptGuard {
-        should_uninit: bool,
-    }
-
-    impl ComAptGuard {
-        fn init() -> Self {
-            const COINIT_APARTMENTTHREADED: u32 = 0x2;
-            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
-            Self {
-                should_uninit: hr == 0 || hr == 1,
-            }
-        }
-    }
-
-    impl Drop for ComAptGuard {
-        fn drop(&mut self) {
-            if self.should_uninit {
-                unsafe {
-                    CoUninitialize();
-                }
-            }
-        }
-    }
-
-    let _com_guard = ComAptGuard::init();
+    let _com_guard = crate::win32_common::ComStaGuard::init_best_effort();
 
     let clean_path = normalize_recycle_bin_path(path);
     let wide: Vec<u16> = clean_path.as_os_str().encode_wide().chain([0, 0]).collect();

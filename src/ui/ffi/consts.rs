@@ -37,8 +37,6 @@ pub(crate) const IID_IPERSIST_FILE: GUID = GUID {
 
 pub(crate) const CLSCTX_INPROC_SERVER: DWORD = 1;
 pub(crate) const STGM_READ: DWORD = 0;
-pub(crate) const COINIT_APARTMENTTHREADED: DWORD = 0x2;
-pub(crate) const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
 
 pub(crate) const WS_OVERLAPPEDWINDOW: DWORD = 0x00CF_0000;
 pub(crate) const WS_CLIPCHILDREN: DWORD = 0x0200_0000;

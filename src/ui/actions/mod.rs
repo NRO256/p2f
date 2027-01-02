@@ -38,6 +38,45 @@ pub(crate) use system::{
 };
 pub(crate) use transfer::{action_toggle_confirm_transfer, action_transfer_to_opposite};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriteBlockReason {
+    VirtualNetwork,
+    NestedArchivePreview,
+}
+
+/// 単一パスに対する書き込み可否を純粋に判定する。
+/// 入れ子書庫でのコピー許可／切り取り拒否や操作固有のエラー文言は呼び出し側で制御する。
+pub(super) fn check_path_writable(path: &Path) -> Result<(), WriteBlockReason> {
+    if fs::is_virtual_network_path(path) {
+        Err(WriteBlockReason::VirtualNetwork)
+    } else if fs::is_under_archive_preview_root(path) {
+        Err(WriteBlockReason::NestedArchivePreview)
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ArchiveTaskResult {
+    Completed,
+    Cancelled,
+    Failed(String),
+    DialogFailed,
+}
+
+/// 書庫処理ダイアログの戻り値を分類する。
+/// `None`（ダイアログ起動失敗等）を無条件にキャンセルへ丸めず、呼び出し側の契約に応じて扱う。
+pub(super) fn classify_archive_task_result(
+    res: Option<Result<fs::ArchiveOutcome, String>>,
+) -> ArchiveTaskResult {
+    match res {
+        Some(Ok(fs::ArchiveOutcome::Completed)) => ArchiveTaskResult::Completed,
+        Some(Ok(fs::ArchiveOutcome::Cancelled)) => ArchiveTaskResult::Cancelled,
+        Some(Err(e)) => ArchiveTaskResult::Failed(e),
+        None => ArchiveTaskResult::DialogFailed,
+    }
+}
+
 pub(super) fn selected_single_entry(require_file: bool) -> Option<(HWND, PathBuf, String, bool)> {
     with_state(|state| {
         let entries = state.active_pane().get_actionable_selected_entries();
